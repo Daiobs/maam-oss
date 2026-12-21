@@ -2604,11 +2604,11 @@ function isEffectiveAccountPro(state: ManagerSnapshot): boolean {
   return acctPro || licPro;
 }
 
-function shouldShowProAccountUi(state: ManagerSnapshot): boolean {
+function shouldShowProAccountUi(_state: ManagerSnapshot): boolean {
   return Boolean(
-    proLicenseStatus?.enforced ||
-      proLicenseStatus?.mode === "locked" ||
-      isEffectiveAccountPro(state)
+    proLicenseStatus?.showProUi ||
+      proLicenseStatus?.enforced ||
+      proLicenseStatus?.mode === "locked"
   );
 }
 
@@ -6032,10 +6032,11 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           const acctName = acct?.username?.trim() || "";
           const initial = acctName ? acctName[0].toUpperCase() : "U";
           const isPro = isEffectiveAccountPro(state);
+          const showProUi = shouldShowProAccountUi(state);
           if (!loggedIn) {
             return `<button id="open-account-btn" class="glass-account-pill" title="${tHtml("登录或注册叠号账号")}" type="button"><span class="glass-account-icon">${ICON_ME}</span><span>${tHtml("登录")}</span></button>`;
           }
-          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
+          return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${showProUi && isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
         ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
@@ -9222,7 +9223,7 @@ async function setModal(
     }
   } else if (next.kind === "group-knowledge") {
     document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
-  } else if (next.kind === "settings") {
+  } else if (next.kind === "settings" && snapshot?.platform !== "windows") {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
@@ -13939,7 +13940,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     ? `<span class="welfare-entry-badge win">${tHtml("待领 {0}", getUnclaimedWinsCount())}</span>`
                     : getMyWinsList().length > 0
                       ? `<span class="account-section-meta">${tHtml("{0} 条记录", getMyWinsList().length)}</span>`
-                      : `<span class="account-section-meta">${tHtml("Pro / 节点 / 账号")}</span>`
+                      : `<span class="account-section-meta">${showProUi ? tHtml("Pro / 节点 / 账号") : tHtml("节点 / 账号 / 福利")}</span>`
                 }
                 <button id="account-open-my-wins-btn" class="mini-btn" type="button">${tHtml("查看奖品")}</button>
               </div>
@@ -30584,6 +30585,7 @@ async function bootstrap(): Promise<void> {
   let lastManagerFocusReqMs = 0;
   const ensureDesktopManagerInputFocus = (ev: Event): void => {
     if (snapshot && isMobilePlatform(snapshot.platform)) return;
+    if (document.hasFocus()) return;
     const target = ev.target;
     if (!(target instanceof HTMLElement)) return;
     const editable =
@@ -30598,14 +30600,13 @@ async function bootstrap(): Promise<void> {
     lastManagerFocusReqMs = now;
     void invoke<void>("focus_manager_webview")
       .then(() => {
-        if (editable.isConnected && document.activeElement !== editable) {
+        if (editable.isConnected && document.hasFocus() && document.activeElement !== editable) {
           editable.focus({ preventScroll: true });
         }
       })
       .catch(() => {});
   };
   document.addEventListener("pointerdown", ensureDesktopManagerInputFocus, true);
-  document.addEventListener("focusin", ensureDesktopManagerInputFocus, true);
   window.addEventListener("dragover", (ev) => {
     if (hasTransferFiles(ev.dataTransfer)) {
       ev.preventDefault();

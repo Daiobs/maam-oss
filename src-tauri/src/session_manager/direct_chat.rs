@@ -376,14 +376,15 @@ impl SessionManager {
     {
       let _ = &self.protocol_cookie_read_lock;
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
+      let base_key = base_account_key(key);
       let in_warm_pool = {
         let locked = self.inner.lock().await;
-        locked.warm_pool.contains_key(key)
+        locked.warm_pool.contains_key(&base_key)
       };
       if !in_warm_pool {
         let now = now_ms();
         if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-          if let Some((header, ts)) = cache.get(key) {
+          if let Some((header, ts)) = cache.get(&base_key) {
             if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
               return Ok(header.clone());
             }
@@ -404,14 +405,14 @@ impl SessionManager {
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-            cache.insert(key.clone(), (header.clone(), now_ms()));
+            cache.insert(base_key, (header.clone(), now_ms()));
           }
           return Ok(header.clone());
         }
       }
       let now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-        if let Some((cached, ts)) = cache.get(key) {
+        if let Some((cached, ts)) = cache.get(&base_key) {
           if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
@@ -482,6 +483,27 @@ impl SessionManager {
       let _ = (app, spec, &self.protocol_cookie_read_lock, &self.windows_protocol_cookie_cache);
       Err("当前平台暂不支持协议 Cookie 读取".to_string())
     }
+  }
+
+  pub(crate) async fn read_protocol_cookie_header_cached_for_key(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    max_age_ms: u64,
+  ) -> Result<String, String> {
+    if key.provider_id.is_cue() || key.provider_id.is_xiaodou() {
+      return self.read_protocol_cookie_header_for_key(app, key).await;
+    }
+    let base_key = base_account_key(key);
+    let now = now_ms();
+    if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+      if let Some((cached, ts)) = cache.get(&base_key).or_else(|| cache.get(key)) {
+        if now.saturating_sub(*ts) < max_age_ms && !cached.trim().is_empty() {
+          return Ok(cached.clone());
+        }
+      }
+    }
+    self.read_protocol_cookie_header_for_key(app, key).await
   }
 
   pub(super) fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {

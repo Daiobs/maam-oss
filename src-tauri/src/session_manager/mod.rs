@@ -1636,6 +1636,8 @@ impl SessionManager {
         Arc::new(std::sync::Mutex::new(HashMap::new()));
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
+      let mut idle_empty_polls: u32 = 0;
+      let mut last_active_muse_key: Option<AccountKey> = None;
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
           if let Ok(mut g) = triggered_waiting.lock() {
@@ -1644,6 +1646,8 @@ impl SessionManager {
           if let Ok(mut c) = msg_auto_counts.lock() {
             c.clear();
           }
+          idle_empty_polls = 0;
+          last_active_muse_key = None;
           tokio::time::sleep(std::time::Duration::from_secs(2)).await;
           continue;
         }
@@ -1659,7 +1663,14 @@ impl SessionManager {
           }
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals, resolving_muse_accounts) = {
+        let (
+          targets,
+          pending_group_approvals,
+          pending_direct_approvals,
+          resolving_muse_accounts,
+          active_muse_key,
+          has_hot_muse_activity,
+        ) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
@@ -1783,8 +1794,31 @@ impl SessionManager {
               }
             }
           }
-          (out, group_ap, direct_ap, resolving_muse)
+          let active_muse_key = locked
+            .active_slot
+            .as_ref()
+            .map(|s| base_account_key(&s.account_key))
+            .filter(|k| k.provider_id.is_muse());
+          #[cfg(desktop)]
+          let has_in_flight_group_muse = locked
+            .in_flight_group_members
+            .keys()
+            .any(|k| k.provider_id.is_muse());
+          #[cfg(not(desktop))]
+          let has_in_flight_group_muse = false;
+          let has_hot_muse_activity = !group_ap.is_empty()
+            || !direct_ap.is_empty()
+            || locked
+              .recent_muse_activity_ms
+              .values()
+              .any(|ts| now.saturating_sub(*ts) <= 120_000)
+            || has_in_flight_group_muse;
+          (out, group_ap, direct_ap, resolving_muse, active_muse_key, has_hot_muse_activity)
         };
+        if active_muse_key != last_active_muse_key {
+          idle_empty_polls = 0;
+          last_active_muse_key = active_muse_key;
+        }
 
         for (gid, mid, aid, decision) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
@@ -1827,22 +1861,47 @@ impl SessionManager {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
+        let mut any_resolved = false;
         for (key, proxy_url) in targets {
           let cookie_header = mgr
-            .read_protocol_cookie_header_for_key(&app, &key)
+            .read_protocol_cookie_header_cached_for_key(&app, &key, 60_000)
             .await
             .unwrap_or_default();
           if cookie_header.trim().is_empty() {
             continue;
           }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
+          match crate::protocol_muse::poll_and_decide_pending_approvals(
             proxy_url.as_ref(),
             &cookie_header,
             pick_muse_auto_approve_decision,
           )
-          .await;
+          .await
+          {
+            Ok(count) if count > 0 => {
+              any_resolved = true;
+            }
+            Ok(_) => {}
+            Err(_) => {
+              mgr.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+            }
+          }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        if any_resolved || has_hot_muse_activity {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        } else {
+          idle_empty_polls = idle_empty_polls.saturating_add(1);
+          if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+          } else {
+            let delay_ms = match idle_empty_polls {
+              1 => 5_000,
+              2 => 10_000,
+              _ => 15_000,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+          }
+        }
       }
     });
   }
@@ -1861,20 +1920,26 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut tick_idx: u64 = 0;
       loop {
-        let notify_enabled = {
+        let (notify_enabled, only_when_background) = {
           let locked = mgr.inner.lock().await;
           let s = &locked.store.settings;
-          s.reply_notification_enabled || s.reply_sound_enabled
+          (
+            s.reply_notification_enabled || s.reply_sound_enabled,
+            s.notify_only_when_background,
+          )
         };
         if !notify_enabled {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
 
+        let win_focused = mgr.main_window_focused.load(Ordering::SeqCst);
         let targets: Vec<(AccountKey, String, String, String)> = {
           let now = now_ms();
-          let slow_tick = tick_idx % 6 == 0;
+          let slow_tick = tick_idx % 4 == 0;
           let locked = mgr.inner.lock().await;
+          let has_extra =
+            !locked.desktop_extra_blocked && !locked.desktop_extra_webviews.is_empty();
           let mut out = Vec::new();
           for (key, entry) in &locked.warm_pool {
             if !entry.paint_ready || entry.suspended.load(Ordering::SeqCst) {
@@ -1883,13 +1948,22 @@ impl SessionManager {
             if locked.in_flight_group_members.keys().any(|k| base_account_key(k) == *key) {
               continue;
             }
+            let is_same_active_chat = locked.active_group_id.is_none()
+              && !has_extra
+              && locked
+                .active_slot
+                .as_ref()
+                .is_some_and(|s| &s.account_key == key);
+            if only_when_background && win_focused && is_same_active_chat && !slow_tick {
+              continue;
+            }
             let is_visible = locked
               .active_slot
               .as_ref()
               .is_some_and(|s| &s.account_key == key)
               || (!locked.desktop_extra_blocked
                 && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key));
-            if !is_visible && now.saturating_sub(entry.last_used_ms) > 5 * 60_000 && !slow_tick {
+            if !is_visible && now.saturating_sub(entry.last_used_ms) > 2 * 60_000 && !slow_tick {
               continue;
             }
             let Some(acc) = locked
@@ -1916,7 +1990,8 @@ impl SessionManager {
           out
         };
 
-        if !targets.is_empty() {
+        let had_targets = !targets.is_empty();
+        if had_targets {
           for (key, label, short_name, alias) in targets {
             let Some(wv) = app.get_webview(&label) else {
               continue;
@@ -1950,7 +2025,7 @@ impl SessionManager {
         }
 
         tick_idx = tick_idx.wrapping_add(1);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(if had_targets { 3500 } else { 5000 })).await;
       }
     });
   }
@@ -3891,6 +3966,7 @@ impl SessionManager {
       }
     }
 
+    #[cfg(not(windows))]
     let has_active_committed = active_committed_label.is_some();
     if let Some(active_label) = active_committed_label {
       let active_in_extra = locked
@@ -4007,6 +4083,7 @@ impl SessionManager {
           }
         }
       }
+      #[cfg(not(windows))]
       if extra_rects.is_empty() && (!has_active_committed || locked.modal_active) {
         if let Some(mgr_wv) = app.get_webview("manager") {
           platform::raise_desktop_webview_to_front(&mgr_wv);

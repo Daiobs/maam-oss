@@ -4751,6 +4751,8 @@ impl SessionManager {
             60_000
           } else if !mgr.main_window_focused.load(Ordering::SeqCst) {
             30_000
+          } else if consecutive_auth_ticks >= 6 {
+            12_000
           } else {
             6_500
           });
@@ -4794,7 +4796,7 @@ impl SessionManager {
             has_confirmed_auth = false;
             next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
           } else {
-            next_delay_ms = Some(300);
+            next_delay_ms = Some(1500);
           }
         } else if !probe.page_error.is_empty() {
           consecutive_auth_ticks = 0;
@@ -5050,6 +5052,9 @@ impl SessionManager {
     }
 
     if store_changed {
+      if target.auth_state != AuthState::LoggedOut {
+        target.auth_updated_at_ms = now_ms();
+      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "待登录账号".to_string();
