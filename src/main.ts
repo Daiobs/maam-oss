@@ -10387,24 +10387,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 return `
           <div class="sync-section">
             ${providerTabsHtml}
-            <div class="self-hosted-status-card">
+            <div class="self-hosted-status-card" data-sync-status-card="official">
               <div class="self-hosted-status-head">
                 <div>
                   <div class="self-hosted-account-label">${tHtml("官方账号：{0}", escapeHtml(officialAcct.username))}</div>
                   <div class="self-hosted-server-url">${tHtml("官方端到端加密实时同步 · 本地加密上传，服务端仅存密文")}</div>
                 </div>
-                <span class="self-hosted-badge ${badgeClass}">${escapeHtml(badgeLabel)}${syncActive ? ` · seq #${seqVal}` : ""}</span>
+                <span class="self-hosted-badge ${badgeClass}" data-sync-badge>${escapeHtml(badgeLabel)}${syncActive ? ` · seq #${seqVal}` : ""}</span>
               </div>
-              ${
-                shStatus?.lastError
-                  ? `<div class="modal-hint">${escapeHtml(tBackend(shStatus.lastError))}</div>`
-                  : ""
-              }
-              ${
-                state.settings.webdav?.lastSyncStatus
-                  ? `<div class="modal-hint">${tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "")}</div>`
-                  : ""
-              }
+              <div class="modal-hint" data-sync-err ${shStatus?.lastError ? "" : 'style="display:none"'}>${shStatus?.lastError ? escapeHtml(tBackend(shStatus.lastError)) : ""}</div>
+              <div class="modal-hint" data-sync-last ${state.settings.webdav?.lastSyncStatus ? "" : 'style="display:none"'}>${state.settings.webdav?.lastSyncStatus ? tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "") : ""}</div>
               ${
                 linkedToOfficial && hasPassphrase
                   ? `
@@ -10481,24 +10473,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   return `
           <div class="sync-section">
             ${providerTabsHtml}
-            <div class="self-hosted-status-card">
+            <div class="self-hosted-status-card" data-sync-status-card="self_hosted">
               <div class="self-hosted-status-head">
                 <div>
                   <div class="self-hosted-account-label">${tHtml("已登录：{0}", escapeHtml(state.settings.webdav?.username || "-"))}</div>
                   <div class="self-hosted-server-url">${escapeHtml(state.settings.webdav?.url || "")}</div>
                 </div>
-                <span class="self-hosted-badge ${badgeClass}">${escapeHtml(badgeLabel)} · seq #${seqVal}</span>
+                <span class="self-hosted-badge ${badgeClass}" data-sync-badge>${escapeHtml(badgeLabel)} · seq #${seqVal}</span>
               </div>
-              ${
-                shStatus?.lastError
-                  ? `<div class="modal-hint">${escapeHtml(tBackend(shStatus.lastError))}</div>`
-                  : ""
-              }
-              ${
-                state.settings.webdav?.lastSyncStatus
-                  ? `<div class="modal-hint">${tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "")}</div>`
-                  : ""
-              }
+              <div class="modal-hint" data-sync-err ${shStatus?.lastError ? "" : 'style="display:none"'}>${shStatus?.lastError ? escapeHtml(tBackend(shStatus.lastError)) : ""}</div>
+              <div class="modal-hint" data-sync-last ${state.settings.webdav?.lastSyncStatus ? "" : 'style="display:none"'}>${state.settings.webdav?.lastSyncStatus ? tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "") : ""}</div>
               <div class="sync-ops-row">
                 <button id="sync-sh-pull-events-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedPullEventsBusy ? t("同步中...") : t("立即同步")}</button>
                 <button id="sync-webdav-push-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("上传中...") : t("上传快照")}</button>
@@ -17179,9 +17163,13 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+|(?:-{3,}|_{3,}|\*{3,})\s*$)/.test(lines[i]) &&
+      !/^\s*(?:#{1,6}\s+\S|>\s?|[-*+]\s+|\d+\.\s+|(?:-{3,}|_{3,}|\*{3,})\s*$)/.test(lines[i]) &&
       !(i + 1 < lines.length && isTableRow(lines[i]) && isTableSep(lines[i + 1]))
     ) {
+      pLines.push(lines[i]);
+      i++;
+    }
+    if (pLines.length === 0) {
       pLines.push(lines[i]);
       i++;
     }
@@ -22867,7 +22855,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
-      maxWarmDesktopViews: Math.max(2, Math.min(24, state.settings.maxWarmDesktopViews ?? 10)),
+      maxWarmDesktopViews: Math.max(
+        2,
+        Math.min(
+          24,
+          state.settings.maxWarmDesktopViews ?? (state.platform === "windows" ? 4 : 10)
+        )
+      ),
       idleReclaimMins: Math.max(0, Math.min(180, state.settings.idleReclaimMins ?? 30)),
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
@@ -30369,6 +30363,69 @@ const INPUT_FORM_MODAL_KINDS: ReadonlySet<ModalMode["kind"]> = new Set([
   "welfare",
 ]);
 
+function patchSyncModalStatusInPlace(nextSnap: ManagerSnapshot): boolean {
+  if (modal.kind !== "sync" || !snapshot) return false;
+  const card = document.querySelector<HTMLElement>("[data-sync-status-card]");
+  if (!card) return false;
+  const prevWd = snapshot.settings.webdav;
+  const nextWd = nextSnap.settings.webdav;
+  const prevAcct = snapshot.cloudAccount;
+  const nextAcct = nextSnap.cloudAccount;
+  const coreSame =
+    snapshot.accounts.length === nextSnap.accounts.length &&
+    Boolean(prevAcct?.loggedIn) === Boolean(nextAcct?.loggedIn) &&
+    (prevAcct?.username ?? "") === (nextAcct?.username ?? "") &&
+    Boolean(prevAcct?.isOfficial) === Boolean(nextAcct?.isOfficial) &&
+    (prevWd?.provider ?? "") === (nextWd?.provider ?? "") &&
+    Boolean(prevWd?.autoSyncEnabled) === Boolean(nextWd?.autoSyncEnabled) &&
+    Boolean(prevWd?.authToken) === Boolean(nextWd?.authToken);
+  if (!coreSame) return false;
+
+  const mode = card.dataset.syncStatusCard;
+  const shStatus = nextSnap.selfHostedSyncStatus;
+  const syncActive = mode === "official" ? Boolean(nextWd?.autoSyncEnabled) : true;
+  const badgeClass = !syncActive
+    ? "offline"
+    : shStatus?.connected
+      ? "online"
+      : shStatus?.connecting
+        ? "connecting"
+        : "offline";
+  const badgeLabel = !syncActive
+    ? t("未开启")
+    : shStatus?.connected
+      ? t("已实时连接")
+      : shStatus?.connecting
+        ? t("连接中...")
+        : t("未实时连接");
+  const seqVal = shStatus?.latestSeq ?? nextWd?.syncEventsCursor ?? 0;
+
+  const badgeEl = card.querySelector<HTMLElement>("[data-sync-badge]");
+  if (badgeEl) {
+    badgeEl.className = `self-hosted-badge ${badgeClass}`;
+    badgeEl.textContent = `${badgeLabel}${syncActive ? ` · seq #${seqVal}` : ""}`;
+  }
+  const errEl = card.querySelector<HTMLElement>("[data-sync-err]");
+  if (errEl) {
+    const errText = shStatus?.lastError ? tBackend(shStatus.lastError) : "";
+    errEl.textContent = errText;
+    errEl.style.display = errText ? "" : "none";
+  }
+  const lastEl = card.querySelector<HTMLElement>("[data-sync-last]");
+  if (lastEl) {
+    const statusText = nextWd?.lastSyncStatus ? tBackend(nextWd.lastSyncStatus) : "";
+    lastEl.textContent = statusText
+      ? t(
+          "最近同步：{0}{1}",
+          statusText,
+          nextWd?.lastSyncAtMs ? ` (${formatLocalDateTime(nextWd.lastSyncAtMs)})` : ""
+        )
+      : "";
+    lastEl.style.display = statusText ? "" : "none";
+  }
+  return true;
+}
+
 function shouldDeferStateChangedWhileModalOpen(
   prevSnapshot: ManagerSnapshot | null,
   nextSnapshot: ManagerSnapshot
@@ -30410,6 +30467,9 @@ function shouldDeferStateChangedWhileModalOpen(
     );
     if (focusedInsideModal) return true;
     if (prevSnapshot && syncModalVisualSignature(prevSnapshot) === syncModalVisualSignature(nextSnapshot)) {
+      return true;
+    }
+    if (patchSyncModalStatusInPlace(nextSnapshot)) {
       return true;
     }
     return false;
@@ -30521,6 +30581,31 @@ async function bootstrap(): Promise<void> {
     },
     true
   );
+  let lastManagerFocusReqMs = 0;
+  const ensureDesktopManagerInputFocus = (ev: Event): void => {
+    if (snapshot && isMobilePlatform(snapshot.platform)) return;
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) return;
+    const editable =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target.isContentEditable
+        ? target
+        : target.closest<HTMLElement>("input, textarea, [contenteditable]");
+    if (!editable) return;
+    const now = Date.now();
+    if (now - lastManagerFocusReqMs < 200) return;
+    lastManagerFocusReqMs = now;
+    void invoke<void>("focus_manager_webview")
+      .then(() => {
+        if (editable.isConnected && document.activeElement !== editable) {
+          editable.focus({ preventScroll: true });
+        }
+      })
+      .catch(() => {});
+  };
+  document.addEventListener("pointerdown", ensureDesktopManagerInputFocus, true);
+  document.addEventListener("focusin", ensureDesktopManagerInputFocus, true);
   window.addEventListener("dragover", (ev) => {
     if (hasTransferFiles(ev.dataTransfer)) {
       ev.preventDefault();
@@ -30545,6 +30630,49 @@ async function bootstrap(): Promise<void> {
     activeComposerPasteHandler(ev);
   });
 
+  const STREAM_RENDER_INTERVAL_MS = 100;
+  const streamRenderStates = new Map<string, { timer: number | null; lastPaintMs: number }>();
+  const clearPendingStreamRenders = (): void => {
+    for (const st of streamRenderStates.values()) {
+      if (st.timer !== null) {
+        window.clearTimeout(st.timer);
+        st.timer = null;
+      }
+    }
+    streamRenderStates.clear();
+  };
+  const paintStreamMessageNow = (key: string, id: string): void => {
+    if (!snapshot) return;
+    const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
+    const chat = group
+      ? undefined
+      : snapshot.cueDirectChats?.find(
+          (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
+        );
+    const message =
+      (group ?? chat)?.messages.find((entry) => entry.id === id) ??
+      chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+    if (!message || !["streaming", "queued", "sending"].includes(message.status)) return;
+    const container = document.querySelector<HTMLElement>(
+      `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+    );
+    if (!container) return;
+    const body = container.querySelector<HTMLElement>(
+      `.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`
+    );
+    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
+      if (imeComposing) pendingRenderAfterComposition = true;
+      else rerenderPreservingScroll();
+      return;
+    }
+    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    body.innerHTML = renderMessageTextWithMentions(
+      message.content,
+      group ? computeGroupMemberAliasesForRender(snapshot, group) : []
+    );
+    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+  };
+
   await Promise.allSettled([
     withBootTimeout(
       listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
@@ -30560,17 +30688,31 @@ async function bootstrap(): Promise<void> {
       message.status = "streaming";
     }
     message.content = content;
-    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (!container) return;
-    const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
-    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
-      if (imeComposing) pendingRenderAfterComposition = true;
-      else rerenderPreservingScroll();
-      return;
+    const stateKey = `${key}:${id}`;
+    const now = Date.now();
+    let st = streamRenderStates.get(stateKey);
+    if (!st) {
+      st = { timer: null, lastPaintMs: 0 };
+      streamRenderStates.set(stateKey, st);
     }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
-    body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    const elapsed = now - st.lastPaintMs;
+    if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+      if (st.timer !== null) {
+        window.clearTimeout(st.timer);
+        st.timer = null;
+      }
+      st.lastPaintMs = now;
+      paintStreamMessageNow(key, id);
+    } else if (st.timer === null) {
+      st.timer = window.setTimeout(() => {
+        const cur = streamRenderStates.get(stateKey);
+        if (cur) {
+          cur.timer = null;
+          cur.lastPaintMs = Date.now();
+        }
+        paintStreamMessageNow(key, id);
+      }, STREAM_RENDER_INTERVAL_MS - elapsed);
+    }
       }, { target: "manager" }),
       3000,
       "listen:manager-stream-text"
@@ -30609,6 +30751,7 @@ async function bootstrap(): Promise<void> {
       pendingRenderAfterComposition = true;
       return;
     }
+    clearPendingStreamRenders();
     if (
       modal.kind === "none" &&
       document.activeElement?.id === "group-chat-input" &&

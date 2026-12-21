@@ -1273,6 +1273,16 @@ async fn set_modal_active(
 }
 
 #[tauri::command]
+async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以请求焦点".to_string());
+  }
+  #[cfg(desktop)]
+  platform::focus_desktop_webview(&webview);
+  Ok(())
+}
+
+#[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4117,6 +4127,8 @@ pub fn run() {
         #[cfg(not(windows))]
         let _ = _manager_wv.set_zoom(initial_zoom);
 
+        platform::focus_desktop_webview(&_manager_wv);
+
         if restore_maximized {
           let _ = main_window.maximize();
         }
@@ -4168,7 +4180,6 @@ pub fn run() {
               let app_inner = app_for_resize.clone();
               let mgr_inner = Arc::clone(&mgr_for_resize);
               tauri::async_runtime::spawn(async move {
-                #[cfg(windows)]
                 mgr_inner.recompute_desktop_bounds(&app_inner).await;
                 mgr_inner.trigger_silent_sync(&app_inner, false).await;
                 mgr_inner.trigger_cloud_pull_on_resume(&app_inner, 60_000);
@@ -4324,6 +4335,7 @@ pub fn run() {
       pick_download_directory,
       switch_account,
       set_modal_active,
+      focus_manager_webview,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

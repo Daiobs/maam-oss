@@ -61,6 +61,7 @@ const APP_COMMANDS: &[&str] = &[
   "pick_download_directory",
   "switch_account",
   "set_modal_active",
+  "focus_manager_webview",
   "set_ui_zoom",
   "set_desktop_drawer_open",
   "set_desktop_left_pane_width",

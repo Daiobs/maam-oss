@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-focus-manager-webview"
+description = "Enables the focus_manager_webview command without any pre-configured scope."
+commands.allow = ["focus_manager_webview"]
+
+[[permission]]
+identifier = "deny-focus-manager-webview"
+description = "Denies the focus_manager_webview command without any pre-configured scope."
+commands.deny = ["focus_manager_webview"]

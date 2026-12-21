@@ -1993,6 +1993,39 @@ pub fn raise_windows_webview_to_front(webview: &tauri::Webview) {
   });
 }
 
+#[cfg(windows)]
+pub fn focus_windows_webview(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|platform_wv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+
+    let controller = platform_wv.controller();
+    let mut hwnd = HWND::default();
+    if controller.ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+      let cur = GetFocus();
+      if !cur.is_invalid() && (cur == hwnd || IsChild(hwnd, cur).as_bool()) {
+        return;
+      }
+      let _ = SetFocus(Some(hwnd));
+    }
+    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+  });
+}
+
+#[cfg(desktop)]
+pub fn focus_desktop_webview(webview: &tauri::Webview) {
+  #[cfg(windows)]
+  focus_windows_webview(webview);
+  #[cfg(target_os = "macos")]
+  {
+    let _ = webview.set_focus();
+  }
+  #[cfg(not(any(target_os = "macos", windows)))]
+  let _ = webview;
+}
+
 #[cfg(desktop)]
 pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
   #[cfg(target_os = "macos")]
@@ -5188,7 +5221,7 @@ pub async fn authenticate_macos_web_session(
 
 #[cfg(windows)]
 pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::PathBuf {
-  base_dir.join("manager-webview2-sw-render.flag")
+  base_dir.join("manager-webview2-sw-render-v2.flag")
 }
 
 #[cfg(windows)]
@@ -5221,6 +5254,7 @@ pub fn windows_os_build_number() -> Option<u32> {
 
 #[cfg(windows)]
 pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool {
+  let _ = std::fs::remove_file(base_dir.join("manager-webview2-sw-render.flag"));
   let flag_path = windows_manager_sw_flag_path(base_dir);
   if let Ok(v) = std::env::var("MAAM_WEBVIEW2_SW") {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -5249,7 +5283,7 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
 #[cfg(windows)]
 pub fn windows_manager_webview_args(software_render: bool) -> String {
   if software_render {
-    "--disable-gpu --disable-gpu-compositing --disable-gpu-sandbox --disable-direct-composition --disable-renderer-accessibility --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    "--disable-gpu --disable-gpu-compositing --disable-gpu-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
   } else {
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
   }
@@ -5311,7 +5345,6 @@ pub fn attach_windows_manager_recovery(
         let is_fatal_render_or_gpu = kind
           == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
           || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-          || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
           || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED;
         if is_fatal_render_or_gpu {
           if let Some(parent) = flag_cb.parent() {

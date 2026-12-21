@@ -3240,7 +3240,7 @@ impl SessionManager {
           captured_identity_hint: None,
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
-          last_used_ms: 0,
+          last_used_ms: now_ms(),
           alive_flag: Arc::clone(&alive_flag),
           suspended: Arc::new(AtomicBool::new(false)),
         },
@@ -5075,6 +5075,7 @@ impl SessionManager {
     view_instance_id: u64,
   ) {
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+    self.invalidate_sync_cookie_cache(&base_account_key(&key));
     if key.provider_id.is_cue() {
       self.stop_cue_realtime_listener(&key.uuid);
     }
@@ -5425,6 +5426,7 @@ impl SessionManager {
 
     if became_authenticated {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+      self.invalidate_sync_cookie_cache(&base_account_key(&key));
     }
     if let Some(title) = fg_title {
       #[cfg(desktop)]

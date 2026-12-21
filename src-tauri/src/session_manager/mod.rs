@@ -59,6 +59,29 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 const MAX_CONCURRENT_PREWARMS: usize = 3;
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CloudAutoPushOutcome {
+  Skipped,
+  Succeeded,
+  RetryableError,
+  FatalPassphrase(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloudAutoPushTrigger {
+  Dirty,
+  Periodic,
+  Immediate,
+}
+
+#[derive(Default)]
+pub(super) struct CloudAutoPushState {
+  last_push_at: Option<std::time::Instant>,
+  consecutive_failures: u32,
+  next_retry_at: Option<std::time::Instant>,
+  fatal_passphrase: Option<String>,
+}
+
 mod webview_scripts;
 use webview_scripts::*;
 
@@ -1100,6 +1123,8 @@ pub struct SessionManager {
   last_resume_pull_ms: AtomicU64,
   last_events_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
+  cloud_push_state: std::sync::Mutex<CloudAutoPushState>,
+  sync_cookie_cache: std::sync::Mutex<HashMap<String, Vec<crate::platform::ImportedCookieSpec>>>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
   #[cfg(desktop)]
@@ -1280,6 +1305,8 @@ impl SessionManager {
       last_resume_pull_ms: AtomicU64::new(0),
       last_events_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
+      cloud_push_state: std::sync::Mutex::new(CloudAutoPushState::default()),
+      sync_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
       #[cfg(desktop)]
@@ -1977,6 +2004,25 @@ impl SessionManager {
 
   pub(crate) fn mark_store_dirty(&self) {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+  }
+
+  pub(super) fn reset_cloud_auto_push_backoff(&self) {
+    let mut st = self
+      .cloud_push_state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    st.consecutive_failures = 0;
+    st.next_retry_at = None;
+    st.fatal_passphrase = None;
+  }
+
+  pub(super) fn invalidate_sync_cookie_cache(&self, key: &AccountKey) {
+    let key_str = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+    let mut cache = self
+      .sync_cookie_cache
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    cache.remove(&key_str);
   }
 
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
@@ -2961,7 +3007,8 @@ impl SessionManager {
     let mgr_sh_dirty = Arc::clone(self);
     let app_sh_dirty = app.clone();
     tauri::async_runtime::spawn(async move {
-      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+      interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       interval.tick().await;
       loop {
         interval.tick().await;
@@ -2986,8 +3033,9 @@ impl SessionManager {
         if !sh_ready {
           continue;
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        mgr_sh_dirty.run_cloud_auto_push(&app_sh_dirty, true).await;
+        let _ = mgr_sh_dirty
+          .run_cloud_auto_push(&app_sh_dirty, CloudAutoPushTrigger::Dirty)
+          .await;
       }
     });
 
@@ -3036,8 +3084,8 @@ impl SessionManager {
         if interval_mins > 0 {
           mgr_periodic.trigger_silent_sync(&app_periodic, false).await;
         }
-        mgr_periodic
-          .run_cloud_auto_push(&app_periodic, false)
+        let _ = mgr_periodic
+          .run_cloud_auto_push(&app_periodic, CloudAutoPushTrigger::Periodic)
           .await;
       }
     });
@@ -3859,7 +3907,7 @@ impl SessionManager {
             if locked.modal_active && extra_rects.is_empty() {
               if let Some(mgr_wv) = app.get_webview("manager") {
                 platform::raise_desktop_webview_to_front(&mgr_wv);
-                let _ = mgr_wv.set_focus();
+                platform::focus_desktop_webview(&mgr_wv);
               }
             }
           } else {
@@ -3891,6 +3939,9 @@ impl SessionManager {
     } else if extra_rects.is_empty() {
       if let Some(mgr_wv) = app.get_webview("manager") {
         platform::raise_desktop_webview_to_front(&mgr_wv);
+        if locked.modal_active || main_win.is_focused().unwrap_or(false) {
+          platform::focus_desktop_webview(&mgr_wv);
+        }
         #[cfg(target_os = "macos")]
         {
           if let Some(loading_label) =
