@@ -5232,9 +5232,6 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
       _ => {}
     }
   }
-  if windows_os_build_number().is_some_and(|build| build >= 26300) {
-    return true;
-  }
   if let Ok(meta) = std::fs::metadata(&flag_path) {
     if let Ok(modified) = meta.modified() {
       if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {

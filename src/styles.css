@@ -1477,8 +1477,8 @@ body,
   position: absolute;
   inset: 56px 0 0 0;
   background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   padding: 16px 12px;
   display: flex;
   flex-direction: column;
@@ -13010,17 +13010,20 @@ body.wx-col-resizing * {
 :root[data-platform="windows"] .wx-desktop .wx-rail.wx-split-right-rail.lg-dock-rail,
 :root[data-platform="windows"] .wx-desktop .wx-stage,
 :root[data-platform="windows"] .wx-desktop .glass-topbar,
-:root[data-platform="windows"] .wx-desktop .glass-split-left-card {
+:root[data-platform="windows"] .wx-desktop .glass-split-left-card,
+:root[data-platform="windows"] .wx-desktop .sponsor-banner-strip,
+:root[data-platform="windows"] .wx-desktop .sidebar-sponsor-zone {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
 
 :root[data-platform="windows"] .wx-desktop > .inline-modal .modal-card,
 :root[data-platform="windows"] .wx-desktop .wx-plus-menu {
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
+:root[data-perf-mode="true"] .wx-desktop > .inline-modal,
 :root[data-perf-mode="true"] .wx-desktop .wx-rail,
 :root[data-perf-mode="true"] .wx-desktop .wx-middle-col,
 :root[data-perf-mode="true"] .wx-desktop .wx-split-social-list-col,
@@ -13030,7 +13033,9 @@ body.wx-col-resizing * {
 :root[data-perf-mode="true"] .wx-desktop .glass-topbar,
 :root[data-perf-mode="true"] .wx-desktop .glass-split-left-card,
 :root[data-perf-mode="true"] .wx-desktop > .inline-modal .modal-card,
-:root[data-perf-mode="true"] .wx-desktop .wx-plus-menu {
+:root[data-perf-mode="true"] .wx-desktop .wx-plus-menu,
+:root[data-perf-mode="true"] .wx-desktop .sponsor-banner-strip,
+:root[data-perf-mode="true"] .wx-desktop .sidebar-sponsor-zone {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   box-shadow: none !important;
