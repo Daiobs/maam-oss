@@ -4485,15 +4485,17 @@ const welfareState: {
   unclaimedCount: 0,
 };
 
-function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_pool" | "banner" | "sidebar_card"): void {
+function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_pool" | "account_proxy" | "banner" | "sidebar_card"): void {
   const prefix =
     slot === "proxy_pool"
       ? "sp.pp.imp."
-      : slot === "banner"
-        ? "sp.bn.imp."
-        : slot === "sidebar_card"
-          ? "sp.sb.imp."
-          : "sp.imp.";
+      : slot === "account_proxy"
+        ? "sp.ap.imp."
+        : slot === "banner"
+          ? "sp.bn.imp."
+          : slot === "sidebar_card"
+            ? "sp.sb.imp."
+            : "sp.imp.";
   for (const sp of items) {
     if (!sp?.id) continue;
     const key = `${prefix}${sp.id}`;
@@ -4503,7 +4505,7 @@ function trackSponsorImpressions(items: SponsorItem[], slot: "welfare" | "proxy_
   }
 }
 
-function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool" | "banner" | "sidebar_card"): boolean {
+function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool" | "account_proxy" | "banner" | "sidebar_card"): boolean {
   const pls = Array.isArray(item.placements) && item.placements.length > 0 ? item.placements : ["welfare"];
   if (slot === "welfare") {
     return pls.includes("welfare") || pls.includes("sponsor_page");
@@ -4521,6 +4523,12 @@ function getActiveProxyPoolSponsors(): SponsorItem[] {
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
+}
+
+function getActiveAccountProxySponsors(): SponsorItem[] {
+  const sp = welfareState.sponsors;
+  if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
+  return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "account_proxy"));
 }
 
 function getActiveBannerSponsors(): SponsorItem[] {
@@ -4972,22 +4980,26 @@ function bindSponsorClickTargets(scope: ParentNode): void {
       const slot =
         rawSlot === "proxy_pool"
           ? "proxy_pool"
-          : rawSlot === "banner"
-            ? "banner"
-            : rawSlot === "sidebar_card"
-              ? "sidebar_card"
-              : "welfare";
+          : rawSlot === "account_proxy"
+            ? "account_proxy"
+            : rawSlot === "banner"
+              ? "banner"
+              : rawSlot === "sidebar_card"
+                ? "sidebar_card"
+                : "welfare";
       const coupon = target.dataset.sponsorCoupon ?? "";
       if (!url) return;
       if (spId) {
         trackFeature(
           slot === "proxy_pool"
             ? `sp.pp.clk.${spId}`
-            : slot === "banner"
-              ? `sp.bn.clk.${spId}`
-              : slot === "sidebar_card"
-                ? `sp.sb.clk.${spId}`
-                : `sp.clk.${spId}`
+            : slot === "account_proxy"
+              ? `sp.ap.clk.${spId}`
+              : slot === "banner"
+                ? `sp.bn.clk.${spId}`
+                : slot === "sidebar_card"
+                  ? `sp.sb.clk.${spId}`
+                  : `sp.clk.${spId}`
         );
       }
       if (coupon && target instanceof HTMLButtonElement && !target.classList.contains("sponsor-banner-img-btn") && !target.classList.contains("welfare-sponsor-banner-box")) {
@@ -5321,7 +5333,8 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   const prevBannerSig = sigOf(getVisibleBannerSponsors());
   const prevSidebarSig = sigOf(getVisibleSidebarSponsors());
   const prevSponsorsKey = `${getActiveWelfareSponsors().length}|${prevBannerSig}|${prevSidebarSig}|${isSponsorBannerDismissible()}|${getSponsorSidebarLayout()}|${welfareState.sponsors?.carouselIntervalSec ?? 6}|${welfareState.sponsors?.carouselOrder ?? "weight"}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
-  const prevPoolCount = getActiveProxyPoolSponsors().length;
+  const prevPoolSig = sigOf(getActiveProxyPoolSponsors());
+  const prevAccountProxySig = sigOf(getActiveAccountProxySponsors());
   const prevUnclaimed = getUnclaimedWinsCount();
   const task = (async () => {
     try {
@@ -5369,15 +5382,16 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
       const nextBannerSig = sigOf(getVisibleBannerSponsors());
       const nextSidebarSig = sigOf(getVisibleSidebarSponsors());
       const nextSponsorsKey = `${getActiveWelfareSponsors().length}|${nextBannerSig}|${nextSidebarSig}|${isSponsorBannerDismissible()}|${getSponsorSidebarLayout()}|${welfareState.sponsors?.carouselIntervalSec ?? 6}|${welfareState.sponsors?.carouselOrder ?? "weight"}|${welfareState.sponsors?.entryText ?? ""}|${welfareState.sponsors?.entryBadge ?? ""}`;
-      const nextPoolCount = getActiveProxyPoolSponsors().length;
+      const nextPoolSig = sigOf(getActiveProxyPoolSponsors());
+      const nextAccountProxySig = sigOf(getActiveAccountProxySponsors());
       const nextUnclaimed = getUnclaimedWinsCount();
       if (
         !silent ||
         nextTopbar !== prevTopbar ||
         nextSponsorsKey !== prevSponsorsKey ||
-        nextPoolCount !== prevPoolCount ||
+        nextPoolSig !== prevPoolSig ||
+        nextAccountProxySig !== prevAccountProxySig ||
         nextUnclaimed !== prevUnclaimed ||
-        modal.kind === "sponsors" ||
         modal.kind === "welfare" ||
         modal.kind === "proxy-pool" ||
         modal.kind === "account"
@@ -5647,30 +5661,258 @@ function renderSponsorCardsHtml(
   `;
 }
 
-function renderProxyPoolIpSponsorControl(isOpen: boolean, disabled: boolean): string {
-  const items = getActiveProxyPoolSponsors();
-  if (items.length === 0) return "";
-  const hasCoupon = items.some((it) => Boolean(it.couponCode));
-  const label =
-    items.length === 1
-      ? t("住宅 IP · {0}", items[0].name.slice(0, 12))
-      : t("住宅 IP ({0})", items.length);
-  const badgeHtml = hasCoupon ? `<span class="welfare-entry-badge accent">${tHtml("赞助")}</span>` : "";
-  return `<button id="pool-ip-sponsor-btn" class="btn mini-test-btn pool-ip-sponsor-btn ${isOpen ? "active" : ""}" type="button" title="${tHtml("查看第三方住宅 IP 赞助信息")}" ${disabled ? "disabled" : ""}><span>${escapeHtml(label)}</span>${badgeHtml}</button>`;
+type InlineProxySponsorSlot = "proxy_pool" | "account_proxy";
+
+const inlineProxySponsorState: Record<
+  InlineProxySponsorSlot,
+  { index: number; rootHovered: boolean; tabsHovered: boolean; timer: number | null; timerKey: string }
+> = {
+  proxy_pool: { index: 0, rootHovered: false, tabsHovered: false, timer: null, timerKey: "" },
+  account_proxy: { index: 0, rootHovered: false, tabsHovered: false, timer: null, timerKey: "" },
+};
+
+function getInlineProxySponsors(slot: InlineProxySponsorSlot): SponsorItem[] {
+  return slot === "account_proxy"
+    ? getActiveAccountProxySponsors()
+    : getActiveProxyPoolSponsors();
 }
 
-function renderProxyPoolIpSponsorPanel(): string {
-  const items = getActiveProxyPoolSponsors();
+function renderInlineProxySponsorTabs(slot: InlineProxySponsorSlot): string {
+  const items = getInlineProxySponsors(slot);
   if (items.length === 0) return "";
+  const st = inlineProxySponsorState[slot];
+  if (st.index >= items.length) st.index = 0;
   return `
-    <div class="pool-ip-sponsor-panel">
-      <div class="pool-ip-sponsor-head">
-        <span class="pool-ip-sponsor-title">${tHtml("第三方住宅 IP 赞助")} <span class="modal-hint" style="margin:0">(${items.length})</span></span>
-        <button id="pool-ip-sponsor-close-btn" class="mini-link-btn" type="button">${tHtml("收起")}</button>
-      </div>
-      ${renderSponsorCardsHtml(items, true, "proxy_pool")}
+    <div class="inline-proxy-sponsor-tabs" data-inline-proxy-tabs="${slot}" role="tablist">
+      ${items
+        .map((it, i) => {
+          const initial = Array.from((it.name || "").trim())[0]?.toUpperCase() || "★";
+          const iconHtml = it.logoUrl
+            ? `<img class="inline-proxy-sponsor-pill-logo" src="${escapeHtml(it.logoUrl)}" alt="" draggable="false" />`
+            : `<span class="inline-proxy-sponsor-pill-initial">${escapeHtml(initial)}</span>`;
+          const active = i === st.index;
+          const title = `${it.name}${it.tagline ? ` · ${it.tagline}` : ""}`;
+          return `<button class="inline-proxy-sponsor-pill ${active ? "active" : ""}" type="button" role="tab" aria-selected="${active}" data-inline-proxy-pill="${slot}:${i}" title="${escapeHtml(title)}">${iconHtml}<span class="inline-proxy-sponsor-pill-name">${escapeHtml(it.name)}</span></button>`;
+        })
+        .join("")}
     </div>
   `;
+}
+
+function renderInlineProxySponsorStrip(slot: InlineProxySponsorSlot): string {
+  const items = getInlineProxySponsors(slot);
+  if (items.length === 0) return "";
+  const st = inlineProxySponsorState[slot];
+  if (st.index >= items.length) st.index = 0;
+  const sp = items[st.index];
+  if (!sp) return "";
+  const isMob = currentBannerMode() === "mobile";
+  const imgSrc = (
+    isMob
+      ? sp.mobileBannerUrl || sp.bannerUrl || ""
+      : sp.desktopBannerUrl || sp.bannerUrl || ""
+  ).trim();
+  const previewBadgeHtml =
+    sp.visibility === "admin_only"
+      ? `<span class="welfare-sponsor-badge tone-preview">${tHtml("仅管理员")}</span>`
+      : "";
+  const badgeTone = sp.badgeTone === "hot" || sp.badgeTone === "new" ? sp.badgeTone : "accent";
+  const badgeHtml = sp.badge
+    ? `<span class="welfare-sponsor-badge tone-${badgeTone}">${escapeHtml(sp.badge)}</span>`
+    : `<span class="inline-proxy-sponsor-tag">${tHtml("赞助")}</span>`;
+
+  if (imgSrc) {
+    return `
+      <div class="inline-proxy-sponsor is-image" data-inline-proxy-root="${slot}" data-inline-proxy-id="${escapeHtml(sp.id)}">
+        <button class="sponsor-banner-img-btn inline-proxy-sponsor-img-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
+          <img class="inline-proxy-sponsor-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(sp.name)}" draggable="false" />
+        </button>
+        <div class="inline-proxy-sponsor-overlay">
+          ${previewBadgeHtml}
+          <span class="inline-proxy-sponsor-ad-pill">${tHtml("赞助")}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  const initial = Array.from((sp.name || "").trim())[0]?.toUpperCase() || "★";
+  const logoHtml = sp.logoUrl
+    ? `<img src="${escapeHtml(sp.logoUrl)}" alt="${escapeHtml(sp.name)}" class="inline-proxy-sponsor-logo-img" draggable="false" />`
+    : `<span>${escapeHtml(initial)}</span>`;
+  const couponBtn = sp.couponCode
+    ? `<button class="inline-proxy-sponsor-coupon" data-sponsor-copy="${escapeHtml(sp.couponCode)}" data-sponsor-id="${escapeHtml(sp.id)}" title="${tHtml("点击复制优惠码")}" type="button">${escapeHtml(sp.couponCode)}</button>`
+    : "";
+
+  return `
+    <div class="inline-proxy-sponsor is-rich" data-inline-proxy-root="${slot}" data-inline-proxy-id="${escapeHtml(sp.id)}">
+      <div class="inline-proxy-sponsor-row">
+        <div class="inline-proxy-sponsor-main" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" role="button" tabindex="0">
+          <div class="inline-proxy-sponsor-logo">${logoHtml}</div>
+          <div class="inline-proxy-sponsor-info">
+            <div class="inline-proxy-sponsor-title-row">
+              <span class="inline-proxy-sponsor-name">${escapeHtml(sp.name)}</span>
+              ${badgeHtml}
+              ${previewBadgeHtml}
+            </div>
+            ${sp.tagline ? `<div class="inline-proxy-sponsor-tagline">${escapeHtml(sp.tagline)}</div>` : ""}
+          </div>
+        </div>
+        <div class="inline-proxy-sponsor-actions">
+          ${couponBtn}
+          <button class="btn primary mini-test-btn inline-proxy-sponsor-cta" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" type="button">${escapeHtml(sp.ctaText || t("前往了解"))} ↗</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function syncInlineProxySponsorTabsActive(slot: InlineProxySponsorSlot): void {
+  const tabsEl = document.querySelector<HTMLElement>(`[data-inline-proxy-tabs="${slot}"]`);
+  if (!tabsEl) return;
+  const st = inlineProxySponsorState[slot];
+  tabsEl.querySelectorAll<HTMLButtonElement>("[data-inline-proxy-pill]").forEach((btn) => {
+    const raw = btn.dataset.inlineProxyPill ?? "";
+    const parts = raw.split(":");
+    const idx = Number(parts[1]);
+    const active = idx === st.index;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+}
+
+function syncInlineProxySponsorRotation(
+  slot: InlineProxySponsorSlot,
+  itemCount: number,
+  forceRestart = false
+): void {
+  const st = inlineProxySponsorState[slot];
+  if (itemCount <= 1) {
+    if (st.timer !== null) {
+      window.clearTimeout(st.timer);
+      st.timer = null;
+    }
+    st.timerKey = "";
+    return;
+  }
+  const items = getInlineProxySponsors(slot);
+  if (items.length <= 1) {
+    syncInlineProxySponsorRotation(slot, 0);
+    return;
+  }
+  const curIdx = st.index % items.length;
+  const curItem = items[curIdx];
+  const delayMs = getSponsorSlideDurationMs(curItem);
+  const key = `${curIdx}|${curItem?.id ?? ""}|${delayMs}|${items.length}`;
+  if (!forceRestart && st.timer !== null && st.timerKey === key) {
+    return;
+  }
+  if (st.timer !== null) {
+    window.clearTimeout(st.timer);
+    st.timer = null;
+  }
+  st.timerKey = key;
+  st.timer = window.setTimeout(() => {
+    st.timer = null;
+    st.timerKey = "";
+    const curEl = document.querySelector<HTMLElement>(`[data-inline-proxy-root="${slot}"]`);
+    if (!curEl) return;
+    const latest = getInlineProxySponsors(slot);
+    if (latest.length <= 1) return;
+    if (st.rootHovered || st.tabsHovered || document.visibilityState === "hidden") {
+      syncInlineProxySponsorRotation(slot, latest.length, true);
+      return;
+    }
+    st.index = (st.index + 1) % latest.length;
+    patchInlineProxySponsorInPlace(slot, false);
+  }, delayMs);
+}
+
+function bindInlineProxySponsorRoot(
+  root: HTMLElement,
+  slot: InlineProxySponsorSlot,
+  forceRestart = false
+): void {
+  const items = getInlineProxySponsors(slot);
+  const curId = root.dataset.inlineProxyId;
+  const curItem = items.find((it) => it.id === curId);
+  if (curItem) {
+    trackSponsorImpressions([curItem], slot);
+  }
+  const st = inlineProxySponsorState[slot];
+  syncInlineProxySponsorRotation(slot, items.length, forceRestart);
+  root.addEventListener("mouseenter", () => {
+    st.rootHovered = true;
+  });
+  root.addEventListener("mouseleave", () => {
+    st.rootHovered = false;
+  });
+}
+
+function bindInlineProxySponsorTabs(tabsEl: HTMLElement, slot: InlineProxySponsorSlot): void {
+  const st = inlineProxySponsorState[slot];
+  tabsEl.addEventListener("mouseenter", () => {
+    st.tabsHovered = true;
+  });
+  tabsEl.addEventListener("mouseleave", () => {
+    st.tabsHovered = false;
+  });
+  tabsEl.querySelectorAll<HTMLButtonElement>("[data-inline-proxy-pill]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const raw = btn.dataset.inlineProxyPill ?? "";
+      const parts = raw.split(":");
+      const idx = Number(parts[1]);
+      const items = getInlineProxySponsors(slot);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= items.length) return;
+      st.index = idx;
+      patchInlineProxySponsorInPlace(slot, true);
+    });
+  });
+}
+
+function patchInlineProxySponsorInPlace(
+  slot: InlineProxySponsorSlot,
+  forceRestart = false
+): void {
+  const curEl = document.querySelector<HTMLElement>(`[data-inline-proxy-root="${slot}"]`);
+  if (!curEl) {
+    syncInlineProxySponsorRotation(slot, 0);
+    return;
+  }
+  const html = renderInlineProxySponsorStrip(slot);
+  if (!html) {
+    curEl.remove();
+    syncInlineProxySponsorRotation(slot, 0);
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  const nextEl = tpl.content.firstElementChild as HTMLElement | null;
+  if (!nextEl) return;
+  inlineProxySponsorState[slot].rootHovered = false;
+  curEl.replaceWith(nextEl);
+  bindSponsorClickTargets(nextEl);
+  bindInlineProxySponsorRoot(nextEl, slot, forceRestart);
+  syncInlineProxySponsorTabsActive(slot);
+}
+
+function bindInlineProxySponsorRoots(): void {
+  for (const slot of ["proxy_pool", "account_proxy"] as const) {
+    const el = document.querySelector<HTMLElement>(`[data-inline-proxy-root="${slot}"]`);
+    const tabsEl = document.querySelector<HTMLElement>(`[data-inline-proxy-tabs="${slot}"]`);
+    const st = inlineProxySponsorState[slot];
+    if (tabsEl) {
+      bindInlineProxySponsorTabs(tabsEl, slot);
+    } else {
+      st.tabsHovered = false;
+    }
+    if (el) {
+      bindInlineProxySponsorRoot(el, slot);
+    } else {
+      st.rootHovered = false;
+      syncInlineProxySponsorRotation(slot, 0);
+    }
+  }
 }
 
 function renderAppLogoSvg(className: string): string {
@@ -11952,7 +12194,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </div>
                 `
                 : `
-                  <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
+                  <div class="account-proxy-label-row">
+                    <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
+                    ${renderInlineProxySponsorTabs("account_proxy")}
+                  </div>
+                  ${renderInlineProxySponsorStrip("account_proxy")}
                   <div class="proxy-input-row">
                     <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http:// / https:// / socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
@@ -13080,13 +13326,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <button class="pool-source-tab ${activeTab === "sub" ? "active" : ""}" data-pool-source-tab="sub" type="button" role="tab" aria-selected="${activeTab === "sub"}" ${busyPool ? "disabled" : ""}>${tHtml("订阅节点")} <span>(${enabledSubCount})</span></button>
                     <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                   </div>
+                  ${renderInlineProxySponsorTabs("proxy_pool")}
                   <div class="pool-source-actions">
-                    ${renderProxyPoolIpSponsorControl(Boolean(ppModal.ipSponsorsOpen), busyPool)}
                     <select id="pool-test-target-select" class="mini-select" title="${escapeHtml(t("选择测速目标平台"))}" ${busyPool ? "disabled" : ""}>${testTargetOptions}</select>
                     <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                   </div>
                 </div>
-                ${ppModal.ipSponsorsOpen ? renderProxyPoolIpSponsorPanel() : ""}
+                ${renderInlineProxySponsorStrip("proxy_pool")}
                 ${
                   activeTab === "sub"
                     ? `
@@ -20823,6 +21069,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   bindSponsorClickTargets(document);
+  bindInlineProxySponsorRoots();
 
   const bannerRoot = document.querySelector<HTMLElement>("[data-sponsor-banner-root]");
   if (bannerRoot) {
@@ -25067,22 +25314,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         render();
       });
-    });
-
-    document.querySelector("#pool-ip-sponsor-btn")?.addEventListener("click", () => {
-      if (modal.kind !== "proxy-pool") return;
-      modal.ipSponsorsOpen = !modal.ipSponsorsOpen;
-      if (modal.ipSponsorsOpen) {
-        trackFeature("sponsor.proxy_pool_open");
-        trackSponsorImpressions(getActiveProxyPoolSponsors(), "proxy_pool");
-      }
-      rerenderPreservingScroll();
-    });
-
-    document.querySelector("#pool-ip-sponsor-close-btn")?.addEventListener("click", () => {
-      if (modal.kind !== "proxy-pool") return;
-      modal.ipSponsorsOpen = false;
-      rerenderPreservingScroll();
     });
 
     document.querySelector<HTMLSelectElement>("#pool-test-target-select")?.addEventListener("change", (ev) => {
@@ -30868,6 +31099,13 @@ function shouldDeferStateChangedWhileModalOpen(
 ): boolean {
   if (suppressStateChangedRenderDuringSetModal) return true;
   if (modal.kind === "none") return false;
+  if (
+    modal.kind === "sponsors" &&
+    prevSnapshot &&
+    Boolean(prevSnapshot.cloudAccount?.loggedIn) === Boolean(nextSnapshot.cloudAccount?.loggedIn)
+  ) {
+    return true;
+  }
   if (
     modal.kind === "group" &&
     !modal.saving &&
