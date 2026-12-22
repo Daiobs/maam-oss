@@ -1128,7 +1128,7 @@ impl SelfHostedRealtimeRuntime {
                   .unwrap_or_default();
                 parse_error_message(
                   &body_str,
-                  "当前同步服务未授权该账号或需要 Pro 会员".to_string(),
+                  "当前同步服务未授权该账号".to_string(),
                 )
               }
               _ => format!("连接实时同步通道失败: {err}"),

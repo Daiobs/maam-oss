@@ -486,6 +486,76 @@ impl SessionManager {
     self.switch_account_internal(app, key, false).await
   }
 
+  #[cfg(desktop)]
+  #[allow(dead_code)]
+  pub(crate) async fn account_webview_label(&self, key: &AccountKey) -> Option<String> {
+    let locked = self.inner.lock().await;
+    locked.warm_pool.get(key).map(|e| e.webview_label.clone())
+  }
+
+  pub async fn open_muse_network_url(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_uuid: &str,
+    raw_url: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的 Muse 账号 UUID".to_string())?;
+    let target_raw = raw_url
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("https://muse.ai/network");
+    let parsed = Url::parse(target_raw).map_err(|_| "无效的 Muse 互联链接".to_string())?;
+    if parsed.scheme() != "https" {
+      return Err("仅支持 https:// 开头的 Muse / Meta 互联链接".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let host_ok = host == "muse.ai"
+      || host.ends_with(".muse.ai")
+      || host == "meta.ai"
+      || host.ends_with(".meta.ai")
+      || host == "meta.com"
+      || host.ends_with(".meta.com");
+    if !host_ok {
+      return Err("仅支持 muse.ai / meta.ai / meta.com 域名链接".to_string());
+    }
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.clone(),
+    };
+    let is_lightweight = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
+      acc.lightweight_chat
+    };
+    if is_lightweight {
+      let _ = self.set_account_lightweight_chat(app, "muse", &uuid, false).await;
+    }
+    let is_warm = {
+      let mut locked = self.inner.lock().await;
+      let warm = locked.warm_pool.contains_key(&key);
+      if !warm {
+        locked.pending_open_urls.insert(key.clone(), parsed.to_string());
+      }
+      warm
+    };
+    let snap = self.switch_account_internal(app, key.clone(), false).await?;
+    #[cfg(desktop)]
+    if is_warm {
+      if let Some(lbl) = self.account_webview_label(&key).await {
+        if let Some(wv) = app.get_webview(&lbl) {
+          let _ = wv.navigate(parsed.clone());
+        }
+      }
+    }
+    Ok(snap)
+  }
+
   pub async fn switch_account_by_index(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -566,18 +636,42 @@ impl SessionManager {
           .collect();
         (cues, lws)
       };
+      let sem = Arc::new(tokio::sync::Semaphore::new(4));
       for uuid in cue_uuids {
+        let sem_c = Arc::clone(&sem);
         let mgr_cue = Arc::clone(self);
         let app_cue = app.clone();
         tauri::async_runtime::spawn(async move {
-          let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
+          let Ok(_permit) = sem_c.acquire_owned().await else {
+            return;
+          };
+          let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            mgr_cue.refresh_cue_account_status(&app_cue, &uuid),
+          )
+          .await;
         });
       }
       for key in lw_keys {
+        let sem_l = Arc::clone(&sem);
         let mgr_lw = Arc::clone(self);
         let app_lw = app.clone();
         tauri::async_runtime::spawn(async move {
-          let _ = mgr_lw.refresh_lightweight_account_status(&app_lw, key, false).await;
+          let Ok(_permit) = sem_l.acquire_owned().await else {
+            return;
+          };
+          let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            mgr_lw.refresh_lightweight_account_status(&app_lw, key, false),
+          )
+          .await;
+        });
+      }
+      {
+        let mgr_q = Arc::clone(self);
+        let app_q = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_q.refresh_web_accounts_quota_via_api(&app_q, false).await;
         });
       }
     }
@@ -670,36 +764,10 @@ impl SessionManager {
                   .refresh_account_cookie_expiry(&app_handle, key, force || just_authenticated)
                   .await;
               } else if probe.logged_out {
-                let was_auth = {
-                  let locked = mgr.inner.lock().await;
-                  locked.store.accounts.iter().any(|a| {
-                    a.provider_id == key.provider_id
-                      && a.uuid == key.uuid
-                      && a.auth_state == AuthState::Authenticated
-                  })
-                };
-                mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
-                if probe.stale_session && was_auth && probe.typed.is_empty() {
-                  if key.provider_id.is_muse() {
-                    if let Ok(u) = Url::parse("https://muse.ai/") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_hark() {
-                    if let Ok(u) = Url::parse("https://app.hark.com/login") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_cue() {
-                    if let Ok(u) = Url::parse("https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_xiaodou() {
-                    if let Ok(u) = Url::parse("https://www.doubao.com/") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_dot() {
-                    if let Ok(u) = Url::parse("https://chatgpt.com/dots") {
-                      let _ = wv.navigate(u);
-                    }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if let Some(reprobe) = Self::eval_identity_probe(&wv).await {
+                  if reprobe.logged_out && !reprobe.is_auth {
+                    mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
                   }
                 }
               } else if !probe.page_error.is_empty() {
@@ -712,6 +780,7 @@ impl SessionManager {
         }
       }
 
+      let sync_sem = Arc::new(tokio::sync::Semaphore::new(4));
       #[cfg(target_os = "macos")]
       {
         let cold_auth_keys: Vec<AccountKey> = {
@@ -729,10 +798,18 @@ impl SessionManager {
             .collect()
         };
         for key in cold_auth_keys {
+          let sem_cold = Arc::clone(&sync_sem);
           let mgr_cold = Arc::clone(self);
           let app_cold = app.clone();
           tauri::async_runtime::spawn(async move {
-            mgr_cold.refresh_account_cookie_expiry(&app_cold, key, force).await;
+            let Ok(_permit) = sem_cold.acquire_owned().await else {
+              return;
+            };
+            let _ = tokio::time::timeout(
+              std::time::Duration::from_secs(15),
+              mgr_cold.refresh_account_cookie_expiry(&app_cold, key, force),
+            )
+            .await;
           });
         }
       }
@@ -768,22 +845,45 @@ impl SessionManager {
           (cues, lws)
         };
         for uuid in cue_uuids {
+          let sem_c = Arc::clone(&sync_sem);
           let mgr_cue = Arc::clone(self);
           let app_cue = app.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+              return;
+            };
+            let _ = tokio::time::timeout(
+              std::time::Duration::from_secs(15),
+              mgr_cue.refresh_cue_account_status(&app_cue, &uuid),
+            )
+            .await;
           });
         }
         for key in lw_keys {
+          let sem_l = Arc::clone(&sync_sem);
           let mgr_lw = Arc::clone(self);
           let app_lw = app.clone();
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_lw.refresh_lightweight_account_status(&app_lw, key, false).await;
+            let Ok(_permit) = sem_l.acquire_owned().await else {
+              return;
+            };
+            let _ = tokio::time::timeout(
+              std::time::Duration::from_secs(15),
+              mgr_lw.refresh_lightweight_account_status(&app_lw, key, false),
+            )
+            .await;
+          });
+        }
+        {
+          let mgr_q = Arc::clone(self);
+          let app_q = app.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr_q.refresh_web_accounts_quota_via_api(&app_q, false).await;
           });
         }
       }
 
-      if force || !isolate_same_proxy {
+      if force {
         let mgr_prewarm = Arc::clone(self);
         let app_prewarm = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -2496,6 +2596,10 @@ impl SessionManager {
     let uses_proxy = proxy_url.is_some();
 
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
+    #[cfg(windows)]
+    self
+      .flush_deferred_windows_cookies_to_webview(key, &profile_dir, webview)
+      .await;
     if key.provider_id.is_xiaodou() {
       self.ensure_xiaodou_webview_cookies(app, key).await;
     }
@@ -2914,6 +3018,8 @@ impl SessionManager {
       let max_fg_wait_ms: u64 = if reset_paint_state { 350 } else { 1000 };
       let mut fg_wait_started: Option<std::time::Instant> = None;
       for tick in 0..100 {
+        #[cfg(windows)]
+        let _ = tick;
         if !alive_flag.load(Ordering::SeqCst)
           || load_gen.load(Ordering::SeqCst) != expected_load_gen
         {
@@ -4383,7 +4489,11 @@ impl SessionManager {
         .store
         .accounts
         .iter()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.auto_alias)
+        .find(|a| {
+          a.provider_id == key.provider_id
+            && a.uuid == key.uuid
+            && (a.auto_alias || a.account_email.is_none())
+        })
       else {
         return;
       };
@@ -4494,7 +4604,11 @@ impl SessionManager {
               .store
               .accounts
               .iter()
-              .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.auto_alias)
+              .any(|a| {
+                a.provider_id == key.provider_id
+                  && a.uuid == key.uuid
+                  && (a.auto_alias || a.account_email.is_none())
+              })
         };
         if !still_needed {
           break;
@@ -4701,7 +4815,25 @@ impl SessionManager {
                 .store
                 .accounts
                 .iter()
-                .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.auto_alias)
+                .any(|a| {
+                  if a.provider_id != key.provider_id || a.uuid != key.uuid {
+                    return false;
+                  }
+                  if a.auto_alias {
+                    return true;
+                  }
+                  if a.account_email.is_none() {
+                    static PROBED_NO_EMAIL_KEYS: std::sync::OnceLock<
+                      std::sync::Mutex<std::collections::HashSet<String>>,
+                    > = std::sync::OnceLock::new();
+                    let set = PROBED_NO_EMAIL_KEYS
+                      .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                    if let Ok(mut g) = set.lock() {
+                      return g.insert(key.uuid.clone());
+                    }
+                  }
+                  false
+                })
             };
             if needs_meta_probe {
               meta_center_probed = true;
@@ -5089,6 +5221,8 @@ impl SessionManager {
     }
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      let pdir = locked.app_data_dir.join("profiles").join(&key.uuid);
+      Self::clear_deferred_windows_cookies(&pdir);
       Self::apply_logged_out_state_locked(&mut locked, &key, view_instance_id)
     };
 
@@ -5277,6 +5411,21 @@ impl SessionManager {
     }
     let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
 
+    let detected_email = identity_opt
+      .as_deref()
+      .and_then(crate::storage::normalize_account_email)
+      .or_else(|| {
+        soft_identity_opt
+          .as_deref()
+          .and_then(crate::storage::normalize_account_email)
+      });
+    if let Some(email) = detected_email {
+      if target.account_email.as_deref() != Some(email.as_str()) {
+        target.account_email = Some(email);
+        changed = true;
+      }
+    }
+
     if target.auto_alias {
       if let Some(raw_id) = identity_opt {
         let cleaned = raw_id.trim();
@@ -5432,6 +5581,11 @@ impl SessionManager {
     if became_authenticated {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       self.invalidate_sync_cookie_cache(&base_account_key(&key));
+      let pdir = {
+        let locked = self.inner.lock().await;
+        locked.app_data_dir.join("profiles").join(&key.uuid)
+      };
+      Self::clear_deferred_windows_cookies(&pdir);
     }
     if let Some(title) = fg_title {
       #[cfg(desktop)]

@@ -4114,6 +4114,7 @@ default            192.168.1.1        UGScIg                en0
       provider_id: crate::providers::ProviderId::muse(),
       uuid: "u_45".to_string(),
       alias: "A45".to_string(),
+      account_email: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: None,

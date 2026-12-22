@@ -1283,6 +1283,20 @@ async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_muse_network_url(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  url: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Muse 互联链接".to_string());
+  }
+  mgr.open_muse_network_url(&app, &uuid, url).await
+}
+
+#[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3771,7 +3785,7 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  let _ = rustls::crypto::ring::default_provider().install_default();
+  let _ = crate::platform::default_rustls_crypto_provider().install_default();
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -4336,6 +4350,7 @@ pub fn run() {
       switch_account,
       set_modal_active,
       focus_manager_webview,
+      open_muse_network_url,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

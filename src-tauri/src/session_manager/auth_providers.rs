@@ -2428,13 +2428,13 @@ impl SessionManager {
       }
 
       #[cfg(windows)]
-      if let Some(ref upstream) = proxy_url {
-        let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-        builder = if effective.port().is_some() {
-          builder.proxy_url(effective)
+      {
+        if let Some(ref upstream) = proxy_url {
+          let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+          builder = builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective));
         } else {
-          builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective))
-        };
+          builder = builder.additional_browser_args(platform::WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS);
+        }
       }
 
       let popup = builder

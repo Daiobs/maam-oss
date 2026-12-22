@@ -2225,7 +2225,10 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
         .get("server_presentation")
         .and_then(|sp| sp.get("decision_options"))
         .and_then(|v| v.as_array())
-    });
+    })
+    .or_else(|| item.get("allowed_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("available_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("actions").and_then(|v| v.as_array()));
   if let Some(arr) = raw_opts {
     for opt in arr {
       if let Some(kind) = opt
@@ -2292,10 +2295,43 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .or_else(|| item.get("expected_message_revision"))
     .and_then(|v| v.as_i64());
 
-  let hint_parts: Vec<&str> = ["approval_type", "tool_name", "action_type"]
+  let mut hint_parts: Vec<String> = ["approval_type", "tool_name", "action_type"]
     .into_iter()
-    .filter_map(|k| item.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+    .filter_map(|k| {
+      item
+        .get(k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    })
     .collect();
+  if item
+    .get("credential_selection_required")
+    .or_else(|| item.get("credentialSelectionRequired"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+  {
+    hint_parts.push("credential_selection_required".to_string());
+  }
+  if item
+    .get("requires_vault_preapproval")
+    .or_else(|| item.get("vault_preapproval"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+    || item.get("vault_preapproval").is_some_and(|v| v.is_object())
+  {
+    hint_parts.push("vault_preapproval".to_string());
+  }
+  if let Some(conn_slug) = item
+    .get("connector_slug")
+    .or_else(|| item.get("connector"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  {
+    hint_parts.push(conn_slug.to_string());
+  }
   let display_hint = if hint_parts.is_empty() {
     None
   } else {
@@ -8818,25 +8854,31 @@ pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   pick_decision: F,
-) -> Result<usize, String>
+) -> Result<(usize, bool), String>
 where
   F: Fn(&DirectApprovalRequest) -> Option<String>,
 {
   if cookie_header.trim().is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
   let client = build_protocol_http_client(proxy_url, 15)?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok((0, false)),
   };
   let pending = conn.fetch_all_pending_approvals().await;
   if pending.is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
+  let deadline = std::time::Instant::now() + Duration::from_secs(28);
   let mut resolved_count = 0usize;
+  let mut has_more = false;
   for req in pending {
+    if std::time::Instant::now() >= deadline {
+      has_more = true;
+      break;
+    }
     if crate::extensions::is_studio_manual_approval(
       &req.approval_id,
       req.conversation_id.as_deref(),
@@ -8846,22 +8888,36 @@ where
     let Some(raw_decision) = pick_decision(&req) else {
       continue;
     };
-    if matches!(
-      decide_muse_approval_reliable(
-        &mut conn,
-        &req.approval_id,
-        &raw_decision,
-        req.message_revision,
-        req.allow_always_scope.as_deref(),
-        Duration::from_secs(10),
-      )
-      .await,
-      MuseDecideOutcome::Resolved(_)
-    ) {
-      resolved_count += 1;
+    match decide_muse_approval_reliable(
+      &mut conn,
+      &req.approval_id,
+      &raw_decision,
+      req.message_revision,
+      req.allow_always_scope.as_deref(),
+      Duration::from_secs(6),
+    )
+    .await
+    {
+      MuseDecideOutcome::Resolved(_) => {
+        resolved_count += 1;
+      }
+      MuseDecideOutcome::AlreadyResolved(_) | MuseDecideOutcome::HttpError(_, _) => {}
+      MuseDecideOutcome::NeedsAuth => {
+        if resolved_count == 0 {
+          return Err("muse_approval_needs_auth".to_string());
+        }
+        break;
+      }
+      MuseDecideOutcome::TransportError(err) => {
+        if resolved_count == 0 {
+          return Err(err);
+        }
+        has_more = true;
+        break;
+      }
     }
   }
-  Ok(resolved_count)
+  Ok((resolved_count, has_more))
 }
 
 #[allow(dead_code)]
@@ -9796,6 +9852,260 @@ pub(crate) async fn download_studio_muse_media(
     }
   }
   Err("无法从 Muse 远端拉取原件".to_string())
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MuseSpaceEntry {
+  pub slug: String,
+  pub name: String,
+  pub runtime: String,
+  pub entry: Option<String>,
+  pub path: String,
+}
+
+#[allow(dead_code)]
+pub(crate) async fn list_muse_spaces(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> Result<Vec<MuseSpaceEntry>, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+
+  let mut found: Vec<MuseSpaceEntry> = Vec::new();
+  let mut seen_slugs: HashSet<String> = HashSet::new();
+
+  // Probe HTTP /spaces endpoint first if daemon exposes it
+  if let Ok((st, val)) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/spaces", &[], Duration::from_secs(8))
+    .await
+  {
+    if (200..300).contains(&st) {
+      let arr_opt = val
+        .as_array()
+        .or_else(|| val.get("spaces").and_then(|v| v.as_array()))
+        .or_else(|| val.get("items").and_then(|v| v.as_array()))
+        .or_else(|| val.get("data").and_then(|v| v.as_array()));
+      if let Some(arr) = arr_opt {
+        for item in arr {
+          let slug = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+          if slug.is_empty() || !seen_slugs.insert(slug.to_string()) {
+            continue;
+          }
+          let name = item
+            .get("name")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+          let runtime = item
+            .get("runtime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("static")
+            .to_string();
+          let entry = item
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+          let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+              if runtime.contains("ts") {
+                format!("workspace/ts-spaces/{slug}")
+              } else {
+                format!("workspace/spaces/{slug}")
+              }
+            });
+          found.push(MuseSpaceEntry {
+            slug: slug.to_string(),
+            name,
+            runtime,
+            entry,
+            path,
+          });
+        }
+      }
+    }
+  }
+
+  // Fallback: probe daemon filesystem roots used by Muse Spaces
+  for (root, default_runtime) in [
+    ("workspace/ts-spaces", "ts"),
+    ("workspace/spaces", "static"),
+  ] {
+    let body = serde_json::json!({ "path": root }).to_string();
+    let list_res = conn
+      .unary_json(
+        SERVICE_DAEMON,
+        "POST",
+        "/fs/list",
+        body.as_bytes(),
+        Duration::from_secs(10),
+      )
+      .await;
+    let Ok((st, val)) = list_res else {
+      continue;
+    };
+    if !(200..300).contains(&st) {
+      continue;
+    }
+    let entries = val
+      .as_array()
+      .or_else(|| val.get("entries").and_then(|v| v.as_array()))
+      .or_else(|| val.get("items").and_then(|v| v.as_array()))
+      .or_else(|| val.get("files").and_then(|v| v.as_array()));
+    let Some(entries) = entries else {
+      continue;
+    };
+    for ent in entries {
+      let raw_name = ent
+        .get("name")
+        .or_else(|| ent.get("path"))
+        .and_then(|v| v.as_str())
+        .or_else(|| ent.as_str())
+        .unwrap_or("")
+        .trim();
+      if raw_name.is_empty() || raw_name.starts_with('.') {
+        continue;
+      }
+      let is_dir = ent
+        .get("is_dir")
+        .or_else(|| ent.get("isDir"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+          ent
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|t| t.eq_ignore_ascii_case("dir") || t.eq_ignore_ascii_case("directory"))
+        })
+        .unwrap_or(true);
+      if !is_dir {
+        continue;
+      }
+      let slug = raw_name
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_name)
+        .trim();
+      if slug.is_empty() || !seen_slugs.insert(slug.to_string()) {
+        continue;
+      }
+      let space_path = format!("{root}/{slug}");
+      let mut name = slug.to_string();
+      let mut runtime = default_runtime.to_string();
+      let mut entry = Some("index.html".to_string());
+      if let Some((meta_bytes, _)) = conn
+        .fetch_daemon_file_bytes(&format!("{space_path}/space.json"), 64 * 1024, false)
+        .await
+      {
+        if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
+          if let Some(n) = meta.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            name = n.to_string();
+          }
+          if let Some(r) = meta.get("runtime").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            runtime = r.to_string();
+          }
+          if let Some(e) = meta.get("entry").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            entry = Some(e.to_string());
+          }
+        }
+      }
+      found.push(MuseSpaceEntry {
+        slug: slug.to_string(),
+        name,
+        runtime,
+        entry,
+        path: space_path,
+      });
+    }
+  }
+
+  Ok(found)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn read_muse_space_html(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  space_slug_or_path: &str,
+) -> Result<String, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let clean = space_slug_or_path.trim().trim_matches('/');
+  if clean.is_empty() || clean.contains("..") {
+    return Err("无效的空间路径或 slug".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+  let mut roots = Vec::new();
+  if clean.contains('/') {
+    roots.push(clean.to_string());
+  } else {
+    roots.push(format!("workspace/spaces/{clean}"));
+    roots.push(format!("workspace/ts-spaces/{clean}"));
+    roots.push(format!("workspace/{clean}"));
+  }
+  for root in roots {
+    let mut entry = "index.html".to_string();
+    if let Some((meta_bytes, _)) = conn
+      .fetch_daemon_file_bytes(&format!("{root}/space.json"), 64 * 1024, false)
+      .await
+    {
+      if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
+        if let Some(e) = meta.get("entry").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          if !e.contains("..") {
+            entry = e.trim_start_matches('/').to_string();
+          }
+        }
+      }
+    }
+    let candidates = [
+      format!("{root}/{entry}"),
+      format!("{root}/client/dist/index.html"),
+      format!("{root}/.space-build/index.html"),
+    ];
+    for cand in candidates {
+      if let Some((bytes, _)) = conn
+        .fetch_daemon_file_bytes(&cand, 4 * 1024 * 1024, false)
+        .await
+      {
+        if let Ok(html) = String::from_utf8(bytes) {
+          if html.contains('<') {
+            return Ok(html);
+          }
+        }
+      }
+    }
+  }
+  Err("未找到该空间的静态 HTML 入口（交互型 TS 空间请点击「在账号中打开」）".to_string())
 }
 
 #[cfg(test)]

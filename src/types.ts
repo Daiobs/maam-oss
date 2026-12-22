@@ -290,6 +290,9 @@ export interface LocalGatewayConfig {
   port: number;
   allowLan: boolean;
   apiKey: string;
+  mediaEnabled?: boolean;
+  minAccountIntervalSecs?: number;
+  errorCooldownSecs?: number;
   pools: LocalGatewayPool[];
 }
 
@@ -300,6 +303,10 @@ export interface LocalGatewayStatus {
   port: number;
   allowLan: boolean;
   apiKey: string;
+  mediaEnabled?: boolean;
+  minAccountIntervalSecs?: number;
+  errorCooldownSecs?: number;
+  coolingAccounts?: number;
   baseUrl: string;
   lanUrls: string[];
   activePools: number;
@@ -435,6 +442,7 @@ export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
   alias: string;
+  accountEmail?: string | null;
   createdAtMs: number;
   autoAlias: boolean;
   proxyUrl: string | null;

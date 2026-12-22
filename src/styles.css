@@ -8522,6 +8522,16 @@ body,
   flex-shrink: 0;
 }
 
+.wx-quota-popover-email {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: -2px 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
 .wx-quota-popover-badge {
   display: inline-flex;
   align-items: center;

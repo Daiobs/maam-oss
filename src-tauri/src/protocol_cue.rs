@@ -157,6 +157,7 @@ pub fn extract_cue_callback_credential(
   Err("Cue 登录回调缺少 token".to_string())
 }
 
+#[allow(dead_code)]
 pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&str>) -> Result<String, String> {
   match extract_cue_callback_credential(callback_url, expected_nonce)? {
     CueCallbackCredential::SessionToken(tok) | CueCallbackCredential::LoginCode(tok) => Ok(tok),
@@ -242,6 +243,7 @@ pub fn extract_cue_credential_from_input(raw: &str) -> Option<CueCallbackCredent
   None
 }
 
+#[allow(dead_code)]
 pub fn extract_cue_token_from_input(raw: &str) -> Option<String> {
   match extract_cue_credential_from_input(raw)? {
     CueCallbackCredential::SessionToken(tok) | CueCallbackCredential::LoginCode(tok) => Some(tok),

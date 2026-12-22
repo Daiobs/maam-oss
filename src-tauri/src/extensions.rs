@@ -34,7 +34,7 @@ pub async fn verify_remote_control_sync_access(
   #[cfg(not(has_local_extensions))]
   {
     let _ = (app, sync_url);
-    Err("开源版与自建同步服务不支持远程指令控制电脑，仅支持同步账号、Cookie、代理池与聊天记录".to_string())
+    Err("当前同步服务暂不支持远程指令控制电脑，仅支持同步账号、Cookie、代理池与聊天记录".to_string())
   }
 }
 

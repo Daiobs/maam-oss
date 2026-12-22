@@ -1208,7 +1208,7 @@ impl SessionManager {
       return None;
     }
     if !local_enabled && remote_hosts.is_empty() {
-      let hint = "检测到电脑控制指令，但尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string();
+      let hint = "检测到电脑控制指令，但尚未开启「电脑控制」开关（请在 设置 → 电脑控制 中开启）".to_string();
       let snap_opt = {
         let mut locked = self.inner.lock().await;
         let mut changed = false;
@@ -1913,7 +1913,7 @@ impl SessionManager {
         (
           false,
           "本机".to_string(),
-          "尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string(),
+          "尚未开启「电脑控制」开关（请在 设置 → 电脑控制 中开启）".to_string(),
         )
       } else {
         let global_auto_enabled = self.auto_approve.load(Ordering::SeqCst);
@@ -2926,6 +2926,7 @@ impl SessionManager {
       } else {
         AuthState::LoggedOut
       };
+      locked.store.accounts[idx].account_email = None;
       locked.store.accounts[idx].quota_detail = None;
       locked.store.accounts[idx].quota_text = None;
       locked.store.accounts[idx].quota_percent = None;
@@ -2970,6 +2971,7 @@ impl SessionManager {
       (active_matches, closed, pdir)
     };
 
+    Self::clear_deferred_windows_cookies(&dot_profile_dir);
     if provider_id.is_dot() {
       crate::protocol_dot::clear_oauth_credentials(&dot_profile_dir);
     }

@@ -395,6 +395,14 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           try {
             const host = (location && location.hostname ? location.hostname : '').toLowerCase();
             const path = (location && location.pathname ? location.pathname : '').toLowerCase();
+            if (
+              host === 'muse.ai' ||
+              host.endsWith('.muse.ai') ||
+              host === 'museai.com' ||
+              host.endsWith('.museai.com')
+            ) {
+              return targets;
+            }
             if (AUTH_PAGE_HOST_RE.test(host) || AUTH_PAGE_PATH_RE.test(path)) {
               return targets;
             }

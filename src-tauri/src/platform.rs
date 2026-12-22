@@ -724,10 +724,15 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 }
 
 #[cfg(windows)]
+pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
+  "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+   --autoplay-policy=no-user-gesture-required \
+   --disk-cache-size=33554432 --media-cache-size=16777216";
+
+#[cfg(windows)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
   format!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-     --autoplay-policy=no-user-gesture-required --proxy-server={}",
+    "{WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS} --proxy-server={}",
     format_account_proxy(proxy)
   )
 }
@@ -739,15 +744,11 @@ pub fn with_windows_account_proxy(
   app_id: &str,
 ) -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
   let Some(proxy) = proxy else {
-    return Ok(builder);
+    return Ok(builder.additional_browser_args(WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS));
   };
   check_windows_proxy_overrides(app_id)?;
   let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
-  Ok(if effective.port().is_some() {
-    builder.proxy_url(effective)
-  } else {
-    builder.additional_browser_args(&windows_proxy_browser_args(&effective))
-  })
+  Ok(builder.additional_browser_args(&windows_proxy_browser_args(&effective)))
 }
 
 #[cfg(windows)]
@@ -2528,6 +2529,7 @@ pub fn summarize_cookie_expiry(cookies: &[CookieMeta], now_ms: u64) -> CookieExp
     .unwrap_or_default()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_valid_macos_cookie_field(val: &str, allow_empty: bool) -> bool {
   if !allow_empty && val.is_empty() {
     return false;
@@ -5237,6 +5239,7 @@ pub fn windows_manager_sw_flag_path(base_dir: &std::path::Path) -> std::path::Pa
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn windows_os_build_number() -> Option<u32> {
   use windows::core::HSTRING;
   use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -5336,7 +5339,6 @@ pub fn attach_windows_manager_recovery(
       COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
       COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
       COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-      COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     };
     use webview2_com::ProcessFailedEventHandler;
 
@@ -5352,7 +5354,7 @@ pub fn attach_windows_manager_recovery(
       let handler = ProcessFailedEventHandler::create(Box::new(move |view, args| {
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
         if let Some(a) = args {
-          let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+          let _ = a.ProcessFailedKind(&mut kind);
         }
         let is_fatal_render_or_gpu = kind
           == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
@@ -5371,9 +5373,7 @@ pub fn attach_windows_manager_recovery(
             }
           } else if reload_count_cb.fetch_add(1, Ordering::SeqCst) < 3 {
             if let Some(v) = view {
-              unsafe {
-                let _ = v.Reload();
-              }
+              let _ = v.Reload();
             }
           }
         }
@@ -5554,12 +5554,17 @@ pub struct ProxyTestResult {
   pub route_label: Option<String>,
 }
 
+#[allow(deprecated)]
+pub fn default_rustls_crypto_provider() -> rustls::crypto::CryptoProvider {
+  rustls::crypto::ring::default_provider()
+}
+
 pub fn new_reqwest_client_builder_with_alpn(alpn_http1_only: bool) -> reqwest::ClientBuilder {
   use std::sync::{Arc, OnceLock};
   static TLS_CFG_H1: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   static TLS_CFG_H2: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   let build_cfg = |http1_only: bool| -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_rustls_crypto_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5569,7 +5574,7 @@ pub fn new_reqwest_client_builder_with_alpn(alpn_http1_only: bool) -> reqwest::C
       }
     }
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-      rustls::crypto::ring::default_provider(),
+      default_rustls_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("valid default TLS versions")
@@ -5628,7 +5633,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllCertsVerifier {
   }
 
   fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-    rustls::crypto::ring::default_provider()
+    default_rustls_crypto_provider()
       .signature_verification_algorithms
       .supported_schemes()
   }
@@ -5638,9 +5643,9 @@ pub fn new_reqwest_client_builder_insecure_http1() -> reqwest::ClientBuilder {
   use std::sync::{Arc, OnceLock};
   static TLS_CFG_INSECURE_H1: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
   let cfg = TLS_CFG_INSECURE_H1.get_or_init(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_rustls_crypto_provider().install_default();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-      rustls::crypto::ring::default_provider(),
+      default_rustls_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("valid default TLS versions")

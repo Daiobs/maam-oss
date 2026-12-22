@@ -1072,7 +1072,7 @@ async fn connect_direct_proxy_stream(proxy: &url::Url) -> Result<Box<dyn ProxySt
   let handshake = async {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
-      let _ = rustls::crypto::ring::default_provider().install_default();
+      let _ = crate::platform::default_rustls_crypto_provider().install_default();
       let mut roots = rustls::RootCertStore::empty();
       roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
       #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1082,7 +1082,7 @@ async fn connect_direct_proxy_stream(proxy: &url::Url) -> Result<Box<dyn ProxySt
         }
       }
       let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::platform::default_rustls_crypto_provider(),
       ))
       .with_safe_default_protocol_versions()
       .expect("valid TLS versions")

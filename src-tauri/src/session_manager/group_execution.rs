@@ -142,22 +142,18 @@ impl SessionManager {
       return None;
     };
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
+    let needs_binary_uploads = member_key.provider_id.is_hark()
+      || member_key.provider_id.is_muse()
+      || member_key.provider_id.is_gemini();
     let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
       followup_atts
     } else {
-      let should_attach_uploads = self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, attachment.is_some())
-        .await;
-      if should_attach_uploads {
-        self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect()
-      } else {
-        Vec::new()
-      }
+      self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, needs_binary_uploads)
+        .await
+        .into_iter()
+        .map(|(att, _)| att)
+        .collect()
     };
     let doc_block_opt = if !user_uploads.is_empty() {
       crate::doc_extract::format_extracted_documents_block(&user_uploads)
@@ -174,6 +170,7 @@ impl SessionManager {
     if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
       && !member_key.provider_id.is_muse()
+      && !member_key.provider_id.is_gemini()
     {
       let notes: Vec<String> = user_uploads
         .iter()
@@ -1369,14 +1366,15 @@ impl SessionManager {
       return None;
     };
 
-    let should_attach_uploads = self
-      .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
+    let user_uploads_with_paths = self
+      .load_turn_attachments_for_msg(
+        group_id,
+        msg_id,
+        user_msg_id,
+        hop_depth,
+        agent.kind == ExternalAgentKind::OpenaiApi,
+      )
       .await;
-    let user_uploads_with_paths = if should_attach_uploads {
-      self.load_user_turn_attachments(group_id, user_msg_id).await
-    } else {
-      Vec::new()
-    };
 
     if !self
       .update_group_message_state(
@@ -1537,7 +1535,7 @@ impl SessionManager {
               .iter()
               .map(|(att, path)| {
                 format!(
-                  "[用户附加本地文件: {} ({}, {})]",
+                  "[附加本地文件: {} ({}, {})]",
                   path.display(),
                   att.name,
                   att.mime_type
@@ -1665,26 +1663,45 @@ impl SessionManager {
     }
     use base64::Engine as _;
     let mut ready_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = Vec::new();
-    for att in uploads {
-      if !att.data_base64.trim().is_empty() {
-        if att.data_base64.len() <= 70_000_000 {
-          ready_uploads.push(att.clone());
+    let pending_to_load: Vec<crate::protocol_client::DirectUploadAttachment> = uploads.to_vec();
+    let loaded = tokio::task::spawn_blocking(move || {
+      const MAX_WEBVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+      let mut out = Vec::new();
+      let mut total_bytes: usize = 0;
+      for att in pending_to_load {
+        if !att.data_base64.trim().is_empty() {
+          let approx = (att.data_base64.len() / 4) * 3;
+          if att.data_base64.len() <= 70_000_000
+            && total_bytes.saturating_add(approx) <= MAX_WEBVIEW_TOTAL_BYTES
+          {
+            total_bytes = total_bytes.saturating_add(approx);
+            out.push(att);
+          }
+          continue;
         }
-        continue;
-      }
-      if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(meta) = std::fs::metadata(lp) {
-          if meta.is_file() && meta.len() <= 50 * 1024 * 1024 {
-            if let Ok(bytes) = std::fs::read(lp) {
-              let mut cloned = att.clone();
-              cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-              cloned.size = bytes.len();
-              ready_uploads.push(cloned);
+        if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+          if let Ok(meta) = std::fs::metadata(lp) {
+            let len = meta.len() as usize;
+            if meta.is_file()
+              && meta.len() <= 50 * 1024 * 1024
+              && total_bytes.saturating_add(len) <= MAX_WEBVIEW_TOTAL_BYTES
+            {
+              if let Ok(bytes) = std::fs::read(lp) {
+                let mut cloned = att.clone();
+                cloned.data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                cloned.size = bytes.len();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                out.push(cloned);
+              }
             }
           }
         }
       }
-    }
+      out
+    })
+    .await
+    .unwrap_or_default();
+    ready_uploads.extend(loaded);
     if ready_uploads.is_empty() {
       return false;
     }
@@ -1702,6 +1719,7 @@ impl SessionManager {
           .map(|u| u.name.as_str())
           .unwrap_or("");
         let check_js = build_group_check_attached_js(adapter, last_name);
+        let mut ready = false;
         for _ in 0..12 {
           tokio::time::sleep(std::time::Duration::from_millis(450)).await;
           if Self::eval_json_callback(wv, &check_js)
@@ -1709,10 +1727,11 @@ impl SessionManager {
             .and_then(|v| v.get("ready").and_then(|b| b.as_bool()))
             .unwrap_or(false)
           {
+            ready = true;
             break;
           }
         }
-        return true;
+        return ready;
       }
     }
 
@@ -1930,8 +1949,30 @@ impl SessionManager {
       };
 
       let mut effective_prompt_text = prompt_text;
+      let turn_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
+        .await
+        .into_iter()
+        .map(|(att, _)| att)
+        .collect();
       if let Some(att) = attachment {
-        let attached_ok = Self::try_attach_file_in_webview(&wv, &adapter, att).await;
+        let had_combined = !turn_uploads.is_empty();
+        let attached_ok = if had_combined {
+          use base64::Engine as _;
+          let mut combined = Vec::with_capacity(turn_uploads.len() + 1);
+          combined.push(crate::protocol_client::DirectUploadAttachment {
+            name: att.filename.clone(),
+            mime_type: "text/markdown".to_string(),
+            size: att.content.len(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(att.content.as_bytes()),
+            local_path: None,
+            extracted_text: None,
+          });
+          combined.extend(turn_uploads.iter().cloned());
+          Self::try_attach_binary_files_in_webview(&wv, &adapter, &combined).await
+        } else {
+          Self::try_attach_file_in_webview(&wv, &adapter, att).await
+        };
         if !attached_ok {
           if let Some(fb_stage) = fallback_stage_instruction {
             if let Some((_, _, fb_prompt, fb_fingerprint, fb_context_ids)) = self
@@ -1952,20 +1993,12 @@ impl SessionManager {
               context_ids = fb_context_ids;
             }
           }
+          if !had_combined && !turn_uploads.is_empty() {
+            let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
+          }
         }
-      } else if self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
-        .await
-      {
-        let uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect();
-        if !uploads.is_empty() {
-          let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &uploads).await;
-        }
+      } else if !turn_uploads.is_empty() {
+        let _ = Self::try_attach_binary_files_in_webview(&wv, &adapter, &turn_uploads).await;
       }
 
       if let Err(error) = self.store_group_submission(
@@ -3442,6 +3475,7 @@ impl SessionManager {
           let mut next_task = GroupReplyTask::new(&user_msg_id, &relay_prompt, GroupTaskKind::A2aRelay);
           next_task.instruction = target_step_instr;
           next_task.task_card_id = linked_card_id.clone();
+          next_task.source_msg_id = Some(msg_id.clone());
           locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
             id: reply_msg_id.clone(),
             role: "assistant".to_string(),

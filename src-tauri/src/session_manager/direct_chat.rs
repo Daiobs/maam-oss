@@ -377,9 +377,12 @@ impl SessionManager {
       let _ = &self.protocol_cookie_read_lock;
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
       let base_key = base_account_key(key);
-      let in_warm_pool = {
+      let (in_warm_pool, profile_dir) = {
         let locked = self.inner.lock().await;
-        locked.warm_pool.contains_key(&base_key)
+        (
+          locked.warm_pool.contains_key(&base_key),
+          locked.app_data_dir.join("profiles").join(&base_key.uuid),
+        )
       };
       if !in_warm_pool {
         let now = now_ms();
@@ -388,6 +391,23 @@ impl SessionManager {
             if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
               return Ok(header.clone());
             }
+          }
+        }
+        if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
+          if !hdr.trim().is_empty() {
+            let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+            {
+              let mut sc = self
+                .sync_cookie_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+              sc.insert(key_str, deferred.specs);
+            }
+            if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+              cache.insert(base_key, (hdr.clone(), now));
+            }
+            return Ok(hdr);
           }
         }
       }
@@ -485,6 +505,7 @@ impl SessionManager {
     }
   }
 
+  #[allow(dead_code)]
   pub(crate) async fn read_protocol_cookie_header_cached_for_key(
     &self,
     app: &AppHandle,
@@ -504,6 +525,345 @@ impl SessionManager {
       }
     }
     self.read_protocol_cookie_header_for_key(app, key).await
+  }
+
+  pub(crate) async fn read_protocol_cookie_header_no_spawn(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+      let base_key = base_account_key(key);
+      let now = now_ms();
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((cached, ts)) = cache.get(&base_key).or_else(|| cache.get(key)) {
+          if !cached.trim().is_empty() && now.saturating_sub(*ts) <= 300_000 {
+            return Ok(cached.clone());
+          }
+        }
+      }
+      if let Some(spec) = resolve_provider(&key.provider_id) {
+        let (in_warm_pool, profile_dir) = {
+          let locked = self.inner.lock().await;
+          (
+            locked.warm_pool.contains_key(&base_key),
+            locked.app_data_dir.join("profiles").join(&base_key.uuid),
+          )
+        };
+        if in_warm_pool {
+          if let Ok(specs) = self
+            .read_windows_cookie_specs_for_hosts_with_spawn(
+              app,
+              &base_key,
+              spec.cookie_hosts(),
+              false,
+            )
+            .await
+          {
+            let hdr = specs
+              .into_iter()
+              .filter(|c| !c.name.trim().is_empty())
+              .map(|c| format!("{}={}", c.name.trim(), c.value))
+              .collect::<Vec<_>>()
+              .join("; ");
+            if !hdr.trim().is_empty() {
+              if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+                cache.insert(base_key, (hdr.clone(), now_ms()));
+              }
+              return Ok(hdr);
+            }
+          }
+        }
+        let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+        let hosts: Vec<String> = spec
+          .cookie_hosts()
+          .into_iter()
+          .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+          .collect();
+        let cached_from_sync = self
+          .sync_cookie_cache
+          .lock()
+          .ok()
+          .and_then(|sc| sc.get(&key_str).cloned())
+          .map(|specs| {
+            specs
+              .into_iter()
+              .filter(|c| {
+                let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                !c.name.trim().is_empty()
+                  && hosts.iter().any(|h| d == *h || d.ends_with(&format!(".{h}")))
+              })
+              .map(|c| format!("{}={}", c.name.trim(), c.value))
+              .collect::<Vec<_>>()
+              .join("; ")
+          })
+          .filter(|h| !h.trim().is_empty());
+        if let Some(hdr) = cached_from_sync {
+          if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+            cache.insert(base_key, (hdr.clone(), now_ms()));
+          }
+          return Ok(hdr);
+        }
+        if !in_warm_pool {
+          let deferred_opt = tokio::task::spawn_blocking(move || {
+            Self::load_deferred_windows_cookies(&profile_dir)
+          })
+          .await
+          .ok()
+          .flatten();
+          if let Some(deferred) = deferred_opt {
+            let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
+            if !hdr.trim().is_empty() {
+              let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+              {
+                let mut sc = self
+                  .sync_cookie_cache
+                  .lock()
+                  .unwrap_or_else(|e| e.into_inner());
+                sc.insert(key_str, deferred.specs);
+              }
+              if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+                cache.insert(base_key, (hdr.clone(), now_ms()));
+              }
+              return Ok(hdr);
+            }
+          }
+        }
+      }
+      return Ok(String::new());
+    }
+    #[cfg(not(windows))]
+    {
+      self.read_protocol_cookie_header_for_key(app, key).await
+    }
+  }
+
+  fn apply_quota_only_locked(
+    locked: &mut InnerState,
+    key: &AccountKey,
+    quota_text_opt: Option<String>,
+    quota_pct_opt: Option<u8>,
+    quota_detail_opt: Option<QuotaDetail>,
+    persist: bool,
+  ) -> bool {
+    let Some(target) = locked
+      .store
+      .accounts
+      .iter_mut()
+      .find(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.auth_state == AuthState::Authenticated
+      })
+    else {
+      return false;
+    };
+    let mut changed = false;
+    if let Some(detail) = quota_detail_opt {
+      if target.quota_detail.as_ref() != Some(&detail) {
+        target.quota_detail = Some(detail);
+        changed = true;
+      }
+    }
+    if let Some(qt) = quota_text_opt {
+      let cleaned_qt = qt.trim();
+      if !cleaned_qt.is_empty() && cleaned_qt.len() <= 60 {
+        let is_placeholder = cleaned_qt == "额度充足" || cleaned_qt == "正在同步额度…";
+        let should_overwrite = match (&target.quota_text, is_placeholder) {
+          (Some(existing), true) if existing != "额度充足" && existing != "正在同步额度…" => false,
+          (Some(existing), _)
+            if existing == cleaned_qt && target.quota_percent == quota_pct_opt =>
+          {
+            false
+          }
+          _ => true,
+        };
+        if should_overwrite {
+          target.quota_text = Some(cleaned_qt.to_string());
+          target.quota_percent = quota_pct_opt;
+          changed = true;
+        }
+      }
+    }
+    if changed && persist {
+      locked.persist_metadata().is_ok()
+    } else {
+      changed
+    }
+  }
+
+  async fn refresh_account_quota_only_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    allow_cold_spawn: bool,
+    persist_and_emit: bool,
+  ) -> bool {
+    if !(key.provider_id.is_muse()
+      || key.provider_id.is_hark()
+      || key.provider_id.is_xiaodou()
+      || key.provider_id.is_dot())
+    {
+      return false;
+    }
+    let (proxy_url, profile_dir, bound_thread_url) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked.store.accounts.iter().find(|a| {
+        a.provider_id == key.provider_id
+          && a.uuid == key.uuid
+          && a.auth_state == AuthState::Authenticated
+      }) else {
+        return false;
+      };
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return false;
+      };
+      let bound_thread = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .and_then(|c| c.thread_url.clone());
+      (
+        proxy,
+        locked.app_data_dir.join("profiles").join(&key.uuid),
+        bound_thread,
+      )
+    };
+    let cookie_header = if allow_cold_spawn {
+      self.read_protocol_cookie_header_for_key(app, &key).await
+    } else {
+      self.read_protocol_cookie_header_no_spawn(app, &key).await
+    }
+    .unwrap_or_default();
+    if cookie_header.trim().is_empty()
+      && !(key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir))
+    {
+      return false;
+    }
+
+    let (qt, qp, qd) = if key.provider_id.is_muse() {
+      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          (st.quota_text, st.quota_percent, st.quota_detail)
+        }
+        _ => return false,
+      }
+    } else if key.provider_id.is_hark() {
+      match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          (st.quota_text, st.quota_percent, st.quota_detail)
+        }
+        _ => return false,
+      }
+    } else if key.provider_id.is_xiaodou() {
+      match crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          (st.quota_text, st.quota_percent, st.quota_detail)
+        }
+        _ => return false,
+      }
+    } else {
+      match crate::protocol_dot::resolve_session_info(
+        &profile_dir,
+        proxy_url.as_ref(),
+        &cookie_header,
+      )
+      .await
+      {
+        crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          let dq = crate::protocol_dot::fetch_dot_quota(proxy_url.as_ref(), &st).await;
+          let _ = bound_thread_url;
+          (dq.summary, dq.remaining_percent, dq.detail)
+        }
+        _ => return false,
+      }
+    };
+
+    if qt.is_none() && qp.is_none() && qd.is_none() {
+      return false;
+    }
+    let changed = {
+      let mut locked = self.inner.lock().await;
+      Self::apply_quota_only_locked(&mut locked, &key, qt, qp, qd, persist_and_emit)
+    };
+    if changed && persist_and_emit {
+      let snap = self.get_snapshot().await;
+      self.emit_snapshot(app, &snap);
+    }
+    changed
+  }
+
+  pub(crate) async fn refresh_web_accounts_quota_via_api(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    allow_cold_spawn: bool,
+  ) {
+    if self
+      .quota_refresh_running
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .is_err()
+    {
+      return;
+    }
+    struct QuotaRefreshGuard(Arc<SessionManager>);
+    impl Drop for QuotaRefreshGuard {
+      fn drop(&mut self) {
+        self.0.quota_refresh_running.store(false, Ordering::SeqCst);
+      }
+    }
+    let _guard = QuotaRefreshGuard(Arc::clone(self));
+    let keys: Vec<AccountKey> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| {
+          a.auth_state == AuthState::Authenticated
+            && !a.lightweight_chat
+            && (a.provider_id.is_muse()
+              || a.provider_id.is_hark()
+              || a.provider_id.is_xiaodou()
+              || a.provider_id.is_dot())
+        })
+        .map(|a| AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        })
+        .collect()
+    };
+    let mut any_changed = false;
+    for (idx, key) in keys.into_iter().enumerate() {
+      if idx > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+      }
+      if let Ok(true) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        self.refresh_account_quota_only_inner(app, key, allow_cold_spawn, false),
+      )
+      .await
+      {
+        any_changed = true;
+      }
+    }
+    if any_changed {
+      let snap_opt = {
+        let mut locked = self.inner.lock().await;
+        if locked.persist_metadata().is_ok() {
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_opt {
+        self.emit_snapshot(app, &snap);
+      }
+    }
   }
 
   pub(super) fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
@@ -1485,7 +1845,7 @@ impl SessionManager {
             return Err("请先登录并连接自建实时同步，再向远程电脑发送指令".to_string());
           }
           if !crate::extensions::is_remote_control_sync_allowed(&w.url) {
-            return Err("自建同步服务不支持远程指令控制电脑，请使用官方 Pro 同步服务".to_string());
+            return Err("当前同步服务暂不支持远程指令控制电脑".to_string());
           }
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
@@ -3401,7 +3761,7 @@ impl SessionManager {
             return Err("请先登录并连接自建实时同步，再向远程电脑发送指令".to_string());
           }
           if !crate::extensions::is_remote_control_sync_allowed(&w.url) {
-            return Err("自建同步服务不支持远程指令控制电脑，请使用官方 Pro 同步服务".to_string());
+            return Err("当前同步服务暂不支持远程指令控制电脑".to_string());
           }
           let now_check = now_ms();
           let Some(host) = locked.remote_hosts.get(target_id) else {
@@ -3486,7 +3846,7 @@ impl SessionManager {
       let retry_user_id = user_msg.id.clone();
       let retry_user_media = user_msg.media.clone();
       let retry_atts: Vec<crate::protocol_client::DirectUploadAttachment> =
-        Self::load_cached_attachments_from_media(&locked.app_data_dir, &retry_user_media)
+        Self::load_cached_attachments_from_media(&locked.app_data_dir, &retry_user_media, true)
           .into_iter()
           .map(|(att, _)| att)
           .collect();
