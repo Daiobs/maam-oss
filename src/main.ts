@@ -9513,8 +9513,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="community-qr-frame"><img src="${escapeHtml(qqQr2Src)}" alt="${tHtml("QQ 交流 3群")}" class="community-qr-img" /></div>
           </div>
           <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流 3群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQr2Src)}" alt="${tHtml("微信交流 3群")}" class="community-qr-img" /></div>
+            <div class="community-qr-label">${tHtml("微信交流 4群")}</div>
+            <div class="community-qr-frame"><img src="${escapeHtml(wechatQr2Src)}" alt="${tHtml("微信交流 4群")}" class="community-qr-img" /></div>
           </div>
           <div class="community-qr-item">
             <div class="community-qr-label">${tHtml("作者 QQ")}</div>
@@ -9533,7 +9533,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
           <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
           <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "1/2群已满可加3群：QQ 3群 1138663613，或扫码加入微信 3群 / 添加作者 QQ 550964438 或个人微信。"))}</div>
+          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "1/2群已满：QQ 可加 3群 1138663613，微信可扫码加入 4群 / 添加作者 QQ 550964438 或个人微信。"))}</div>
           <div class="community-wechat-row">
             <span>${tHtml("QQ 3群：")}<code>${escapeHtml(groupNumber2)}</code></span>
             <button class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber2)}" type="button">${tHtml("复制群号")}</button>
