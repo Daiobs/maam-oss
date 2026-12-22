@@ -233,6 +233,7 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  proxy_timeout_deadline_ms: u64,
   alive_flag: Arc<AtomicBool>,
   suspended: Arc<AtomicBool>,
 }

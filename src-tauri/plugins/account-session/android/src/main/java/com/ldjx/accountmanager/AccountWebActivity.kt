@@ -1210,7 +1210,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
@@ -1253,7 +1253,8 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(Bundle())
+        super.onSaveInstanceState(outState)
+        outState.remove("android:viewHierarchyState")
     }
 
     override fun onResume() {
@@ -1606,6 +1607,9 @@ class AccountWebActivity : AppCompatActivity() {
     private fun supportsMultiProfile(): Boolean =
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
+    private fun supportsPageParking(): Boolean =
+        supportsMultiProfile() && Build.VERSION.SDK_INT < 35
+
     private fun buildVaultUrls(spec: AndroidAccountSessionSpec): List<String> {
         val urls = ArrayList<String>(1 + spec.allowedHosts.size)
         urls.add(spec.entryUrl)
@@ -1628,7 +1632,8 @@ class AccountWebActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
         val hasMultiProfile = supportsMultiProfile()
-        releaseSessionViews(keepPage = hasMultiProfile)
+        val canPark = supportsPageParking()
+        releaseSessionViews(keepPage = canPark)
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
@@ -1642,16 +1647,25 @@ class AccountWebActivity : AppCompatActivity() {
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
-        val cached = if (hasMultiProfile) RecentAccountPages.take(this, spec) else null
+        val cached = if (canPark) RecentAccountPages.take(this, spec) else null
         var wv: WebView? = cached
         try {
-            val created = wv ?: WebView(MutableContextWrapper(applicationContext))
+            val created = wv ?: if (canPark) {
+                WebView(MutableContextWrapper(applicationContext))
+            } else {
+                WebView(this)
+            }
             wv = created
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
             if (hasMultiProfile) {
                 if (cached == null) WebViewCompat.setProfile(created, spec.uuid)
                 val actualProfile = WebViewCompat.getProfile(created).name
                 if (actualProfile != spec.uuid) {
-                    created.destroy()
+                    runCatching { created.destroy() }
                     AccountSessionCoordinator.emitSessionFailed(
                         spec.switchSeq,
                         spec.viewInstanceId,
@@ -1666,7 +1680,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
 
-            (created.context as MutableContextWrapper).baseContext = this
+            (created.context as? MutableContextWrapper)?.baseContext = this
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
@@ -1687,7 +1701,7 @@ class AccountWebActivity : AppCompatActivity() {
                     mainLoadFailed = false
                     committedAuthority = null
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        view.evaluateJavascript(tzScript, null)
+                        runCatching { view.evaluateJavascript(tzScript, null) }
                     }
                 }
 
@@ -1752,10 +1766,10 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
-                    view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null)
+                    runCatching { view.evaluateJavascript(BLOB_DOWNLOAD_INIT_SCRIPT, null) }
                     snapshotLegacyVaultIfNeeded(spec, url)
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        view.evaluateJavascript(bridgeJs, null)
+                        runCatching { view.evaluateJavascript(bridgeJs, null) }
                     }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
@@ -1769,6 +1783,9 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     if (view === mainWebView && currentSpec === spec) {
+                        runCatching { mainWebContainer.removeView(view) }
+                        runCatching { view.destroy() }
+                        mainWebView = null
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
                             spec.viewInstanceId,
@@ -1777,7 +1794,7 @@ class AccountWebActivity : AppCompatActivity() {
                                 "Account page was reclaimed by the system. Please reopen.",
                             ),
                         )
-                        closeAndFinishFromManager()
+                        closeAndFinishFromManager(keepPage = false)
                     }
                     return true
                 }
@@ -2171,16 +2188,19 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val popup = popupWebView
-                popup?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this || popup !== popupWebView ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
-                    parseProbeOutput(raw)?.let { parsed ->
-                        if (parsed.typed.isNotEmpty()) {
-                            capturedIdentityHint = parsed.typed
+                runCatching {
+                    popup?.evaluateJavascript(probeScript) { raw ->
+                        if (identityProbeRunnable !== this || popup !== popupWebView ||
+                            !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        parseProbeOutput(raw)?.let { parsed ->
+                            if (parsed.typed.isNotEmpty()) {
+                                capturedIdentityHint = parsed.typed
+                            }
                         }
                     }
                 }
-                mainWebView?.evaluateJavascript(probeScript) { raw ->
+                runCatching {
+                    mainWebView?.evaluateJavascript(probeScript) { raw ->
                     if (identityProbeRunnable !== this ||
                         !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
                     val parsed = parseProbeOutput(raw)
@@ -2219,6 +2239,7 @@ class AccountWebActivity : AppCompatActivity() {
                             probeAwaitingConfirm = false
                         }
                     }
+                }
                 }
                 uiHandler.postDelayed(this, 4500L)
             }
@@ -2307,7 +2328,7 @@ class AccountWebActivity : AppCompatActivity() {
         val spec = currentSpec
         val view = mainWebView
         snapshotLegacyVaultIfNeeded(spec, view?.url)
-        val retain = keepPage && supportsMultiProfile() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+        val retain = keepPage && supportsPageParking() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
             popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
@@ -2328,6 +2349,7 @@ class AccountWebActivity : AppCompatActivity() {
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         view.removeJavascriptInterface("__diehaoDesktop")
         if (retain && spec != null) {
+            runCatching { view.stopLoading() }
             view.visibility = View.INVISIBLE
             view.clearFocus()
             view.setOnTouchListener(null)
@@ -2335,7 +2357,11 @@ class AccountWebActivity : AppCompatActivity() {
             view.webChromeClient = null
             RecentAccountPages.park(view, spec)
         } else {
-            view.destroy()
+            runCatching { view.stopLoading() }
+            runCatching { view.onPause() }
+            runCatching { view.webChromeClient = null }
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.destroy() }
         }
     }
 

@@ -3803,6 +3803,35 @@ pub fn run() {
   let builder = tauri::Builder::default();
 
   #[cfg(desktop)]
+  let builder = builder.register_uri_scheme_protocol("musespace", |_ctx, req| {
+    let raw_path = req.uri().path();
+    let token = raw_path.strip_prefix("/preview/").unwrap_or("").trim();
+    if let Some(html) = protocol_muse::lookup_muse_space_preview_html(token) {
+      tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header(
+          "Content-Security-Policy",
+          "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src 'unsafe-inline' https: data: blob:; img-src https: data: blob:; font-src https: data: blob:; media-src https: data: blob:; connect-src https: data: blob:; frame-src 'none'; form-action 'none'; base-uri 'none';",
+        )
+        .body(html.into_bytes())
+        .unwrap_or_else(|_| {
+          tauri::http::Response::builder()
+            .status(500)
+            .body(b"preview response error".to_vec())
+            .expect("static response")
+        })
+    } else {
+      tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(b"Muse Space preview not found".to_vec())
+        .expect("static 404 response")
+    }
+  });
+
+  #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
     if let Some(cb_url) = extract_cue_callback_arg(args.iter().map(|s| s.as_str())) {
       if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
@@ -3973,8 +4002,11 @@ pub fn run() {
               .disable_drag_drop_handler()
               .on_navigation(|url| {
                 url.as_str() == "about:blank"
+                  || url.as_str() == "about:srcdoc"
                   || url.scheme() == "tauri"
+                  || url.scheme() == "musespace"
                   || url.domain() == Some("tauri.localhost")
+                  || url.domain() == Some("musespace.localhost")
                   || (cfg!(dev) && url.host_str() == Some("localhost"))
               });
           #[cfg(windows)]
@@ -4085,8 +4117,11 @@ pub fn run() {
                     .initialization_script("window.__maamForcePerfMode = true;")
                     .on_navigation(|url| {
                       url.as_str() == "about:blank"
+                        || url.as_str() == "about:srcdoc"
                         || url.scheme() == "tauri"
+                        || url.scheme() == "musespace"
                         || url.domain() == Some("tauri.localhost")
+                        || url.domain() == Some("musespace.localhost")
                         || (cfg!(dev) && url.host_str() == Some("localhost"))
                     });
                 if let Ok(new_wv) = win.add_child(

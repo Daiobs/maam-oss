@@ -1222,6 +1222,102 @@ struct MuseNoiseConn {
   stream_errors: HashMap<u64, String>,
 }
 
+fn extract_muse_daemon_payload_bytes(
+  bytes: Vec<u8>,
+  max_bytes: usize,
+) -> Option<(Vec<u8>, Option<String>)> {
+  if bytes.is_empty() {
+    return None;
+  }
+  if bytes.first().copied() == Some(b'{') {
+    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+      let inner = val.get("result").unwrap_or(&val);
+      let mime_opt = inner
+        .get("mime_type")
+        .or_else(|| inner.get("content_type"))
+        .or_else(|| val.get("mime_type"))
+        .or_else(|| val.get("content_type"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+      let encoding = inner
+        .get("encoding")
+        .or_else(|| val.get("encoding"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+      if let Some(b64) = inner
+        .get("data_base64")
+        .or_else(|| inner.get("content_base64"))
+        .or_else(|| val.get("data_base64"))
+        .or_else(|| val.get("content_base64"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        let pure_b64 = b64
+          .strip_prefix("data:")
+          .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+          .unwrap_or(b64);
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
+          if !decoded.is_empty() && decoded.len() <= max_bytes {
+            let detected = detect_mime_from_magic(&decoded)
+              .map(ToString::to_string)
+              .or(mime_opt);
+            return Some((decoded, detected));
+          }
+        }
+      }
+      if let Some(raw_text) = inner
+        .get("content")
+        .or_else(|| inner.get("data"))
+        .or_else(|| val.get("content"))
+        .or_else(|| val.get("data"))
+        .and_then(|v| v.as_str())
+      {
+        if !raw_text.is_empty() {
+          let is_explicit_b64 = encoding.as_deref() == Some("base64");
+          let is_explicit_text = matches!(
+            encoding.as_deref(),
+            Some("utf8") | Some("utf-8") | Some("text")
+          );
+          let looks_plain_text = raw_text.contains('<')
+            || raw_text.contains('\n')
+            || raw_text.contains('\r')
+            || raw_text.contains('{')
+            || raw_text.contains(' ');
+          if is_explicit_text || (!is_explicit_b64 && looks_plain_text) {
+            let raw_bytes = raw_text.as_bytes();
+            if raw_bytes.len() <= max_bytes {
+              return Some((raw_bytes.to_vec(), mime_opt));
+            }
+            return None;
+          }
+          let trimmed = raw_text.trim();
+          let pure_b64 = trimmed
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+            .unwrap_or(trimmed);
+          if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
+            if !decoded.is_empty() && decoded.len() <= max_bytes {
+              let detected = detect_mime_from_magic(&decoded)
+                .map(ToString::to_string)
+                .or(mime_opt);
+              return Some((decoded, detected));
+            }
+          }
+          if !is_explicit_b64 && raw_text.len() <= max_bytes {
+            return Some((raw_text.as_bytes().to_vec(), mime_opt));
+          }
+        }
+      }
+    }
+  }
+  if bytes.len() <= max_bytes {
+    let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
+    return Some((bytes, detected));
+  }
+  None
+}
+
 impl MuseNoiseConn {
   fn alloc_stream_id(&mut self) -> u64 {
     let id = self.next_stream_id;
@@ -1657,45 +1753,7 @@ impl MuseNoiseConn {
     cand_paths.retain(|p| seen_cand_paths.insert(p.clone()));
 
     let extract_payload_bytes = |bytes: Vec<u8>| -> Option<(Vec<u8>, Option<String>)> {
-      if bytes.is_empty() {
-        return None;
-      }
-      if bytes.first().copied() == Some(b'{') {
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-          let mime_opt = val
-            .get("mime_type")
-            .or_else(|| val.get("content_type"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-          if let Some(b64) = val
-            .get("data_base64")
-            .or_else(|| val.get("content_base64"))
-            .or_else(|| val.get("content"))
-            .or_else(|| val.get("data"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-          {
-            let pure_b64 = b64
-              .strip_prefix("data:")
-              .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
-              .unwrap_or(b64);
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
-              if !decoded.is_empty() && decoded.len() <= max_bytes {
-                let detected = detect_mime_from_magic(&decoded)
-                  .map(ToString::to_string)
-                  .or(mime_opt);
-                return Some((decoded, detected));
-              }
-            }
-          }
-        }
-      }
-      if bytes.len() <= max_bytes {
-        let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
-        return Some((bytes, detected));
-      }
-      None
+      extract_muse_daemon_payload_bytes(bytes, max_bytes)
     };
 
     for cand_rel in &cand_paths {
@@ -1796,6 +1854,65 @@ impl MuseNoiseConn {
     }
 
     None
+  }
+
+  async fn fetch_daemon_raw_only(
+    &mut self,
+    raw_path: &str,
+    max_bytes: usize,
+  ) -> Option<Vec<u8>> {
+    let rel = normalize_muse_daemon_rel_path(raw_path)?;
+    let encoded_rel = rel
+      .split('/')
+      .filter(|seg| !seg.is_empty())
+      .map(percent_encode_path_segment)
+      .collect::<Vec<_>>()
+      .join("/");
+    if encoded_rel.is_empty() {
+      return None;
+    }
+    let raw_endpoint = format!("/fs/raw/{encoded_rel}");
+    match self
+      .unary_raw_with_idle_timeout(
+        SERVICE_DAEMON,
+        "GET",
+        &raw_endpoint,
+        &[],
+        Duration::from_secs(20),
+        Duration::from_secs(45),
+      )
+      .await
+    {
+      Ok((st, bytes)) if (200..300).contains(&st) => {
+        extract_muse_daemon_payload_bytes(bytes, max_bytes).map(|(b, _)| b)
+      }
+      Ok((404, _)) => None,
+      Ok(_) => {
+        let abs_fs_path = format!("/{rel}");
+        for candidate_path in [&abs_fs_path, &rel] {
+          let read_body = serde_json::json!({ "path": candidate_path }).to_string();
+          if let Ok((st, bytes)) = self
+            .unary_raw_with_idle_timeout(
+              SERVICE_DAEMON,
+              "POST",
+              "/fs/read",
+              read_body.as_bytes(),
+              Duration::from_secs(20),
+              Duration::from_secs(45),
+            )
+            .await
+          {
+            if (200..300).contains(&st) {
+              if let Some((b, _)) = extract_muse_daemon_payload_bytes(bytes, max_bytes) {
+                return Some(b);
+              }
+            }
+          }
+        }
+        None
+      }
+      Err(_) => None,
+    }
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
@@ -2741,7 +2858,6 @@ async fn connect_muse_noise_with_refresh(
   cookie_header: &str,
   force_refresh_first: bool,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut connected_ws = None;
   let mut last_ws_err = None;
   for attempt in 0..3 {
     if attempt > 0 {
@@ -2791,88 +2907,134 @@ async fn connect_muse_noise_with_refresh(
       }
     };
 
-    match tokio::time::timeout(
+    let mut ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
     )
     .await
     {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
-      }
+      Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
         last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        continue;
       }
       Err(_) => {
         last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        continue;
       }
+    };
+
+    let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+    let keypair = match builder.generate_keypair() {
+      Ok(kp) => kp,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
+    };
+    let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
+      Ok(h) => h,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
+    };
+
+    let mut buf = vec![0u8; 65535];
+    let len1 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
+    };
+    if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg1 发送失败".to_string());
+      continue;
     }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let msg2 = loop {
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+        break None;
+      }
+      match tokio::time::timeout(remaining, ws.next()).await {
+        Ok(Some(Ok(Message::Binary(b)))) => break Some(b),
+        Ok(Some(Ok(Message::Ping(p)))) => {
+          if ws.send(Message::Pong(p)).await.is_err() {
+            last_ws_err = Some("Muse Noise Msg2 Ping 回复失败".to_string());
+            break None;
+          }
+        }
+        Ok(Some(Ok(Message::Pong(_)))) => continue,
+        Ok(Some(Ok(Message::Close(_)))) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（连接已关闭）".to_string());
+          break None;
+        }
+        Ok(Some(Ok(_))) => continue,
+        Ok(Some(Err(e))) => {
+          last_ws_err = Some(format!("Muse Noise Msg2 读取失败: {e}"));
+          break None;
+        }
+        Ok(None) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（流结束）".to_string());
+          break None;
+        }
+        Err(_) => {
+          last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+          break None;
+        }
+      }
+    };
+    let Some(msg2) = msg2 else {
+      let _ = ws.close(None).await;
+      continue;
+    };
+
+    let len2 = match hs.read_message(&msg2, &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg2 解密失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    let payload2 = &buf[..len2];
+    if payload2.windows(12).any(|w| w == b"confidential") {
+      return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
+    }
+
+    let len3 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg3 失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg3 发送失败".to_string());
+      continue;
+    }
+
+    let transport = match hs.into_stateless_transport_mode() {
+      Ok(t) => t,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise 切换传输态失败: {e}"));
+        continue;
+      }
+    };
+
+    return ProtocolOutcome::Ok(MuseNoiseConn {
+      ws,
+      transport,
+      send_nonce: 0,
+      recv_nonce: 0,
+      assemblies: HashMap::new(),
+      next_stream_id: 2,
+      stream_line_bufs: HashMap::new(),
+      queued_sub_lines: VecDeque::new(),
+      ended_stream_ids: HashSet::new(),
+      stream_errors: HashMap::new(),
+    });
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
-    );
-  };
-
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 解密失败: {e}")),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
-    Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 切换传输态失败: {e}")),
-  };
-
-  ProtocolOutcome::Ok(MuseNoiseConn {
-    ws,
-    transport,
-    send_nonce: 0,
-    recv_nonce: 0,
-    assemblies: HashMap::new(),
-    next_stream_id: 2,
-    stream_line_bufs: HashMap::new(),
-    queued_sub_lines: VecDeque::new(),
-    ended_stream_ids: HashSet::new(),
-    stream_errors: HashMap::new(),
-  })
+  ProtocolOutcome::FallbackWebView(
+    last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
+  )
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {
@@ -9863,6 +10025,287 @@ pub(crate) struct MuseSpaceEntry {
   pub runtime: String,
   pub entry: Option<String>,
   pub path: String,
+  pub url: Option<String>,
+}
+
+const MUSE_SPACE_PREVIEW_CACHE_CAP: usize = 32;
+static MUSE_SPACE_PREVIEW_CACHE: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+
+fn muse_space_preview_cache() -> &'static Mutex<VecDeque<(String, String)>> {
+  MUSE_SPACE_PREVIEW_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_muse_space_preview_html(html: String) -> String {
+  let token = Uuid::new_v4().simple().to_string();
+  if let Ok(mut cache) = muse_space_preview_cache().lock() {
+    while cache.len() >= MUSE_SPACE_PREVIEW_CACHE_CAP {
+      cache.pop_front();
+    }
+    cache.push_back((token.clone(), html));
+  }
+  #[cfg(windows)]
+  {
+    format!("http://musespace.localhost/preview/{token}")
+  }
+  #[cfg(not(windows))]
+  {
+    format!("musespace://localhost/preview/{token}")
+  }
+}
+
+#[allow(dead_code)]
+pub(crate) fn lookup_muse_space_preview_html(token: &str) -> Option<String> {
+  let clean = token.trim();
+  if clean.is_empty() {
+    return None;
+  }
+  let cache = muse_space_preview_cache().lock().ok()?;
+  cache
+    .iter()
+    .rev()
+    .find(|(k, _)| k == clean)
+    .map(|(_, html)| html.clone())
+}
+
+fn default_muse_space_url(slug: &str) -> Option<String> {
+  let clean = slug.trim().trim_matches('/');
+  if clean.is_empty() {
+    None
+  } else {
+    Some(format!("https://muse.ai/spaces/{clean}"))
+  }
+}
+
+fn extract_html_attr_value(tag: &str, attr_name: &str) -> Option<String> {
+  let lower_tag = tag.to_ascii_lowercase();
+  let bytes = lower_tag.as_bytes();
+  let attr_bytes = attr_name.as_bytes();
+  let mut i = 0;
+  while i + attr_bytes.len() < bytes.len() {
+    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+    if prev_ok && &bytes[i..i + attr_bytes.len()] == attr_bytes {
+      let mut j = i + attr_bytes.len();
+      while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+      }
+      if j < bytes.len() && bytes[j] == b'=' {
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+          j += 1;
+        }
+        if j >= bytes.len() {
+          return None;
+        }
+        let quote = bytes[j];
+        if quote == b'"' || quote == b'\'' {
+          let start = j + 1;
+          if let Some(rel_end) = tag[start..].find(quote as char) {
+            return Some(tag[start..start + rel_end].trim().to_string());
+          }
+          return None;
+        } else {
+          let start = j;
+          let mut end = start;
+          while end < tag.len()
+            && !tag.as_bytes()[end].is_ascii_whitespace()
+            && tag.as_bytes()[end] != b'>'
+          {
+            end += 1;
+          }
+          return Some(tag[start..end].trim().to_string());
+        }
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn resolve_muse_space_asset_path(base_dir: &str, raw_ref: &str) -> Option<String> {
+  let trimmed = raw_ref.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.starts_with("http://")
+    || lower.starts_with("https://")
+    || lower.starts_with("//")
+    || lower.starts_with("data:")
+    || lower.starts_with("blob:")
+    || lower.starts_with('#')
+    || lower.starts_with("javascript:")
+  {
+    return None;
+  }
+  let no_query = trimmed.split(['?', '#']).next().unwrap_or("").trim();
+  if no_query.is_empty() || no_query.contains("..") || no_query.contains('\\') {
+    return None;
+  }
+  let joined = if let Some(stripped) = no_query.strip_prefix('/') {
+    stripped.to_string()
+  } else {
+    let rel = no_query.trim_start_matches("./");
+    if base_dir.is_empty() {
+      rel.to_string()
+    } else {
+      format!("{}/{}", base_dir.trim_end_matches('/'), rel)
+    }
+  };
+  let mut parts = Vec::new();
+  for seg in joined.split('/') {
+    if seg.is_empty() || seg == "." {
+      continue;
+    }
+    if seg == ".." {
+      return None;
+    }
+    parts.push(seg);
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(parts.join("/"))
+  }
+}
+
+fn is_plausible_muse_html(raw: &str) -> bool {
+  let trimmed = raw.trim_start();
+  !trimmed.is_empty() && !trimmed.starts_with('{') && trimmed.contains('<')
+}
+
+async fn inline_muse_space_local_assets(
+  conn: &mut MuseNoiseConn,
+  entry_path: &str,
+  html: String,
+) -> String {
+  const MAX_INLINE_FILES: usize = 12;
+  const MAX_INLINE_BYTES: usize = 1024 * 1024;
+  let base_dir = entry_path
+    .rsplit_once('/')
+    .map(|(dir, _)| dir)
+    .unwrap_or("");
+  let mut inlined = 0usize;
+
+  // Inline local <link ... rel="stylesheet" ... href="...">
+  let mut out = String::with_capacity(html.len());
+  let mut cursor = 0usize;
+  let lower_html = html.to_ascii_lowercase();
+  while inlined < MAX_INLINE_FILES {
+    let Some(rel_pos) = lower_html[cursor..].find("<link") else {
+      break;
+    };
+    let start = cursor + rel_pos;
+    let after_name = start + 5;
+    let next_ok = html
+      .as_bytes()
+      .get(after_name)
+      .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+      .unwrap_or(false);
+    if !next_ok {
+      out.push_str(&html[cursor..after_name]);
+      cursor = after_name;
+      continue;
+    }
+    let Some(end_rel) = html[start..].find('>') else {
+      break;
+    };
+    let end = start + end_rel + 1;
+    let tag = &html[start..end];
+    let rel_attr = extract_html_attr_value(tag, "rel")
+      .map(|s| s.to_ascii_lowercase())
+      .unwrap_or_default();
+    let href_attr = extract_html_attr_value(tag, "href");
+    if rel_attr.split_whitespace().any(|w| w == "stylesheet") {
+      if let Some(asset_path) = href_attr
+        .as_deref()
+        .and_then(|h| resolve_muse_space_asset_path(base_dir, h))
+      {
+        if let Some(bytes) = conn
+          .fetch_daemon_raw_only(&asset_path, MAX_INLINE_BYTES)
+          .await
+        {
+          if let Ok(css) = String::from_utf8(bytes) {
+            out.push_str(&html[cursor..start]);
+            out.push_str("<style>");
+            out.push_str(&css.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE"));
+            out.push_str("</style>");
+            cursor = end;
+            inlined += 1;
+            continue;
+          }
+        }
+      }
+    }
+    out.push_str(&html[cursor..end]);
+    cursor = end;
+  }
+  out.push_str(&html[cursor..]);
+
+  // Inline local <script ... src="..."></script>
+  let step1 = out;
+  let lower_s1 = step1.to_ascii_lowercase();
+  let mut final_out = String::with_capacity(step1.len());
+  let mut cur = 0usize;
+  while inlined < MAX_INLINE_FILES {
+    let Some(rel_pos) = lower_s1[cur..].find("<script") else {
+      break;
+    };
+    let start = cur + rel_pos;
+    let after_name = start + 7;
+    let next_ok = step1
+      .as_bytes()
+      .get(after_name)
+      .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+      .unwrap_or(false);
+    if !next_ok {
+      final_out.push_str(&step1[cur..after_name]);
+      cur = after_name;
+      continue;
+    }
+    let Some(open_end_rel) = step1[start..].find('>') else {
+      break;
+    };
+    let open_end = start + open_end_rel + 1;
+    let open_tag = &step1[start..open_end];
+    let Some(close_rel) = lower_s1[open_end..].find("</script>") else {
+      final_out.push_str(&step1[cur..open_end]);
+      cur = open_end;
+      continue;
+    };
+    let full_end = open_end + close_rel + "</script>".len();
+    if let Some(asset_path) = extract_html_attr_value(open_tag, "src")
+      .as_deref()
+      .and_then(|s| resolve_muse_space_asset_path(base_dir, s))
+    {
+      if let Some(bytes) = conn
+        .fetch_daemon_raw_only(&asset_path, MAX_INLINE_BYTES)
+        .await
+      {
+        if let Ok(js) = String::from_utf8(bytes) {
+          let safe_js = js
+            .replace("</script", "<\\/script")
+            .replace("</SCRIPT", "<\\/SCRIPT");
+          final_out.push_str(&step1[cur..start]);
+          if let Some(t) = extract_html_attr_value(open_tag, "type") {
+            let escaped = t.replace('"', "&quot;");
+            final_out.push_str(&format!("<script type=\"{escaped}\">"));
+          } else {
+            final_out.push_str("<script>");
+          }
+          final_out.push_str(&safe_js);
+          final_out.push_str("</script>");
+          cur = full_end;
+          inlined += 1;
+          continue;
+        }
+      }
+    }
+    final_out.push_str(&step1[cur..full_end]);
+    cur = full_end;
+  }
+  final_out.push_str(&step1[cur..]);
+  final_out
 }
 
 #[allow(dead_code)]
@@ -9891,11 +10334,12 @@ pub(crate) async fn list_muse_spaces(
     .await
   {
     if (200..300).contains(&st) {
-      let arr_opt = val
+      let root_val = val.get("result").unwrap_or(&val);
+      let arr_opt = root_val
         .as_array()
-        .or_else(|| val.get("spaces").and_then(|v| v.as_array()))
-        .or_else(|| val.get("items").and_then(|v| v.as_array()))
-        .or_else(|| val.get("data").and_then(|v| v.as_array()));
+        .or_else(|| root_val.get("spaces").and_then(|v| v.as_array()))
+        .or_else(|| root_val.get("items").and_then(|v| v.as_array()))
+        .or_else(|| root_val.get("data").and_then(|v| v.as_array()));
       if let Some(arr) = arr_opt {
         for item in arr {
           let slug = item
@@ -9936,12 +10380,22 @@ pub(crate) async fn list_muse_spaces(
                 format!("workspace/spaces/{slug}")
               }
             });
+          let url = item
+            .get("url")
+            .or_else(|| item.get("space_url"))
+            .or_else(|| item.get("spaceUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| default_muse_space_url(slug));
           found.push(MuseSpaceEntry {
             slug: slug.to_string(),
             name,
             runtime,
             entry,
             path,
+            url,
           });
         }
       }
@@ -9969,11 +10423,12 @@ pub(crate) async fn list_muse_spaces(
     if !(200..300).contains(&st) {
       continue;
     }
-    let entries = val
+    let root_val = val.get("result").unwrap_or(&val);
+    let entries = root_val
       .as_array()
-      .or_else(|| val.get("entries").and_then(|v| v.as_array()))
-      .or_else(|| val.get("items").and_then(|v| v.as_array()))
-      .or_else(|| val.get("files").and_then(|v| v.as_array()));
+      .or_else(|| root_val.get("entries").and_then(|v| v.as_array()))
+      .or_else(|| root_val.get("items").and_then(|v| v.as_array()))
+      .or_else(|| root_val.get("files").and_then(|v| v.as_array()));
     let Some(entries) = entries else {
       continue;
     };
@@ -10015,8 +10470,9 @@ pub(crate) async fn list_muse_spaces(
       let mut name = slug.to_string();
       let mut runtime = default_runtime.to_string();
       let mut entry = Some("index.html".to_string());
-      if let Some((meta_bytes, _)) = conn
-        .fetch_daemon_file_bytes(&format!("{space_path}/space.json"), 64 * 1024, false)
+      let mut url = default_muse_space_url(slug);
+      if let Some(meta_bytes) = conn
+        .fetch_daemon_raw_only(&format!("{space_path}/space.json"), 64 * 1024)
         .await
       {
         if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
@@ -10026,8 +10482,25 @@ pub(crate) async fn list_muse_spaces(
           if let Some(r) = meta.get("runtime").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             runtime = r.to_string();
           }
-          if let Some(e) = meta.get("entry").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          if let Some(e) = meta
+            .get("entry")
+            .or_else(|| meta.get("main"))
+            .or_else(|| meta.get("html"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
             entry = Some(e.to_string());
+          }
+          if let Some(u) = meta
+            .get("url")
+            .or_else(|| meta.get("space_url"))
+            .or_else(|| meta.get("spaceUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            url = Some(u.to_string());
           }
         }
       }
@@ -10037,6 +10510,7 @@ pub(crate) async fn list_muse_spaces(
         runtime,
         entry,
         path: space_path,
+        url,
       });
     }
   }
@@ -10069,37 +10543,81 @@ pub(crate) async fn read_muse_space_html(
   if clean.contains('/') {
     roots.push(clean.to_string());
   } else {
-    roots.push(format!("workspace/spaces/{clean}"));
     roots.push(format!("workspace/ts-spaces/{clean}"));
+    roots.push(format!("workspace/spaces/{clean}"));
     roots.push(format!("workspace/{clean}"));
   }
   for root in roots {
     let mut entry = "index.html".to_string();
-    if let Some((meta_bytes, _)) = conn
-      .fetch_daemon_file_bytes(&format!("{root}/space.json"), 64 * 1024, false)
+    if let Some(meta_bytes) = conn
+      .fetch_daemon_raw_only(&format!("{root}/space.json"), 64 * 1024)
       .await
     {
       if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
-        if let Some(e) = meta.get("entry").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(e) = meta
+          .get("entry")
+          .or_else(|| meta.get("main"))
+          .or_else(|| meta.get("html"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
           if !e.contains("..") {
             entry = e.trim_start_matches('/').to_string();
           }
         }
       }
     }
-    let candidates = [
+    let mut candidates = vec![
       format!("{root}/{entry}"),
+      format!("{root}/index.html"),
+      format!("{root}/dist/index.html"),
       format!("{root}/client/dist/index.html"),
       format!("{root}/.space-build/index.html"),
+      format!("{root}/public/index.html"),
     ];
+    let mut seen_cand = HashSet::new();
+    candidates.retain(|c| seen_cand.insert(c.clone()));
     for cand in candidates {
-      if let Some((bytes, _)) = conn
-        .fetch_daemon_file_bytes(&cand, 4 * 1024 * 1024, false)
+      if let Some(bytes) = conn
+        .fetch_daemon_raw_only(&cand, 4 * 1024 * 1024)
         .await
       {
         if let Ok(html) = String::from_utf8(bytes) {
-          if html.contains('<') {
-            return Ok(html);
+          if is_plausible_muse_html(&html) {
+            return Ok(inline_muse_space_local_assets(&mut conn, &cand, html).await);
+          }
+        }
+      }
+    }
+  }
+  let encoded_clean = clean
+    .split('/')
+    .filter(|seg| !seg.is_empty())
+    .map(percent_encode_path_segment)
+    .collect::<Vec<_>>()
+    .join("/");
+  for endpoint in [
+    format!("/spaces/{encoded_clean}"),
+    format!("/spaces/{encoded_clean}/index.html"),
+  ] {
+    if let Ok((st, bytes)) = conn
+      .unary_raw_with_idle_timeout(
+        SERVICE_DAEMON,
+        "GET",
+        &endpoint,
+        &[],
+        Duration::from_secs(12),
+        Duration::from_secs(20),
+      )
+      .await
+    {
+      if (200..300).contains(&st) {
+        if let Some((payload, _)) = extract_muse_daemon_payload_bytes(bytes, 4 * 1024 * 1024) {
+          if let Ok(html) = String::from_utf8(payload) {
+            if is_plausible_muse_html(&html) {
+              return Ok(html);
+            }
           }
         }
       }
@@ -10791,5 +11309,60 @@ mod tests {
     assert_eq!(latest_text, "最新版本已送达。");
     assert_eq!(latest_cands.len(), 1);
     assert_eq!(latest_cands[0].kind, "video");
+  }
+
+  #[test]
+  fn extract_daemon_payload_unwraps_plain_html_result() {
+    let json_body = serde_json::json!({
+      "ok": true,
+      "result": {
+        "content": "<html><body><h1>Clock</h1></body></html>",
+        "mime_type": "text/html"
+      }
+    })
+    .to_string();
+    let (bytes, mime) = extract_muse_daemon_payload_bytes(json_body.into_bytes(), 1024)
+      .expect("should unwrap result.content");
+    assert_eq!(
+      String::from_utf8(bytes).unwrap(),
+      "<html><body><h1>Clock</h1></body></html>"
+    );
+    assert_eq!(mime.as_deref(), Some("text/html"));
+    assert!(is_plausible_muse_html("<!doctype html><html></html>"));
+    assert!(!is_plausible_muse_html("{\"ok\":false,\"error\":\"<bad>\"}"));
+  }
+
+  #[test]
+  fn resolve_muse_space_local_asset_paths() {
+    assert_eq!(
+      resolve_muse_space_asset_path("workspace/spaces/demo", "./styles/app.css?v=1").as_deref(),
+      Some("workspace/spaces/demo/styles/app.css")
+    );
+    assert_eq!(
+      resolve_muse_space_asset_path("workspace/spaces/demo", "main.js").as_deref(),
+      Some("workspace/spaces/demo/main.js")
+    );
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "https://cdn.example.com/a.css").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "../secret.js").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "//cdn.example.com/a.js").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "data:text/css,body{}").is_none());
+  }
+
+  #[test]
+  fn muse_space_preview_cache_registers_and_looks_up_html() {
+    let url = register_muse_space_preview_html("<!doctype html><html><body>ok</body></html>".to_string());
+    let token = url
+      .rsplit('/')
+      .next()
+      .expect("preview url should contain token");
+    #[cfg(windows)]
+    assert!(url.starts_with("http://musespace.localhost/preview/"));
+    #[cfg(not(windows))]
+    assert!(url.starts_with("musespace://localhost/preview/"));
+    assert_eq!(
+      lookup_muse_space_preview_html(token).as_deref(),
+      Some("<!doctype html><html><body>ok</body></html>")
+    );
+    assert!(lookup_muse_space_preview_html("missing-token").is_none());
   }
 }

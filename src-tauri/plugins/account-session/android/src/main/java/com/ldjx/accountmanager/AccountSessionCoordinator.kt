@@ -237,6 +237,10 @@ object AccountSessionCoordinator {
         return host == "accounts.google.com" || host.endsWith(".accounts.google.com")
     }
 
+    private fun safeSend(ch: Channel, obj: JSObject) {
+        runCatching { ch.send(obj) }
+    }
+
     fun emitPageCommitVisible(spec: AndroidAccountSessionSpec, url: String) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
@@ -251,7 +255,7 @@ object AccountSessionCoordinator {
             put("viewInstanceId", spec.viewInstanceId)
             put("url", url)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitIdentityDetected(
@@ -283,7 +287,7 @@ object AccountSessionCoordinator {
             if (quotaPercent != null) put("quotaPercent", quotaPercent)
             if (!quotaDetailJson.isNullOrEmpty()) put("quotaDetailJson", quotaDetailJson)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitSessionFailed(switchSeq: Long, viewInstanceId: Long, reason: String) {
@@ -300,7 +304,7 @@ object AccountSessionCoordinator {
             put("viewInstanceId", viewInstanceId)
             put("reason", reason)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitActivityClosed(switchSeq: Long, viewInstanceId: Long) {
@@ -316,7 +320,7 @@ object AccountSessionCoordinator {
             put("switchSeq", switchSeq)
             put("viewInstanceId", viewInstanceId)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitExternalAuthUnavailable(switchSeq: Long, viewInstanceId: Long, reason: String, url: String? = null) {
@@ -332,7 +336,7 @@ object AccountSessionCoordinator {
             put("reason", reason)
             if (!url.isNullOrEmpty()) put("url", url)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitOAuthCallback(context: Context, url: String) {
@@ -381,7 +385,7 @@ object AccountSessionCoordinator {
             put("kind", "recreateRequested")
             put("previousSwitchSeq", previousSwitchSeq)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitUpdateProgress(
@@ -400,7 +404,7 @@ object AccountSessionCoordinator {
             if (percent != null) put("percent", percent)
             put("message", message)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitSessionLoggedOut(spec: AndroidAccountSessionSpec) {
@@ -416,7 +420,7 @@ object AccountSessionCoordinator {
             put("switchSeq", spec.switchSeq)
             put("viewInstanceId", spec.viewInstanceId)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitDesktopActionRequested(
@@ -438,6 +442,6 @@ object AccountSessionCoordinator {
             put("rawJson", rawJson)
             put("approvedByUser", approvedByUser)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 }

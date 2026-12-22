@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -18,8 +19,8 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 
 internal object RecentAccountPages : ComponentCallbacks2 {
-    private const val MAX_ACCOUNT_PAGES = 2
-    private const val IDLE_TIMEOUT_MS = 120_000L
+    private const val MAX_ACCOUNT_PAGES = 1
+    private const val IDLE_TIMEOUT_MS = 45_000L
     private data class Entry(val view: WebView, val expiresAt: Long)
 
     private val pages = linkedMapOf<Pair<String, String>, Entry>()
@@ -66,37 +67,42 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES - 1)
         if (view == null) return null
         if (spec.isColdStart || !isReusable(view, spec)) {
-            view.destroy()
+            runCatching { view.destroy() }
             return null
         }
         return view
     }
 
     fun park(view: WebView, spec: AndroidAccountSessionSpec) {
-        if (!canRetain(view.context)) {
-            trim(0)
-            view.destroy()
+        val wrapper = view.context as? MutableContextWrapper
+        if (wrapper == null || !canRetain(view.context) || !isReusable(view, spec)) {
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            runCatching { view.stopLoading() }
+            runCatching { view.destroy() }
             return
         }
-        if (!isReusable(view, spec)) {
-            view.destroy()
-            return
+        if (view.parent != null) {
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            if (view.parent != null) {
+                runCatching { view.stopLoading() }
+                runCatching { view.destroy() }
+                return
+            }
         }
+        runCatching { view.stopLoading() }
         view.webViewClient = parkedClient
-        view.onPause()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
-        }
-        val context = view.context as MutableContextWrapper
-        context.baseContext = context.applicationContext
+        runCatching { view.onPause() }
+        wrapper.baseContext = wrapper.applicationContext
         val key = spec.providerId to spec.uuid
-        pages.remove(key)?.view?.destroy()
+        pages.remove(key)?.view?.let { old -> runCatching { old.destroy() } }
         pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS)
         trim(MAX_ACCOUNT_PAGES)
     }
 
     fun discardProfile(uuid: String) {
-        pages.keys.filter { it.second == uuid }.forEach { pages.remove(it)?.view?.destroy() }
+        pages.keys.filter { it.second == uuid }.forEach {
+            pages.remove(it)?.view?.let { v -> runCatching { v.destroy() } }
+        }
     }
 
     fun discardAll() = trim(0)
@@ -104,7 +110,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     private fun discardView(view: WebView) {
         val key = pages.entries.firstOrNull { it.value.view === view }?.key ?: return
         pages.remove(key)
-        view.destroy()
+        runCatching { view.destroy() }
     }
 
     private fun trim(limit: Int) {
@@ -117,12 +123,12 @@ internal object RecentAccountPages : ComponentCallbacks2 {
                 return
             }
             pages.remove(first.key)
-            first.value.view.destroy()
+            runCatching { first.value.view.destroy() }
         }
     }
 
     override fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trim(0)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) trim(0)
     }
 
     override fun onLowMemory() = trim(0)
