@@ -1003,6 +1003,10 @@ pub struct AccountRecord {
   pub proxy_url: Option<String>,
   #[serde(default)]
   pub proxy_via_relay: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proxy_relay_url: Option<String>,
+  #[serde(default)]
+  pub proxy_skip_system_proxy: bool,
   #[serde(default)]
   pub proxy_pool_id: Option<String>,
   #[serde(default)]
@@ -2190,6 +2194,26 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       } else {
         false
       };
+      let proxy_relay_url = if proxy_pool_id.is_none() && proxy_url.is_some() && proxy_via_relay {
+        item_obj
+          .get("proxyRelayUrl")
+          .or_else(|| item_obj.get("proxy_relay_url"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      } else {
+        None
+      };
+      let proxy_skip_system_proxy = if proxy_pool_id.is_none() && proxy_url.is_some() && !proxy_via_relay {
+        item_obj
+          .get("proxySkipSystemProxy")
+          .or_else(|| item_obj.get("proxy_skip_system_proxy"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+      } else {
+        false
+      };
       let cue_agents = item_obj
         .get("cueAgents")
         .or_else(|| item_obj.get("cue_agents"))
@@ -2223,6 +2247,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         auto_alias,
         proxy_url,
         proxy_via_relay,
+        proxy_relay_url,
+        proxy_skip_system_proxy,
         proxy_pool_id,
         proxy_pool_node_id,
         proxy_session_nonce,
@@ -3660,7 +3686,10 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 }
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
+    let _ = storage.save(&mut store, MessageWrites::Unchanged);
+  }
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;

@@ -111,6 +111,7 @@ jobs:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
         run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
@@ -557,6 +558,7 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
+            --arg min_supported_version "${{ vars.DIEHAO_MIN_SUPPORTED_VERSION || '0.9.7' }}" \
             --arg mac_url "${base_url}/account-manager-macos-universal.app.tar.gz" \
             --arg mac_sha "$mac_sha" \
             --argjson mac_size "$mac_size" \
@@ -574,6 +576,7 @@ jobs:
               notes: $notes,
               pub_date: $pub_date,
               release_page_url: $release_page_url,
+              min_supported_version: $min_supported_version,
               platforms: {
                 macos: {
                   url: $mac_url,

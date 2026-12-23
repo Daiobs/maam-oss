@@ -1255,9 +1255,21 @@ async fn upload_hark_attachments(
 ) -> Result<Vec<Value>, String> {
   let mut out = Vec::with_capacity(attachments.len());
   for att in attachments {
-    let raw_bytes = base64::engine::general_purpose::STANDARD
-      .decode(att.data_base64.trim())
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+    let raw_bytes = if !att.data_base64.trim().is_empty() {
+      base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.trim())
+        .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?
+    } else if let Some(ref lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      let meta = std::fs::metadata(lp).map_err(|e| format!("无法读取附件「{}」: {e}", att.name))?;
+      if meta.len() > 50 * 1024 * 1024 {
+        return Err(format!("附件「{}」超过 50MB 上传限制", att.name));
+      }
+      tokio::fs::read(lp)
+        .await
+        .map_err(|e| format!("读取附件「{}」失败: {e}", att.name))?
+    } else {
+      return Err(format!("附件「{}」缺少二进制内容", att.name));
+    };
     let byte_len = raw_bytes.len() as u64;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"

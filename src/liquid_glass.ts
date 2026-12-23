@@ -101,17 +101,29 @@ export function attachLiquidLens(
   );
 
   let rects: LiquidRect[] = [];
+  const getZoomScale = (): number => {
+    const cw = container.offsetWidth;
+    const visualW = container.getBoundingClientRect().width;
+    if (cw > 0 && visualW > 0) {
+      const ratio = visualW / cw;
+      if (Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
+        return ratio;
+      }
+    }
+    return 1;
+  };
   const measure = (): void => {
     const base = container.getBoundingClientRect();
+    const zoom = getZoomScale();
     const scrollLeft = container.scrollLeft;
     const scrollTop = container.scrollTop;
     rects = items.map((el) => {
       const r = el.getBoundingClientRect();
       return {
-        x: r.left - base.left + scrollLeft,
-        y: r.top - base.top + scrollTop,
-        w: r.width,
-        h: r.height,
+        x: (r.left - base.left) / zoom + scrollLeft,
+        y: (r.top - base.top) / zoom + scrollTop,
+        w: r.width / zoom,
+        h: r.height / zoom,
       };
     });
   };
@@ -133,8 +145,14 @@ export function attachLiquidLens(
   tailEl.style.height = `${baseH}px`;
 
   const prev = persistedLensMap.get(key);
+  const prevCompatible =
+    prev &&
+    prev.rect.w > 0 &&
+    prev.rect.h > 0 &&
+    Math.abs(prev.rect.h - targetRect.h) <= 6 &&
+    Math.abs(prev.rect.y - targetRect.y) <= 6;
   let cur: LiquidRect =
-    prev && prev.rect.w > 0 && prev.rect.h > 0 && !isLiquidReducedMotion()
+    prevCompatible && !isLiquidReducedMotion()
       ? { ...prev.rect }
       : { ...targetRect };
   const origin: LiquidRect = { ...cur };
@@ -317,7 +335,8 @@ export function attachLiquidLens(
 
   const onPointerMove = (e: PointerEvent): void => {
     if (!dragging) return;
-    const delta = (opts.axis === "x" ? e.clientX : e.clientY) - dragStartClient;
+    const zoom = getZoomScale();
+    const delta = ((opts.axis === "x" ? e.clientX : e.clientY) - dragStartClient) / zoom;
     if (!dragMoved && Math.abs(delta) > 6) {
       dragMoved = true;
       measure();

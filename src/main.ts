@@ -150,6 +150,7 @@ import type {
   SubscriptionNode,
   SyncImportSummary,
   ThemeMode,
+  TurnstilePublicConfig,
   UpdateCheckResult,
   UpdateProgressEvent,
 } from "./types";
@@ -187,11 +188,21 @@ function parseBatchCookieItems(
     const clean = line.trim();
     if (!clean) return null;
     const dashIdx = clean.indexOf("----");
-    if (dashIdx > 0 && clean.slice(dashIdx + 4).includes("=")) {
-      return {
-        alias: clean.slice(0, dashIdx).trim(),
-        rawCookies: clean.slice(dashIdx + 4).trim(),
-      };
+    if (dashIdx > 0) {
+      const parts = clean.split("----");
+      const lastPart = parts[parts.length - 1]?.trim() || "";
+      if (lastPart.startsWith("{") || lastPart.startsWith("[")) {
+        return {
+          alias: parts[0]?.trim() || "",
+          rawCookies: lastPart,
+        };
+      }
+      if (clean.slice(dashIdx + 4).includes("=")) {
+        return {
+          alias: clean.slice(0, dashIdx).trim(),
+          rawCookies: clean.slice(dashIdx + 4).trim(),
+        };
+      }
     }
     const pipeIdx = clean.indexOf("|");
     if (pipeIdx > 0 && clean.slice(pipeIdx + 1).includes("=") && !clean.slice(0, pipeIdx).includes("=")) {
@@ -284,7 +295,8 @@ function parseBatchCookieItems(
 type AccountDraft = {
   draft: string;
   proxyDraft: string;
-  proxyViaRelayDraft?: boolean;
+  proxyRelayModeDraft?: "system" | "none" | "relay";
+  proxyRelayUrlDraft?: string;
   proxyPoolIdDraft: string;
   proxyPoolNodeIdDraft: string;
   timezoneDraft: string;
@@ -495,6 +507,11 @@ type ModalMode =
       adaptersLoaded?: boolean;
       error?: string;
       saving?: boolean;
+    }
+  | {
+      kind: "group-files";
+      groupId: string;
+      filter: "all" | "video" | "image" | "file";
     }
   | {
       kind: "brain";
@@ -843,6 +860,26 @@ function base64ToUint8Array(dataBase64: string): Uint8Array {
   return bytes;
 }
 
+const hotdistWorkerBlobCache = new Map<string, string>();
+async function resolvePdfWorkerSrc(rawUrl: string): Promise<string> {
+  if (
+    !rawUrl.startsWith("hotdist://") &&
+    !rawUrl.startsWith("http://hotdist.localhost") &&
+    !rawUrl.startsWith("https://hotdist.localhost")
+  ) {
+    return rawUrl;
+  }
+  const cached = hotdistWorkerBlobCache.get(rawUrl);
+  if (cached) return cached;
+  const resp = await fetch(rawUrl);
+  if (!resp.ok) throw new Error(`PDF worker load failed: ${resp.status}`);
+  const blobUrl = URL.createObjectURL(
+    new Blob([await resp.text()], { type: "text/javascript" })
+  );
+  hotdistWorkerBlobCache.set(rawUrl, blobUrl);
+  return blobUrl;
+}
+
 async function renderPdfPagesFromBytes(
   cacheKey: string,
   bytes: Uint8Array
@@ -861,7 +898,7 @@ async function renderPdfPagesFromBytes(
       import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
     ]);
     if (!pdfWorkerConfigured) {
-      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+      pdfjs.GlobalWorkerOptions.workerSrc = await resolvePdfWorkerSrc(workerMod.default);
       pdfWorkerConfigured = true;
     }
     const loadingTask = pdfjs.getDocument({ data: bytes });
@@ -919,7 +956,7 @@ async function extractPdfTextFromBytes(bytes: Uint8Array): Promise<string> {
       import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
     ]);
     if (!pdfWorkerConfigured) {
-      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+      pdfjs.GlobalWorkerOptions.workerSrc = await resolvePdfWorkerSrc(workerMod.default);
       pdfWorkerConfigured = true;
     }
     const loadingTask = pdfjs.getDocument({ data: bytes });
@@ -1510,7 +1547,7 @@ function renderMessageMediaHtml(
     textPreview?: string | null;
     sizeBytes?: number | null;
   }>,
-  ctx?: { providerId?: string | null; accountUuid?: string | null }
+  ctx?: { providerId?: string | null; accountUuid?: string | null; groupId?: string | null }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
   const isMobile = isMobilePlatform(snapshot?.platform);
@@ -1531,6 +1568,14 @@ function renderMessageMediaHtml(
       const safeCache = m.localPath ? escapeHtml(m.localPath) : "";
       const safeMime = m.mimeType ? escapeHtml(m.mimeType) : "";
       const safePreview = m.textPreview ? escapeHtml(m.textPreview.slice(0, 1500)) : "";
+      const rawAbs = m.textPreview?.startsWith("本地大文件路径：")
+        ? m.textPreview.slice("本地大文件路径：".length).trim()
+        : "";
+      const canForwardToGroup = Boolean(ctx?.groupId && (m.localPath || rawAbs));
+      const forwardBtnHtml = (cls: string) =>
+        canForwardToGroup
+          ? `<button class="${cls}" type="button" data-media-attach-group="${escapeHtml(ctx!.groupId!)}" data-media-attach-cache="${safeCache}" data-media-attach-abs="${escapeHtml(rawAbs)}" data-media-attach-name="${safeName}" data-media-attach-mime="${safeMime}" data-media-attach-size="${m.sizeBytes ?? 0}">${tHtml("转发")}</button>`
+          : "";
       const sizeStr = formatFileBytes(m.sizeBytes);
       const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
       const imgSrc = readyBlob || m.url;
@@ -1544,6 +1589,7 @@ function renderMessageMediaHtml(
         const imgTag = m.localPath
           ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
           : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
+        const imgFwd = forwardBtnHtml("mini-link-btn");
         return `
           <div class="group-media-thumb-wrap">
             <button
@@ -1559,9 +1605,9 @@ function renderMessageMediaHtml(
             >${imgTag}</button>
             ${
               m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button></div>`
-                : canSaveRawUrl(m.url)
-                  ? `<div class="group-media-doc-ops"><button class="mini-link-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${imgSaveLabel}</button></div>`
+                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${imgSaveLabel}</button>${imgFwd}</div>`
+                : canSaveRawUrl(m.url) || imgFwd
+                  ? `<div class="group-media-doc-ops">${canSaveRawUrl(m.url) ? `<button class="mini-link-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${imgSaveLabel}</button>` : ""}${imgFwd}</div>`
                   : ""
             }
           </div>
@@ -1588,6 +1634,7 @@ function renderMessageMediaHtml(
                     ? `<button class="mini-btn" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} type="button">${videoSaveLabel}</button>`
                     : ""
               }
+              ${forwardBtnHtml("mini-btn")}
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
           </div>
@@ -1602,6 +1649,7 @@ function renderMessageMediaHtml(
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
             ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${forwardBtnHtml("mini-btn")}
           </div>
         `;
       }
@@ -1633,6 +1681,7 @@ function renderMessageMediaHtml(
                 ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
                 : ""
             }
+            ${forwardBtnHtml("mini-btn")}
             ${
               !m.localPath && isSafeExternalHttpUrl(m.url)
                 ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开")}</a>`
@@ -1644,6 +1693,92 @@ function renderMessageMediaHtml(
     })
     .join("");
   return `<div class="group-msg-media">${cards}</div>`;
+}
+
+type GroupSharedFileItem = {
+  cacheFile: string;
+  absPath: string;
+  name: string;
+  kind: string;
+  mimeType: string;
+  sizeBytes: number;
+  senderName: string;
+  createdAtMs: number;
+  url: string;
+};
+
+function collectGroupSharedFiles(
+  group: GroupChatRecord,
+  state: ManagerSnapshot
+): GroupSharedFileItem[] {
+  const seen = new Set<string>();
+  const out: GroupSharedFileItem[] = [];
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    const msg = group.messages[i];
+    const media = msg.media ?? [];
+    if (media.length === 0) continue;
+    const senderName =
+      msg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, msg);
+    for (const m of media) {
+      const cacheFile = (m.localPath ?? "").trim();
+      const absPath = m.textPreview?.startsWith("本地大文件路径：")
+        ? m.textPreview.slice("本地大文件路径：".length).trim()
+        : "";
+      if (!cacheFile && !absPath) continue;
+      const dedupKey = cacheFile ? `c:${cacheFile}` : `a:${absPath}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      out.push({
+        cacheFile,
+        absPath,
+        name: m.name?.trim() || cacheFile || t("附件"),
+        kind: (m.kind || "file").toLowerCase(),
+        mimeType: m.mimeType?.trim() || "application/octet-stream",
+        sizeBytes: m.sizeBytes ?? 0,
+        senderName,
+        createdAtMs: msg.createdAtMs || 0,
+        url: m.url || "",
+      });
+    }
+  }
+  return out;
+}
+
+function attachMediaToGroupComposer(
+  groupId: string,
+  item: {
+    cacheFile?: string;
+    absPath?: string;
+    name: string;
+    mimeType?: string;
+    sizeBytes?: number;
+  }
+): void {
+  const localPath = item.cacheFile
+    ? `cache:${item.cacheFile}`
+    : (item.absPath ?? "").trim();
+  if (!localPath) return;
+  const arr = groupAttachedFiles[groupId] ?? [];
+  if (arr.some((f) => f.localPath === localPath)) {
+    showInlineNotice(t("该附件已在输入框中"));
+    return;
+  }
+  if (arr.length >= 6) {
+    showInlineNotice(t("附件数量已达上限（6 个）"));
+    return;
+  }
+  arr.push({
+    name: item.name || t("附件"),
+    mimeType: item.mimeType || "application/octet-stream",
+    size: item.sizeBytes ?? 0,
+    isBinary: true,
+    dataBase64: "",
+    localPath,
+  });
+  groupAttachedFiles[groupId] = arr;
+  showInlineNotice(t("已附到输入框：{0}", item.name || t("附件")));
+  rerenderPreservingScroll();
+  document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
 }
 
 let directTopicsOpen = false;
@@ -5438,6 +5573,145 @@ async function openSponsorsModal(force = false): Promise<void> {
   }
 }
 
+type TurnstileAction = "email_send" | "register";
+type TurnstileSlot = "welfare_email" | "account_register" | "self_hosted_register";
+
+interface TurnstileSlotState {
+  config: TurnstilePublicConfig | null;
+  configKey: string;
+  loading: boolean;
+  token: string;
+  status: "idle" | "ok" | "expired" | "error" | "disabled";
+  nonce: number;
+}
+
+const turnstileState: Record<TurnstileSlot, TurnstileSlotState> = {
+  welfare_email: { config: null, configKey: "", loading: false, token: "", status: "idle", nonce: 0 },
+  account_register: { config: null, configKey: "", loading: false, token: "", status: "idle", nonce: 0 },
+  self_hosted_register: { config: null, configKey: "", loading: false, token: "", status: "idle", nonce: 0 },
+};
+
+function turnstileExpectedAction(slot: TurnstileSlot): TurnstileAction {
+  return slot === "welfare_email" ? "email_send" : "register";
+}
+
+function isTurnstileSlotVisible(slot: TurnstileSlot): boolean {
+  if (slot === "welfare_email") return modal.kind === "welfare";
+  if (slot === "account_register") return modal.kind === "account" && !snapshot?.cloudAccount?.loggedIn && modal.authTab === "register";
+  return modal.kind === "sync" && modal.selfHostedAuthMode === "register";
+}
+
+function isTurnstileRequiredForSlot(slot: TurnstileSlot): boolean {
+  const cfg = turnstileState[slot].config;
+  if (!cfg || !cfg.enabled || !cfg.siteKey) return false;
+  return slot === "welfare_email" ? Boolean(cfg.requireEmailCode) : Boolean(cfg.requireRegister);
+}
+
+function resetTurnstileSlot(slot: TurnstileSlot): void {
+  const st = turnstileState[slot];
+  st.token = "";
+  st.status = "idle";
+  st.nonce += 1;
+}
+
+async function ensureTurnstileConfig(
+  slot: TurnstileSlot,
+  serverUrl: string | null | undefined,
+  force = false
+): Promise<void> {
+  const cleanUrl = (serverUrl ?? "").trim();
+  const st = turnstileState[slot];
+  if (!force && st.configKey === cleanUrl && (st.config !== null || st.loading)) return;
+  st.configKey = cleanUrl;
+  st.loading = true;
+  try {
+    const cfg = await invoke<TurnstilePublicConfig>("get_server_turnstile_config", {
+      serverUrl: cleanUrl || null,
+    });
+    if (st.configKey !== cleanUrl) return;
+    const prevSig = st.config
+      ? `${st.config.enabled}:${st.config.siteKey}:${st.config.requireEmailCode}:${st.config.requireRegister}:${st.config.serverOrigin}`
+      : "";
+    const nextSig = `${cfg.enabled}:${cfg.siteKey}:${cfg.requireEmailCode}:${cfg.requireRegister}:${cfg.serverOrigin}`;
+    st.config = cfg;
+    st.loading = false;
+    if (prevSig !== nextSig) {
+      resetTurnstileSlot(slot);
+      if (isTurnstileSlotVisible(slot)) {
+        if (slot === "welfare_email") {
+          rerenderPreservingScroll();
+        } else {
+          render();
+        }
+      }
+    }
+  } catch {
+    if (st.configKey === cleanUrl) {
+      st.loading = false;
+    }
+  }
+}
+
+function renderTurnstileBlock(slot: TurnstileSlot, action: TurnstileAction): string {
+  if (!isTurnstileRequiredForSlot(slot)) return "";
+  const st = turnstileState[slot];
+  const cfg = st.config!;
+  const lang = getLanguage() === "en" ? "en" : "zh-CN";
+  const theme = effectiveTheme() === "dark" ? "dark" : "light";
+  const params = new URLSearchParams({
+    action,
+    theme,
+    lang,
+    n: String(st.nonce),
+  });
+  const iframeSrc = `${cfg.widgetBaseUrl}?${params.toString()}`;
+  return `
+    <div class="turnstile-widget-wrap" data-turnstile-slot="${slot}">
+      <iframe
+        class="turnstile-iframe"
+        src="${escapeHtml(iframeSrc)}"
+        title="Cloudflare Turnstile"
+        sandbox="allow-scripts allow-same-origin allow-popups"
+        referrerpolicy="no-referrer"
+        loading="eager"
+      ></iframe>
+    </div>
+  `;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("message", (ev) => {
+    const data = ev.data as
+      | { type?: unknown; status?: unknown; action?: unknown; token?: unknown }
+      | null
+      | undefined;
+    if (!data || data.type !== "diehao-turnstile") return;
+    const action = typeof data.action === "string" ? data.action : "";
+    const slots: TurnstileSlot[] = ["welfare_email", "account_register", "self_hosted_register"];
+    for (const slot of slots) {
+      if (!isTurnstileSlotVisible(slot)) continue;
+      if (turnstileExpectedAction(slot) !== action) continue;
+      const st = turnstileState[slot];
+      if (!st.config?.serverOrigin || ev.origin !== st.config.serverOrigin) continue;
+      const status = typeof data.status === "string" ? data.status : "error";
+      if (status === "ok" && typeof data.token === "string" && data.token.trim()) {
+        st.token = data.token.trim();
+        st.status = "ok";
+      } else if (status === "expired") {
+        st.token = "";
+        st.status = "expired";
+      } else if (status === "disabled") {
+        st.token = "";
+        st.status = "disabled";
+      } else {
+        st.token = "";
+        st.status = "error";
+      }
+      break;
+    }
+  });
+}
+
 async function openWelfareModal(preferredTab?: "lottery" | "wins", force = false): Promise<void> {
   const hasRound = hasActiveLotteryRound();
   const unclaimed = getUnclaimedWinsCount();
@@ -5456,6 +5730,7 @@ async function openWelfareModal(preferredTab?: "lottery" | "wins", force = false
     emailDraft: "",
     emailCodeDraft: "",
   });
+  void ensureTurnstileConfig("welfare_email", null, false);
 
   if (!welfareState.loaded || force) {
     await refreshWelfareData(force, false);
@@ -6138,9 +6413,9 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         <button id="github-btn" class="wx-rail-util-btn" title="${tHtml("GitHub 开源仓库")}" type="button">
           ${ICON_GITHUB}
         </button>
-        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
+        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
-          ${state.globalShortcutError || updateState.result?.hasUpdate ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+          ${state.globalShortcutError || updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
         </button>
       </div>
     </aside>
@@ -6211,9 +6486,9 @@ function renderDesktopSplitRightRail(
         </button>
         ${
           !leftVisible
-            ? `<button id="settings-btn" class="wx-rail-util-btn ${_state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${_state.globalShortcutError ? escapeHtml(_state.globalShortcutError) : t("设置与外观")}" type="button">
+            ? `<button id="settings-btn" class="wx-rail-util-btn ${_state.globalShortcutError || updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? "has-warn" : ""}" title="${_state.globalShortcutError ? escapeHtml(_state.globalShortcutError) : t("设置与外观")}" type="button">
                  ${ICON_SETTINGS}
-                 ${_state.globalShortcutError || updateState.result?.hasUpdate ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+                 ${_state.globalShortcutError || updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
                </button>`
             : rightVisible
               ? `<button class="wx-rail-util-btn" data-collapse-split-side="right" title="${tHtml("收起右侧内容")}" aria-label="${tHtml("收起右侧内容")}" type="button">${ICON_PANEL_RIGHT_CLOSE}</button>`
@@ -6337,7 +6612,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           return `<button id="open-account-btn" class="glass-account-pill is-logged-in" title="${tHtml("管理叠号账号：{0}", acctName)}" type="button"><span class="glass-account-avatar">${escapeHtml(initial)}</span><span class="glass-account-name">${escapeHtml(acctName)}</span>${showProUi && isPro ? `<span class="account-pro-badge">PRO</span>` : ""}</button>`;
         })()}
         <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
-        ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
+        ${updateState.result?.hasUpdate || updateState.result?.hotUpdateAvailable || updateState.result?.graceUpdateRequired || updateState.result?.forceUpdateRequired ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
         ${winControls}
       </div>
     </header>
@@ -9264,6 +9539,9 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     updateState.error = null;
     updateState.lastCheckedAt = Date.now();
     updateState.lastFailedAt = 0;
+    if (res.forceUpdateRequired && modal.kind !== "update") {
+      await setModal({ kind: "update" });
+    }
   } catch (err) {
     updateState.lastFailedAt = Date.now();
     if (!silent) {
@@ -9271,7 +9549,14 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     }
   } finally {
     updateState.checking = false;
-    if (!silent || updateState.result?.hasUpdate || modal.kind === "update") {
+    if (
+      !silent ||
+      updateState.result?.hasUpdate ||
+      updateState.result?.hotUpdateAvailable ||
+      updateState.result?.graceUpdateRequired ||
+      updateState.result?.forceUpdateRequired ||
+      modal.kind === "update"
+    ) {
       rerenderPreservingScroll();
     }
   }
@@ -9327,9 +9612,44 @@ async function runDownloadAndInstall(): Promise<void> {
   }
 }
 
+async function runApplyFrontendHotUpdate(): Promise<void> {
+  const res = updateState.result;
+  if (!res?.hotUpdateAvailable || updateState.checking || updateState.installing) return;
+  updateState.installing = true;
+  updateState.error = null;
+  updateState.outcomeStatus = null;
+  updateState.outcomeMessage = null;
+  lastRenderedUpdateStage = "downloading";
+  updateState.progress = {
+    stage: "downloading",
+    downloaded: 0,
+    total: res.hotUpdateChangedBytes ?? 0,
+    percent: 0,
+    message: t("正在应用增量更新..."),
+  };
+  rerenderPreservingScroll();
+  try {
+    const outcome = await invoke<InstallUpdateOutcome>("apply_frontend_hot_update");
+    updateState.outcomeStatus = outcome.status;
+    updateState.outcomeMessage = outcome.message;
+    if (outcome.status === "hot_applied") {
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 450);
+    }
+  } catch (err) {
+    updateState.error = String(err);
+  } finally {
+    updateState.installing = false;
+    rerenderPreservingScroll();
+  }
+}
+
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "none") return false;
-  if (m.kind === "update") return updateState.installing;
+  if (m.kind === "update") {
+    return updateState.installing || Boolean(updateState.result?.forceUpdateRequired);
+  }
   if (
     m.kind === "add" ||
     m.kind === "rename" ||
@@ -9419,8 +9739,17 @@ async function setModal(
   next: ModalMode,
   opts?: { preserveReturnStack?: boolean }
 ): Promise<void> {
-  if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
-    void invoke("stop_lan_sync_share").catch(() => {});
+  if (modal.kind === "sync" && next.kind !== "sync") {
+    resetTurnstileSlot("self_hosted_register");
+    if (modal.lanShareInfo) {
+      void invoke("stop_lan_sync_share").catch(() => {});
+    }
+  }
+  if (modal.kind === "account" && next.kind !== "account") {
+    resetTurnstileSlot("account_register");
+  }
+  if (modal.kind === "welfare" && next.kind !== "welfare") {
+    resetTurnstileSlot("welfare_email");
   }
   if (!opts?.preserveReturnStack) {
     const isParentModal = modal.kind === "cue-auth" || modal.kind === "notes-mobile";
@@ -9660,6 +9989,7 @@ function renderUpdateModal(): string {
     ? `
       <div class="update-version-row">
         <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(curVer))}</span>
+        ${res.activeHotVersion ? `<span class="update-version-pill">${tHtml("当前热更 {0}", escapeHtml(res.activeHotVersion))}</span>` : ""}
         ${
           hasUpdate
             ? `<span>→</span><span class="update-version-pill latest">${tHtml("最新 v{0}", escapeHtml(res.latestVersion))}</span>`
@@ -9671,6 +10001,36 @@ function renderUpdateModal(): string {
     : `<div class="modal-desc">${tHtml("正在连接 GitHub Releases 检查版本信息...")}</div>`;
 
   let bodyHtml = "";
+  if (res?.forceUpdateRequired && res.minSupportedVersion) {
+    const msg = res.minVersionNotice?.trim()
+      ? tBackend(res.minVersionNotice.trim())
+      : t("当前版本过低，请升级至 v{0} 或以上版本后继续使用", res.minSupportedVersion);
+    bodyHtml += `<div class="update-force-banner" role="alert">${escapeHtml(msg)}</div>`;
+  } else if (res?.graceUpdateRequired && res.minSupportedVersion && res.minVersionEnforceAtMs) {
+    const due = new Date(res.minVersionEnforceAtMs).toLocaleString();
+    const msg = res.minVersionNotice?.trim()
+      ? tBackend(res.minVersionNotice.trim())
+      : t("请在 {0} 前升级至 v{1} 或以上版本，到期后旧版本将停止使用", due, res.minSupportedVersion);
+    bodyHtml += `<div class="update-grace-banner" role="alert">${escapeHtml(msg)}</div>`;
+  }
+
+  if (res?.hotUpdateAvailable && !res.forceUpdateRequired && res.hotUpdateVersion) {
+    const changed = res.hotUpdateChangedFiles ?? 0;
+    const total = res.hotUpdateTotalFiles ?? changed;
+    const bytes = formatBytes(res.hotUpdateChangedBytes ?? 0);
+    bodyHtml += `
+      <div class="update-hot-box">
+        <div class="update-hot-title">${tHtml("增量热更新可用：{0}", escapeHtml(res.hotUpdateVersion))}</div>
+        <div class="update-hot-meta">${tHtml("仅下载 {0}/{1} 个变更文件 · {2}，无需重装", changed, total, escapeHtml(bytes))}</div>
+        ${res.hotUpdateNotes?.trim() ? `<div class="update-hot-meta">${escapeHtml(res.hotUpdateNotes.trim())}</div>` : ""}
+        <div>
+          <button id="update-hot-apply-btn" class="btn primary" type="button" ${updateState.checking || updateState.installing ? "disabled" : ""}>${
+            updateState.installing ? t("更新中...") : t("立即增量热更新")
+          }</button>
+        </div>
+      </div>
+    `;
+  }
   if (updateState.checking && !res) {
     bodyHtml = `
       <div class="update-progress-wrap">
@@ -9750,7 +10110,7 @@ function renderUpdateModal(): string {
         ${versionRow}
         ${bodyHtml}
         <div class="modal-footer">
-          <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
+          ${res?.forceUpdateRequired ? "" : `<button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>`}
           <button id="update-github-btn" class="btn" type="button">GitHub</button>
           ${pageBtn}
           ${primaryBtn}
@@ -9962,6 +10322,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       return t("福利奖品");
     };
 
+    const pickLocalizedText = (primary: string, en?: string): string =>
+      getLanguage() === "en" && en && en.trim() ? en.trim() : primary;
     const revealedSet = new Set(wfModal.revealedWinIds ?? []);
 
     const renderWinCard = (w: LotteryWinItem, isCurrent: boolean) => {
@@ -10133,13 +10495,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="welfare-win-card ${isCurrent || isIssued ? "is-highlight" : ""}">
           <div class="welfare-win-head">
             <div class="welfare-win-title-wrap">
-              <span class="welfare-win-title">${isCurrent || isIssued ? "🎉 " : ""}${escapeHtml(w.prizeName)}</span>
+              <span class="welfare-win-title">${isCurrent || isIssued ? "🎉 " : ""}${escapeHtml(pickLocalizedText(w.prizeName, w.prizeNameEn))}</span>
               <span class="welfare-sponsor-cat">${escapeHtml(prizeKindLabel(w.prizeKind))}</span>
             </div>
             <span class="welfare-status-tag ${statusCls}">${escapeHtml(statusLabel)}</span>
           </div>
           <div class="welfare-win-submeta">
-            ${w.roundTitle ? `<span>${escapeHtml(w.roundTitle)}</span>` : ""}
+            ${w.roundTitle ? `<span>${escapeHtml(pickLocalizedText(w.roundTitle, w.roundTitleEn))}</span>` : ""}
             ${w.createdAtMs ? `<span>${escapeHtml(formatWelfareDateTime(w.createdAtMs))}</span>` : ""}
           </div>
           ${detailHtml}
@@ -10198,7 +10560,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .map(
                     (p) => `
                       <div class="welfare-prize-item">
-                        <div class="welfare-prize-name">${escapeHtml(p.name)}</div>
+                        <div class="welfare-prize-name">${escapeHtml(pickLocalizedText(p.name, p.nameEn))}</div>
                         <div class="welfare-prize-sub">${escapeHtml(prizeKindLabel(p.kind))} · ${tHtml("{0} 份", p.count)}</div>
                       </div>
                     `
@@ -10228,7 +10590,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           } else if (lt?.needEmailBind) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt.ineligibleReason || t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(lt.ineligibleReason ? tBackend(lt.ineligibleReason) : t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
@@ -10239,6 +10601,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(modal.emailDraft)}" ${modal.emailSending || modal.emailBinding ? "disabled" : ""} />
                   <button id="welfare-send-email-code-btn" class="btn mini-test-btn" type="button" ${modal.emailSending || modal.emailBinding ? "disabled" : ""}>${modal.emailSending ? t("发送中...") : t("发送验证码")}</button>
                 </div>
+                ${renderTurnstileBlock("welfare_email", "email_send")}
                 <div class="sync-inline-row">
                   <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(modal.emailCodeDraft)}" ${modal.emailBinding ? "disabled" : ""} />
                   <button id="welfare-bind-email-btn" class="btn primary mini-test-btn" type="button" ${modal.emailBinding ? "disabled" : ""}>${modal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
@@ -10249,7 +10612,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           } else if (!lt?.eligible) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt?.ineligibleReason || t("暂不满足本期参与条件"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(lt?.ineligibleReason ? tBackend(lt.ineligibleReason) : t("暂不满足本期参与条件"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
@@ -10295,7 +10658,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       (w) => `
                         <div class="welfare-winner-row">
                           <span class="welfare-winner-user">${escapeHtml(w.usernameMasked)}</span>
-                          <span class="welfare-winner-prize">${escapeHtml(w.prizeName)}</span>
+                          <span class="welfare-winner-prize">${escapeHtml(pickLocalizedText(w.prizeName, w.prizeNameEn))}</span>
                         </div>
                       `
                     )
@@ -10308,10 +10671,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         roundHtml = `
           <div class="welfare-lottery-card">
             <div class="welfare-lottery-head">
-              <div class="welfare-lottery-title">${escapeHtml(round.title)}</div>
+              <div class="welfare-lottery-title">${escapeHtml(pickLocalizedText(round.title, round.titleEn))}</div>
               <span class="welfare-status-tag ${st.cls}">${escapeHtml(st.label)}</span>
             </div>
-            ${round.description ? `<div class="welfare-sponsor-tagline">${escapeHtml(round.description)}</div>` : ""}
+            ${round.description || round.descriptionEn ? `<div class="welfare-sponsor-tagline">${escapeHtml(pickLocalizedText(round.description, round.descriptionEn))}</div>` : ""}
             <div class="welfare-lottery-meta">
               <span>${tHtml("已报名：{0} 人", round.entryCount)}</span>
               ${drawText ? `<span>${tHtml("预计开奖：{0}", escapeHtml(drawText))}</span>` : ""}
@@ -10746,7 +11109,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </div>
               ${
                 modal.selfHostedAuthMode === "register"
-                  ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
+                  ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                     ${renderTurnstileBlock("self_hosted_register", "register")}`
                   : ""
               }
               <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
@@ -10782,6 +11146,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
               <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
             </div>
+            ${modal.error ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
+            ${summary ? `<div class="modal-hint">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts)}</div>` : ""}
           </div>
           <div class="sync-section webdav-auto-box">
             <div class="sync-section-title">${tHtml("WebDAV 定时自动同步")}</div>
@@ -12204,27 +12570,41 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
-                  ${
-                    !isMobilePlatform(state.platform)
-                      ? `
-                        <label class="modal-check-row">
-                          <input id="modal-proxy-via-relay-toggle" class="setting-checkbox" type="checkbox" ${modal.proxyViaRelayDraft ? "checked" : ""} ${saving || proxyTesting ? "disabled" : ""} />
-                          <span>${tHtml("经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）")}</span>
-                        </label>
+                  ${(() => {
+                    const mobile = isMobilePlatform(state.platform);
+                    const rawMode = modal.proxyRelayModeDraft ?? "system";
+                    const relayMode = mobile && rawMode === "relay" ? "system" : rawMode;
+                    return `
+                      <label class="modal-desc" for="modal-proxy-relay-mode-select">${tHtml("前置代理")}</label>
+                      <select id="modal-proxy-relay-mode-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
+                        <option value="system" ${relayMode === "system" ? "selected" : ""}>${tHtml("跟随系统代理（SOCKS5 默认）")}</option>
+                        <option value="none" ${relayMode === "none" ? "selected" : ""}>${tHtml("无（直连落地 IP，不走系统代理）")}</option>
                         ${
-                          modal.proxyViaRelayDraft
-                            ? `<div class="modal-hint">${
-                                state.settings.relayProxy?.enabled
-                                  ? tHtml("当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。")
-                                  : tHtml("尚未在「代理池」中启用全局前置线路；SOCKS5 模式将自动回退经系统代理连接落地 SOCKS5，也可在「代理池」配置专用前置。")
-                              }</div>`
-                            : /^\s*socks5h?:\/\//i.test(modal.proxyDraft || "")
-                              ? `<div class="modal-hint">${tHtml("SOCKS5 模式默认先经系统代理连接 SOCKS5 服务器，最终出口 IP 为 SOCKS5 配置；如需指定专用前置线路，可勾选上方前置中转。")}</div>`
-                              : ""
+                          !mobile
+                            ? `<option value="relay" ${relayMode === "relay" ? "selected" : ""}>${tHtml("经前置线路中转（全局 / 账号专属）")}</option>`
+                            : ""
                         }
-                      `
-                      : ""
-                  }
+                      </select>
+                      ${
+                        relayMode === "relay"
+                          ? `
+                            <input id="modal-proxy-relay-input" class="modal-input" maxlength="2048" placeholder="${tHtml("账号专属前置（留空走全局前置）：http:// / socks5:// / vless:// / vmess:// / ss:// / trojan:// / hy2://...")}" value="${escapeHtml(modal.proxyRelayUrlDraft ?? "")}" autocomplete="off" spellcheck="false" ${saving || proxyTesting ? "disabled" : ""} />
+                            <div class="modal-hint">${
+                              (modal.proxyRelayUrlDraft ?? "").trim()
+                                ? tHtml("当前账号使用上方专属前置线路（支持 HTTP/HTTPS/SOCKS5/VLESS/VMess/SS/Trojan/Hysteria2/TUIC），经 sing-box 链式转发到落地 IP。")
+                                : state.settings.relayProxy?.enabled
+                                  ? tHtml("留空则沿用全局前置线路；本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。")
+                                  : tHtml("尚未启用全局前置线路；可直接填写上方账号专属前置，或在「代理池」配置全局前置。")
+                            }</div>
+                          `
+                          : relayMode === "none"
+                            ? `<div class="modal-hint">${tHtml("直连落地代理服务器，不经本机系统代理或前置线路中转。")}</div>`
+                            : /^\s*socks5h?:\/\//i.test(modal.proxyDraft || "")
+                              ? `<div class="modal-hint">${tHtml("SOCKS5 模式默认先经系统代理连接 SOCKS5 服务器，最终出口 IP 为 SOCKS5 配置；无需系统代理可选择「无」。")}</div>`
+                              : ""
+                      }
+                    `;
+                  })()}
                 `
             }
             ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
@@ -12466,6 +12846,72 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving || gModal.selectedMembers.length === 0 ? "disabled" : ""}>${saving ? (editing ? t("保存中...") : t("创建中...")) : (editing ? t("保存") : t("创建群聊"))}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "group-files") {
+    const fModal = modal;
+    const targetGroup = state.groupChats.find((g) => g.id === fModal.groupId);
+    const allFiles = targetGroup ? collectGroupSharedFiles(targetGroup, state) : [];
+    const filtered = allFiles.filter((it) => {
+      if (fModal.filter === "all") return true;
+      if (fModal.filter === "video") return it.kind === "video";
+      if (fModal.filter === "image") return it.kind === "image";
+      return it.kind !== "video" && it.kind !== "image";
+    });
+    const filterChip = (key: "all" | "video" | "image" | "file", label: string, count: number) =>
+      `<button class="group-target-chip ${fModal.filter === key ? "active" : ""}" data-group-files-filter="${key}" type="button">${escapeHtml(label)} (${count})</button>`;
+    const videoCount = allFiles.filter((it) => it.kind === "video").length;
+    const imageCount = allFiles.filter((it) => it.kind === "image").length;
+    const otherCount = allFiles.length - videoCount - imageCount;
+    const rowsHtml =
+      filtered.length === 0
+        ? `<div class="group-files-empty">${tHtml("当前群聊暂无已缓存的图片、视频或文件")}</div>`
+        : filtered
+            .map((it, idx) => {
+              const kindBadge =
+                it.kind === "video"
+                  ? t("视频")
+                  : it.kind === "image"
+                    ? t("图片")
+                    : it.kind === "audio"
+                      ? t("音频")
+                      : t("文件");
+              const sizeStr = formatFileBytes(it.sizeBytes);
+              const timeStr = it.createdAtMs
+                ? new Date(it.createdAtMs).toLocaleString()
+                : "";
+              const subParts = [it.senderName, sizeStr, timeStr].filter(Boolean).join(" · ");
+              return `
+                <div class="group-files-row">
+                  <span class="group-media-ext-badge">${escapeHtml(kindBadge)}</span>
+                  <div class="group-files-meta">
+                    <div class="group-files-name" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</div>
+                    <div class="group-files-sub">${escapeHtml(subParts)}</div>
+                  </div>
+                  <div class="group-files-ops">
+                    <button class="mini-btn primary-text" type="button" data-group-file-attach-idx="${idx}">${tHtml("附到输入框")}</button>
+                    ${it.cacheFile ? `<button class="mini-btn" type="button" data-media-save-cache="${escapeHtml(it.cacheFile)}" data-media-save-name="${escapeHtml(it.name)}">${tHtml("保存")}</button>` : ""}
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-card group-files-modal">
+          <div class="modal-title" id="modal-title">${tHtml("群共享文件")}</div>
+          <div class="group-files-filters">
+            ${filterChip("all", t("全部"), allFiles.length)}
+            ${filterChip("video", t("视频"), videoCount)}
+            ${filterChip("image", t("图片"), imageCount)}
+            ${filterChip("file", t("文件"), otherCount)}
+          </div>
+          <div class="group-files-list">${rowsHtml}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           </div>
         </div>
       </div>
@@ -13282,7 +13728,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         : `
                           <div>
                             <label class="modal-desc" for="relay-manual-url-input">${tHtml("手填节点地址")}</label>
-                            <input id="relay-manual-url-input" class="modal-input" maxlength="512" placeholder="http:// / https:// / socks5://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
+                            <input id="relay-manual-url-input" class="modal-input" maxlength="2048" placeholder="http:// / https:// / socks5:// / vless:// / vmess:// / ss:// / trojan:// / hy2://..." value="${escapeHtml(ppModal.relayManualUrlDraft)}" autocomplete="off" spellcheck="false" ${relayBusy ? "disabled" : ""} />
                           </div>
                         `
                     }
@@ -14255,6 +14701,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               `
                   : ""
               }
+              ${isReg ? renderTurnstileBlock("account_register", "register") : ""}
             </div>
             ${aModal.hint ? `<div class="update-hint-box">${escapeHtml(tBackend(aModal.hint))}</div>` : ""}
             ${aModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(aModal.error))}</div>` : ""}
@@ -14635,6 +15082,14 @@ function renderAccountRowHtml(
     acc.autoAlias &&
     acc.alias === "已登录账号";
 
+  const lightweightBadgeHtml =
+    (acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat
+      ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>`
+      : "";
+  const mobileBadgesInner = isMobile
+    ? [lightweightBadgeHtml, timezoneBadgeHtml, alertBadgeHtml].filter(Boolean).join("")
+    : "";
+
   return `
     <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
       <div class="account-header">
@@ -14647,17 +15102,15 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             ${proxyBadgeHtml}
-            ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
-            ${shortcutHint}
-            ${timezoneBadgeHtml}
-            ${alertBadgeHtml}
+            ${!isMobile ? `${lightweightBadgeHtml}${shortcutHint}${timezoneBadgeHtml}${alertBadgeHtml}` : ""}
           </div>
+          ${mobileBadgesInner ? `<div class="account-mobile-badges">${mobileBadgesInner}</div>` : ""}
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>${tHtml("未获取到邮箱")}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("手动改名")}</button></div>` : ""}
           ${compactSubHtml}
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
         </div>
         <div class="row-ops">
-          ${canReorder ? `
+          ${!isMobile && canReorder ? `
             <div class="reorder-stack">
               <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
               <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
@@ -17953,25 +18406,29 @@ function renderGroupMessagesHtml(
               const quotedRefMsg = msg.replyToId
                 ? activeGroup.messages.find((m) => m.id === msg.replyToId)
                 : undefined;
-              const quotedRefHtml = quotedRefMsg?.content.trim()
-                ? (() => {
-                    const qSender =
-                      quotedRefMsg.role === "user"
-                        ? t("我")
-                        : resolveGroupMessageSenderName(state, quotedRefMsg);
-                    const qSnippet = quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120);
-                    return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
-                  })()
-                : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
+              const quotedRefHtml =
+                quotedRefMsg && (quotedRefMsg.content.trim() || (quotedRefMsg.media?.length ?? 0) > 0)
+                  ? (() => {
+                      const qSender =
+                        quotedRefMsg.role === "user"
+                          ? t("我")
+                          : resolveGroupMessageSenderName(state, quotedRefMsg);
+                      const qSnippet = quotedRefMsg.content.trim()
+                        ? quotedRefMsg.content.replace(/\s+/g, " ").trim().slice(0, 120)
+                        : `[${t("媒体")}: ${(quotedRefMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`;
+                      return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
+                    })()
+                  : "";
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
               const userTextHtml = msg.content.trim()
                 ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
                   ? `<div class="group-msg-text md-rendered"></div>`
                   : "";
-              const quoteUserBtnHtml = msg.content.trim()
-                ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
-                : "";
+              const quoteUserBtnHtml =
+                msg.content.trim() || (msg.media?.length ?? 0) > 0
+                  ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+                  : "";
               return `
                 ${timeDividerHtml}
                 <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
@@ -18039,7 +18496,11 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems, senderKey ? { providerId: senderKey.providerId, accountUuid: senderKey.uuid } : undefined);
+            const mediaHtml = renderMessageMediaHtml(mediaItems, {
+              providerId: senderKey?.providerId ?? null,
+              accountUuid: senderKey?.uuid ?? null,
+              groupId: activeGroup.id,
+            });
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
             const displayGroupContent = hasNoteActions
@@ -18069,7 +18530,8 @@ function renderGroupMessagesHtml(
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
                 (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+                  : senderKey.providerId === "muse" || senderKey.providerId === "xiaodou"
+                    || (!isMobilePlatform(state.platform) && senderKey.providerId !== "cue"))
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -18078,12 +18540,13 @@ function renderGroupMessagesHtml(
             const pinBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
               : "";
-            const quoteBtnHtml = msg.content.trim()
-              ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
-              : "";
+            const quoteBtnHtml =
+              msg.content.trim() || mediaItems.length > 0
+                ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+                : "";
             const copyBtnHtml = msg.content.trim()
               ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
-              : "";
+              : quoteBtnHtml;
             const pinHoverAction =
               syncBtnHtml || pinBtnHtml || copyBtnHtml
                 ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
@@ -18231,7 +18694,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const draftVal = groupDrafts[activeGroup.id] ?? "";
   const activeQuoteId = groupReplyToMsgId[activeGroup.id] ?? null;
   const activeQuoteMsg = activeQuoteId
-    ? activeGroup.messages.find((m) => m.id === activeQuoteId && Boolean(m.content.trim()))
+    ? activeGroup.messages.find(
+        (m) => m.id === activeQuoteId && (Boolean(m.content.trim()) || (m.media?.length ?? 0) > 0)
+      )
     : undefined;
   if (activeQuoteId && !activeQuoteMsg) {
     groupReplyToMsgId[activeGroup.id] = null;
@@ -18333,6 +18798,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
+  const sharedFilesCount = collectGroupSharedFiles(activeGroup, state).length;
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   const groupQ = groupSearchQuery.trim().toLowerCase();
@@ -18398,6 +18864,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
+        <button id="group-files-btn" class="wx-hdr-btn ${sharedFilesCount > 0 ? "active" : ""}" type="button" title="${tHtml("查看并转发本群已缓存的图片、视频与文件")}">${tHtml("群文件{0}", sharedFilesCount > 0 ? ` (${sharedFilesCount})` : "")}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
     </div>
@@ -18511,6 +18978,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : `
                   <button id="group-new-topic-btn" class="btn" type="button">${tHtml("新话题")}</button>
                   ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}
+                  <button id="group-files-btn" class="btn knowledge-btn" type="button">${tHtml("群文件{0}", sharedFilesCount > 0 ? `<span class="count-badge">${sharedFilesCount}</span>` : "")}</button>
                   <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">${tHtml("知识库{0}", knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : "")}</button>
                   <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
                   <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("导出")}</button>
@@ -18701,7 +19169,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 activeQuoteMsg
                   ? `<div class="group-quote-bar">
-                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120))}</span>
+                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.trim() ? activeQuoteMsg.content.replace(/\s+/g, " ").trim().slice(0, 120) : `[${t("媒体")}: ${(activeQuoteMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`)}</span>
                       <button id="group-quote-clear-btn" class="group-quote-clear" type="button" title="${tHtml("取消引用")}" aria-label="${tHtml("取消引用")}">×</button>
                     </div>`
                   : ""
@@ -18864,7 +19332,12 @@ function render(): void {
   const isGroupsView = viewMode === "groups";
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
   const unreadTotal = totalUnreadCount();
-  const hasAppUpdate = Boolean(updateState.result?.hasUpdate);
+  const hasAppUpdate = Boolean(
+    updateState.result?.hasUpdate ||
+      updateState.result?.hotUpdateAvailable ||
+      updateState.result?.graceUpdateRequired ||
+      updateState.result?.forceUpdateRequired
+  );
   const showMobileGroupStage =
     isMobile &&
     isGroupsView &&
@@ -19415,6 +19888,20 @@ function bindGroupMessageRegionEvents(
     });
   });
 
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-media-attach-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = btn.dataset.mediaAttachGroup;
+      if (!gid) return;
+      attachMediaToGroupComposer(gid, {
+        cacheFile: btn.dataset.mediaAttachCache || undefined,
+        absPath: btn.dataset.mediaAttachAbs || undefined,
+        name: btn.dataset.mediaAttachName || t("附件"),
+        mimeType: btn.dataset.mediaAttachMime || "application/octet-stream",
+        sizeBytes: Number(btn.dataset.mediaAttachSize || "0") || 0,
+      });
+    });
+  });
+
   scopeRoot.querySelectorAll<HTMLButtonElement>("[data-media-save-url]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (btn.disabled) return;
@@ -19818,7 +20305,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       providerId: targetPid,
       draft: "",
       proxyDraft: "",
-      proxyViaRelayDraft: false,
+      proxyRelayModeDraft: "system",
+      proxyRelayUrlDraft: "",
       proxyPoolIdDraft: "",
       proxyPoolNodeIdDraft: "",
       timezoneDraft: "",
@@ -19883,17 +20371,102 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
+  const MOBILE_TAB_ORDER: readonly MobileTab[] = ["messages", "contacts", "me"];
+  const switchMobileTab = (next: MobileTab) => {
+    if (mobileTab === next) return;
+    mobileTab = next;
+    mobileQuickMenuOpen = false;
+    mobileGroupToolsOpen = false;
+    mobileGroupListOpen = true;
+    render();
+  };
+
   document.querySelectorAll<HTMLElement>("[data-mobile-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
-      if (!next || mobileTab === next) return;
-      mobileTab = next;
-      mobileQuickMenuOpen = false;
-      mobileGroupToolsOpen = false;
-      mobileGroupListOpen = true;
-      render();
+      if (!next) return;
+      switchMobileTab(next);
     });
   });
+
+  const mobileSwipeBody = document.querySelector<HTMLElement>(".mobile-im-body");
+  if (mobileSwipeBody) {
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeStartAt = 0;
+    let swipeTracking = false;
+
+    const isInsideHorizScrollOrControl = (target: EventTarget | null, boundary: HTMLElement): boolean => {
+      let cur: Element | null =
+        target instanceof Element
+          ? target
+          : target instanceof Node
+            ? target.parentElement
+            : null;
+      while (cur && cur !== boundary) {
+        const tag = cur.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          cur.matches(".mob-drag-handle, button.reorder-btn")
+        ) {
+          return true;
+        }
+        if (cur.scrollWidth > cur.clientWidth + 4) {
+          const ox = window.getComputedStyle(cur).overflowX;
+          if (ox === "auto" || ox === "scroll") {
+            return true;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    mobileSwipeBody.addEventListener(
+      "touchstart",
+      (ev) => {
+        if (modal.kind !== "none" || ev.touches.length !== 1) {
+          swipeTracking = false;
+          return;
+        }
+        if (isInsideHorizScrollOrControl(ev.target, mobileSwipeBody)) {
+          swipeTracking = false;
+          return;
+        }
+        const t0 = ev.touches[0];
+        swipeStartX = t0.clientX;
+        swipeStartY = t0.clientY;
+        swipeStartAt = Date.now();
+        swipeTracking = true;
+      },
+      { passive: true }
+    );
+
+    mobileSwipeBody.addEventListener(
+      "touchend",
+      (ev) => {
+        if (!swipeTracking) return;
+        swipeTracking = false;
+        if (modal.kind !== "none" || ev.changedTouches.length !== 1) return;
+        const t1 = ev.changedTouches[0];
+        const dx = t1.clientX - swipeStartX;
+        const dy = t1.clientY - swipeStartY;
+        const dt = Date.now() - swipeStartAt;
+        if (dt <= 600 && Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+          const curIdx = MOBILE_TAB_ORDER.indexOf(mobileTab);
+          if (curIdx < 0) return;
+          const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
+          const nextTab = MOBILE_TAB_ORDER[nextIdx];
+          if (nextTab) {
+            switchMobileTab(nextTab);
+          }
+        }
+      },
+      { passive: true }
+    );
+  }
 
   document.querySelectorAll<HTMLElement>("[data-toggle-qq-group]").forEach((head) => {
     head.addEventListener("click", (ev) => {
@@ -21191,12 +21764,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         rerenderPreservingScroll();
         return;
       }
+      const needTs = isTurnstileRequiredForSlot("welfare_email");
+      const tsToken = turnstileState.welfare_email.token.trim();
+      if (needTs && !tsToken) {
+        cur.error =
+          turnstileState.welfare_email.status === "expired"
+            ? t("人机验证已过期，请重新验证")
+            : turnstileState.welfare_email.status === "error"
+              ? t("人机验证加载失败，请稍后重试")
+              : t("请先完成人机验证");
+        rerenderPreservingScroll();
+        return;
+      }
       cur.emailSending = true;
       cur.error = undefined;
       cur.emailHint = undefined;
       rerenderPreservingScroll();
       try {
-        const msg = await invoke<string>("send_account_email_code", { email });
+        const msg = await invoke<string>("send_account_email_code", {
+          email,
+          turnstileToken: tsToken || null,
+        });
         if (modal === cur) {
           cur.emailHint = msg || t("验证码已发送，请查收邮件");
         }
@@ -21205,6 +21793,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           cur.error = String(err);
         }
       } finally {
+        if (needTs) resetTurnstileSlot("welfare_email");
         if (modal === cur) {
           cur.emailSending = false;
           rerenderPreservingScroll();
@@ -21593,6 +22182,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector("#group-files-btn")?.addEventListener("click", async () => {
+    const activeGroup = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+    if (activeGroup) {
+      await setModal({ kind: "group-files", groupId: activeGroup.id, filter: "all" });
+    }
+  });
+
   document.querySelector("#group-knowledge-btn")?.addEventListener("click", async () => {
     const activeGroup = state.activeGroupId
       ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -21788,6 +22386,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } catch (err) {
         showInlineNotice(String(err));
       }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-media-attach-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = btn.dataset.mediaAttachGroup;
+      if (!gid) return;
+      attachMediaToGroupComposer(gid, {
+        cacheFile: btn.dataset.mediaAttachCache || undefined,
+        absPath: btn.dataset.mediaAttachAbs || undefined,
+        name: btn.dataset.mediaAttachName || t("附件"),
+        mimeType: btn.dataset.mediaAttachMime || "application/octet-stream",
+        sizeBytes: Number(btn.dataset.mediaAttachSize || "0") || 0,
+      });
     });
   });
 
@@ -23458,6 +24070,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ? cur.serverUrl.trim() || null
           : snapshot?.officialServerUrl?.trim() || null;
 
+      const needTs = isReg && isTurnstileRequiredForSlot("account_register");
+      const tsToken = turnstileState.account_register.token.trim();
+      if (needTs && !tsToken) {
+        cur.error =
+          turnstileState.account_register.status === "expired"
+            ? t("人机验证已过期，请重新验证")
+            : turnstileState.account_register.status === "error"
+              ? t("人机验证加载失败，请稍后重试")
+              : t("请先完成人机验证");
+        render();
+        return;
+      }
+
       const opSeq = ++accountAuthOpSeq;
       cur.busy = true;
       cur.error = undefined;
@@ -23469,8 +24094,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           username,
           password,
           inviteCode: isReg && cur.inviteCode.trim() ? cur.inviteCode.trim() : null,
+          turnstileToken: isReg && tsToken ? tsToken : null,
           isRegister: isReg,
         });
+        if (needTs) resetTurnstileSlot("account_register");
         if (opSeq !== accountAuthOpSeq) return;
         syncViewModeFromSnapshot(snapshot);
         await syncProLicenseStatus(true);
@@ -23485,6 +24112,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           await refreshAccountDevicesInModal(cur);
         }
       } catch (err) {
+        if (needTs) resetTurnstileSlot("account_register");
         if (modal === cur) {
           cur.busy = false;
           cur.error = String(err);
@@ -23500,6 +24128,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.authTab = tab;
         modal.error = undefined;
         modal.hint = undefined;
+        if (tab === "register") {
+          resetTurnstileSlot("account_register");
+          const hasOfficial = Boolean(snapshot?.officialServerUrl?.trim());
+          const targetUrl =
+            !hasOfficial || modal.showAdvancedServer
+              ? modal.serverUrl.trim() || null
+              : snapshot?.officialServerUrl?.trim() || null;
+          void ensureTurnstileConfig("account_register", targetUrl, false);
+        }
         render();
       });
     });
@@ -23507,6 +24144,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#account-toggle-server-btn")?.addEventListener("click", () => {
       if (modal.kind !== "account" || modal.busy) return;
       modal.showAdvancedServer = !modal.showAdvancedServer;
+      if (modal.authTab === "register") {
+        resetTurnstileSlot("account_register");
+        const hasOfficial = Boolean(snapshot?.officialServerUrl?.trim());
+        const targetUrl =
+          !hasOfficial || modal.showAdvancedServer
+            ? modal.serverUrl.trim() || null
+            : snapshot?.officialServerUrl?.trim() || null;
+        void ensureTurnstileConfig("account_register", targetUrl, true);
+      }
       render();
     });
 
@@ -23538,6 +24184,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind === "account") {
         modal.serverUrl = (ev.currentTarget as HTMLInputElement).value;
         modal.error = undefined;
+      }
+    });
+    document.querySelector<HTMLInputElement>("#account-server-url-input")?.addEventListener("change", () => {
+      if (modal.kind === "account" && modal.authTab === "register") {
+        resetTurnstileSlot("account_register");
+        void ensureTurnstileConfig("account_register", modal.serverUrl.trim() || null, true);
       }
     });
     document.querySelector<HTMLInputElement>("#account-pro-code-input")?.addEventListener("input", (ev) => {
@@ -24034,6 +24686,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.error = undefined;
     modal.webdavHint = undefined;
   });
+  document.querySelector<HTMLInputElement>("#sync-webdav-url")?.addEventListener("change", () => {
+    if (modal.kind !== "sync") return;
+    if (modal.cloudMode === "self_hosted" && modal.selfHostedAuthMode === "register") {
+      resetTurnstileSlot("self_hosted_register");
+      void ensureTurnstileConfig("self_hosted_register", modal.webdavUrlDraft.trim() || null, true);
+    }
+  });
 
   document.querySelector<HTMLInputElement>("#sync-webdav-user")?.addEventListener("input", (ev) => {
     if (modal.kind !== "sync") return;
@@ -24094,6 +24753,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.selfHostedAuthMode === mode) return;
       modal.selfHostedAuthMode = mode;
       modal.error = undefined;
+      if (mode === "register") {
+        void ensureTurnstileConfig("self_hosted_register", modal.webdavUrlDraft.trim() || null, false);
+      }
       render();
     });
   });
@@ -24128,6 +24790,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#sync-sh-submit-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "sync" || cur.selfHostedAuthBusy) return;
+    const isReg = cur.selfHostedAuthMode === "register";
+    const needTs = isReg && isTurnstileRequiredForSlot("self_hosted_register");
+    const tsToken = turnstileState.self_hosted_register.token.trim();
+    if (needTs && !tsToken) {
+      cur.error =
+        turnstileState.self_hosted_register.status === "expired"
+          ? t("人机验证已过期，请重新验证")
+          : turnstileState.self_hosted_register.status === "error"
+            ? t("人机验证加载失败，请稍后重试")
+            : t("请先完成人机验证");
+      render();
+      return;
+    }
     cur.selfHostedAuthBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
@@ -24138,11 +24813,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         username: cur.webdavUserDraft.trim(),
         password: cur.selfHostedPassDraft,
         inviteCode:
-          cur.selfHostedAuthMode === "register" && cur.selfHostedInviteDraft.trim()
+          isReg && cur.selfHostedInviteDraft.trim()
             ? cur.selfHostedInviteDraft.trim()
             : null,
+        turnstileToken: isReg && tsToken ? tsToken : null,
         syncPassphrase: cur.webdavSyncPassDraft,
-        isRegister: cur.selfHostedAuthMode === "register",
+        isRegister: isReg,
         syncRealtimeEnabled: cur.selfHostedRealtimeEnabled,
       });
       syncViewModeFromSnapshot(snapshot);
@@ -24150,14 +24826,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         syncCloudModalDrafts(cur, snapshot);
         cur.selfHostedPassDraft = "";
         cur.selfHostedInviteDraft = "";
-        cur.webdavHint =
-          cur.selfHostedAuthMode === "register"
-            ? t("自建同步账号注册并连接成功")
-            : t("自建同步账号登录成功");
+        cur.webdavHint = isReg
+          ? t("自建同步账号注册并连接成功")
+          : t("自建同步账号登录成功");
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
     } finally {
+      if (needTs) resetTurnstileSlot("self_hosted_register");
       if (modal === cur) {
         cur.selfHostedAuthBusy = false;
         render();
@@ -24341,6 +25017,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === cur) {
         cur.webdavPushBusy = false;
         render();
+        if (cur.error) {
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        }
       }
     }
   });
@@ -24371,6 +25050,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === cur) {
         cur.webdavPullBusy = false;
         render();
+        if (cur.error) {
+          document.querySelector("#modal-error-box")?.scrollIntoView({ block: "nearest" });
+        } else if (cur.importSummary) {
+          document.querySelector(".sync-summary-box")?.scrollIntoView({ block: "nearest" });
+        }
       }
     }
   });
@@ -25511,7 +26195,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyRelayModeDraft: "system", proxyRelayUrlDraft: "", proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -26444,6 +27128,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await runDownloadAndInstall();
   });
 
+  document.querySelector("#update-hot-apply-btn")?.addEventListener("click", async () => {
+    await runApplyFrontendHotUpdate();
+  });
+
   document.querySelector("#update-open-page-btn")?.addEventListener("click", async () => {
     const pageUrl = updateState.result?.releasePageUrl;
     if (!pageUrl) return;
@@ -26547,7 +27235,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           account: acc,
           draft: acc.autoAlias ? "" : acc.alias,
           proxyDraft: acc.proxyUrl ?? "",
-          proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
+          proxyRelayModeDraft: acc.proxyViaRelay ? "relay" : acc.proxySkipSystemProxy ? "none" : "system",
+          proxyRelayUrlDraft: acc.proxyRelayUrl ?? "",
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
           timezoneDraft: acc.timezone ?? "",
@@ -27023,12 +27712,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
-  document.querySelector<HTMLInputElement>("#modal-proxy-via-relay-toggle")?.addEventListener("change", (ev) => {
+  document.querySelector<HTMLSelectElement>("#modal-proxy-relay-mode-select")?.addEventListener("change", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
-    modal.proxyViaRelayDraft = (ev.currentTarget as HTMLInputElement).checked;
+    const val = (ev.currentTarget as HTMLSelectElement).value;
+    modal.proxyRelayModeDraft = val === "none" || val === "relay" ? val : "system";
     modal.proxyTestResult = null;
     modal.error = undefined;
     render();
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-proxy-relay-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    modal.proxyRelayUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.proxyTestResult = null;
+    modal.error = undefined;
   });
 
   document.querySelector("#proxy-rotate-session-btn")?.addEventListener("click", async () => {
@@ -27080,13 +27777,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.error = undefined;
     render();
     try {
+      const relayMode =
+        isMobilePlatform(state.platform) && currentModal.proxyRelayModeDraft === "relay"
+          ? "system"
+          : (currentModal.proxyRelayModeDraft ?? "system");
       const res = await invoke<ProxyTestResult>("test_account_proxy", {
         providerId: pid,
         proxyUrl: currentModal.proxyDraft.trim(),
         accountUuid: currentModal.kind === "rename" ? currentModal.account.uuid : null,
         proxyPoolId: currentModal.proxyPoolIdDraft.trim() || null,
         proxyPoolNodeId: currentModal.proxyPoolNodeIdDraft.trim() || null,
-        proxyViaRelay: Boolean(currentModal.proxyViaRelayDraft),
+        proxyViaRelay: relayMode === "relay",
+        proxyRelayUrl: relayMode === "relay" ? (currentModal.proxyRelayUrlDraft ?? "").trim() || null : null,
+        proxySkipSystemProxy: relayMode === "none",
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
@@ -27932,6 +28635,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     kModal.error = undefined;
     return true;
   };
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-files-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-files") return;
+      const next = btn.dataset.groupFilesFilter as "all" | "video" | "image" | "file" | undefined;
+      if (!next) return;
+      modal.filter = next;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-file-attach-idx]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-files") return;
+      const gid = modal.groupId;
+      const targetGroup = state.groupChats.find((g) => g.id === gid);
+      if (!targetGroup) return;
+      const allFiles = collectGroupSharedFiles(targetGroup, state);
+      const filtered = allFiles.filter((it) => {
+        if (modal.kind !== "group-files" || modal.filter === "all") return true;
+        if (modal.filter === "video") return it.kind === "video";
+        if (modal.filter === "image") return it.kind === "image";
+        return it.kind !== "video" && it.kind !== "image";
+      });
+      const idx = Number(btn.dataset.groupFileAttachIdx ?? "-1");
+      const picked = filtered[idx];
+      if (!picked) return;
+      await setModal({ kind: "none" });
+      attachMediaToGroupComposer(gid, picked);
+    });
+  });
 
   document.querySelectorAll<HTMLButtonElement>("[data-knowledge-tab]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -29470,7 +30204,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.batchResult = null;
         currentModal.saving = true;
         render();
-        const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
+        const relayMode =
+          isMobilePlatform(state.platform) && currentModal.proxyRelayModeDraft === "relay"
+            ? "system"
+            : (currentModal.proxyRelayModeDraft ?? "system");
+        const proxyViaRelay = supportsProxy && !proxyPoolId ? relayMode === "relay" : undefined;
+        const proxySkipSystemProxy = supportsProxy && !proxyPoolId ? relayMode === "none" : undefined;
+        const proxyRelayUrl =
+          proxyViaRelay ? (currentModal.proxyRelayUrlDraft ?? "").trim() || undefined : undefined;
         let done = false;
         try {
           const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
@@ -29483,6 +30224,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               proxyPoolId: proxyPoolId || undefined,
               proxyPoolNodeId: proxyPoolNodeId || undefined,
               proxyViaRelay,
+              proxyRelayUrl,
+              proxySkipSystemProxy,
             }
           );
           snapshot = res.snapshot;
@@ -29517,7 +30260,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       let saved = false;
       try {
         const rawCookies = (currentModal.cookieDraft ?? "").trim();
-        const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
+        const relayMode =
+          isMobilePlatform(state.platform) && currentModal.proxyRelayModeDraft === "relay"
+            ? "system"
+            : (currentModal.proxyRelayModeDraft ?? "system");
+        const proxyViaRelay = supportsProxy && !proxyPoolId ? relayMode === "relay" : undefined;
+        const proxySkipSystemProxy = supportsProxy && !proxyPoolId ? relayMode === "none" : undefined;
+        const proxyRelayUrl =
+          supportsProxy && !proxyPoolId
+            ? proxyViaRelay
+              ? (currentModal.proxyRelayUrlDraft ?? "").trim()
+              : ""
+            : undefined;
         saved = currentModal.kind === "add"
           ? await callCommand("add_account", {
             providerId: currentModal.providerId,
@@ -29528,6 +30282,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: proxyPoolId || undefined,
             proxyPoolNodeId: proxyPoolNodeId || undefined,
             proxyViaRelay,
+            proxyRelayUrl: proxyRelayUrl || undefined,
+            proxySkipSystemProxy,
           })
           : await callCommand("rename_account", {
             providerId: currentModal.account.providerId,
@@ -29538,6 +30294,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
+            proxyRelayUrl,
+            proxySkipSystemProxy,
           });
         if (
           saved &&
@@ -32083,19 +32841,17 @@ async function bootstrap(): Promise<void> {
   }
   render();
   (window as unknown as { __maamAppMounted?: boolean }).__maamAppMounted = true;
-  if (!isMobilePlatform(snapshot.platform)) {
+  requestAnimationFrame(() => {
     requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const shell =
-          document.querySelector<HTMLElement>(".desktop-shell") ??
-          document.getElementById("app");
-        const rect = shell?.getBoundingClientRect();
-        if (rect && rect.width > 100 && rect.height > 100) {
-          void invoke<void>("mark_manager_ui_painted").catch(() => {});
-        }
-      });
+      const shell =
+        document.querySelector<HTMLElement>(".desktop-shell, .mobile-shell") ??
+        document.getElementById("app");
+      const rect = shell?.getBoundingClientRect();
+      if (rect && rect.width > 100 && rect.height > 100) {
+        void invoke<void>("mark_manager_ui_painted").catch(() => {});
+      }
     });
-  }
+  });
   syncDesktopLeftPaneWidthToBackend(true);
   scheduleDesktopLayoutSyncAfterZoom();
   void (async () => {
@@ -32309,6 +33065,8 @@ async function bootstrap(): Promise<void> {
   window.addEventListener("online", () => {
     void maybeAutoCheckForUpdates();
     triggerSilentSelfHostedPull();
+    lastWelfareFocusRefreshAt = Date.now();
+    void refreshWelfareData(false, true);
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
@@ -32321,6 +33079,10 @@ async function bootstrap(): Promise<void> {
       }
       void maybeAutoCheckForUpdates();
       triggerSilentSelfHostedPull();
+      if (Date.now() - lastWelfareFocusRefreshAt > 60 * 1000) {
+        lastWelfareFocusRefreshAt = Date.now();
+        void refreshWelfareData(false, true);
+      }
     }
   });
   } catch (err) {

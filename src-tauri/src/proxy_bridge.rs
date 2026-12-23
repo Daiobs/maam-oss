@@ -37,7 +37,7 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
 const MAX_WEBVIEW_BRIDGE_ENTRIES: usize = 48;
 const MAX_MEDIA_BRIDGE_ENTRIES: usize = 32;
 
-static BRIDGE_MAP: OnceLock<Mutex<HashMap<(String, bool), BridgeEntry>>> = OnceLock::new();
+static BRIDGE_MAP: OnceLock<Mutex<HashMap<(String, bool, bool), BridgeEntry>>> = OnceLock::new();
 static BRIDGE_LAST_ERRORS: OnceLock<Mutex<HashMap<u16, (Instant, String)>>> = OnceLock::new();
 
 fn is_client_disconnect_noise(message: &str) -> bool {
@@ -872,18 +872,29 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   if !needs_local_bridge(upstream) {
     return Ok(upstream.clone());
   }
-  resolve_http_proxy_bridge(upstream, false)
+  resolve_http_proxy_bridge(upstream, false, false)
+}
+
+pub fn resolve_local_http_proxy_direct(upstream: &url::Url) -> Result<url::Url, String> {
+  if !needs_local_bridge(upstream) {
+    return Ok(upstream.clone());
+  }
+  resolve_http_proxy_bridge(upstream, false, true)
 }
 
 pub(crate) fn resolve_media_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
   if !matches!(upstream.scheme(), "http" | "https" | "socks5" | "socks5h") {
     return Err("媒体下载代理协议不受支持".to_string());
   }
-  resolve_http_proxy_bridge(upstream, true)
+  resolve_http_proxy_bridge(upstream, true, false)
 }
 
-fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<url::Url, String> {
-  let key = (upstream.as_str().to_string(), public_only);
+fn resolve_http_proxy_bridge(
+  upstream: &url::Url,
+  public_only: bool,
+  skip_system_proxy: bool,
+) -> Result<url::Url, String> {
+  let key = (upstream.as_str().to_string(), public_only, skip_system_proxy);
   let now = crate::storage::now_ms();
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
@@ -911,10 +922,10 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
   } else {
     MAX_WEBVIEW_BRIDGE_ENTRIES
   };
-  while guard.keys().filter(|(_, p)| *p == public_only).count() >= max_entries {
+  while guard.keys().filter(|(_, p, _)| *p == public_only).count() >= max_entries {
     let Some(oldest_key) = guard
       .iter()
-      .filter(|((_, p), _)| *p == public_only)
+      .filter(|((_, p, _), _)| *p == public_only)
       .min_by_key(|(_, entry)| entry.last_used_ms.load(Ordering::Relaxed))
       .map(|(k, _)| k.clone())
     else {
@@ -951,7 +962,9 @@ fn resolve_http_proxy_bridge(upstream: &url::Url, public_only: bool) -> Result<u
               last_used_for_task.store(crate::storage::now_ms(), Ordering::Relaxed);
               let upstream_clone = upstream_owned.clone();
               tauri::async_runtime::spawn(async move {
-                if let Err(err) = handle_client(stream, upstream_clone, public_only).await {
+                if let Err(err) =
+                  handle_client(stream, upstream_clone, public_only, skip_system_proxy).await
+                {
                   record_bridge_error(local_port, &err);
                 }
               });
@@ -1160,15 +1173,20 @@ async fn connect_via_pre_proxy(
   Ok(stream)
 }
 
-async fn connect_upstream(upstream: &url::Url) -> Result<Box<dyn ProxyStream>, String> {
-  if let Some(sys_proxy) = detect_system_proxy_for_socks5(upstream) {
-    let socks_host = upstream
-      .host_str()
-      .ok_or_else(|| "SOCKS5 代理缺少主机".to_string())?;
-    let socks_port = upstream
-      .port_or_known_default()
-      .ok_or_else(|| "SOCKS5 代理缺少端口".to_string())?;
-    return connect_via_pre_proxy(&sys_proxy, socks_host, socks_port).await;
+async fn connect_upstream(
+  upstream: &url::Url,
+  skip_system_proxy: bool,
+) -> Result<Box<dyn ProxyStream>, String> {
+  if !skip_system_proxy {
+    if let Some(sys_proxy) = detect_system_proxy_for_socks5(upstream) {
+      let socks_host = upstream
+        .host_str()
+        .ok_or_else(|| "SOCKS5 代理缺少主机".to_string())?;
+      let socks_port = upstream
+        .port_or_known_default()
+        .ok_or_else(|| "SOCKS5 代理缺少端口".to_string())?;
+      return connect_via_pre_proxy(&sys_proxy, socks_host, socks_port).await;
+    }
   }
   connect_direct_proxy_stream(upstream).await
 }
@@ -1320,12 +1338,13 @@ async fn connect_upstream_for_request(
   method: &str,
   target: &str,
   version: &str,
+  skip_system_proxy: bool,
 ) -> Result<(Box<dyn ProxyStream>, bool, Vec<u8>), String> {
   let effective_upstream = expand_per_connection_rand_placeholder(upstream);
   let upstream = effective_upstream.as_ref();
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
-    let mut remote = connect_upstream(upstream).await?;
+    let mut remote = connect_upstream(upstream, skip_system_proxy).await?;
     if matches!(upstream.scheme(), "http" | "https") {
       let authority = match target_host.parse::<std::net::Ipv6Addr>() {
         Ok(ip) => format!("[{ip}]:{target_port}"),
@@ -1374,7 +1393,7 @@ async fn connect_upstream_for_request(
     .ok_or_else(|| "明文请求缺少目标主机".to_string())?
     .to_string();
   let target_port = parsed_target.port_or_known_default().unwrap_or(80);
-  let mut remote = connect_upstream(upstream).await?;
+  let mut remote = connect_upstream(upstream, skip_system_proxy).await?;
   let mut lines = head_str.split("\r\n");
   let _ = lines.next();
 
@@ -1447,7 +1466,12 @@ async fn finish_tunnel(
   Ok(())
 }
 
-async fn handle_client(mut client: TcpStream, upstream: url::Url, public_only: bool) -> Result<(), String> {
+async fn handle_client(
+  mut client: TcpStream,
+  upstream: url::Url,
+  public_only: bool,
+  skip_system_proxy: bool,
+) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   let (buf, head_end) = tokio::time::timeout(CONNECT_TIMEOUT, read_http_head(&mut client))
     .await
@@ -1464,7 +1488,16 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url, public_only: b
     return handle_public_media_request(client, &upstream, head_str, method, target, extra_bytes).await;
   }
 
-  match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
+  match connect_upstream_for_request(
+    &upstream,
+    head_str,
+    method,
+    target,
+    version,
+    skip_system_proxy,
+  )
+  .await
+  {
     Ok((remote, send_200, extra_downstream)) => {
       finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
     }
@@ -1516,8 +1549,15 @@ async fn handle_public_media_request(
   let mut direct_http_auth_header: Option<String> = None;
   if let Ok(Some(found)) = tokio::time::timeout(CONNECT_TIMEOUT, async {
     for address in &addresses {
-      if let Ok((remote, _, pending)) =
-        connect_upstream_for_request(upstream, "", "CONNECT", &address.to_string(), "HTTP/1.1").await
+      if let Ok((remote, _, pending)) = connect_upstream_for_request(
+        upstream,
+        "",
+        "CONNECT",
+        &address.to_string(),
+        "HTTP/1.1",
+        false,
+      )
+      .await
       {
         return Some((remote, pending, address.to_string()));
       }
@@ -1533,7 +1573,7 @@ async fn handle_public_media_request(
       let effective_upstream = expand_per_connection_rand_placeholder(upstream);
       if let Ok(Ok(remote)) = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        connect_upstream(effective_upstream.as_ref()),
+        connect_upstream(effective_upstream.as_ref(), false),
       )
       .await
       {
@@ -1645,7 +1685,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     };
     let res = tokio::time::timeout(
       attempt_timeout,
-      connect_upstream_for_request(upstream, head_str, method, target, version),
+      connect_upstream_for_request(upstream, head_str, method, target, version, false),
     )
     .await;
     match res {
@@ -1755,6 +1795,34 @@ mod tests {
       stream.read_exact(&mut pong).await.unwrap();
       assert_eq!(&pong, b"PONG");
     }
+  }
+
+  #[tokio::test]
+  async fn socks5_direct_bridge_uses_distinct_listener_and_connects() {
+    let mock_addr = spawn_mock_socks5(None).await;
+    let upstream = url::Url::parse(&format!("socks5://{mock_addr}")).unwrap();
+    let default_local = resolve_local_http_proxy(&upstream).unwrap();
+    let direct_local = resolve_local_http_proxy_direct(&upstream).unwrap();
+    assert_ne!(default_local, direct_local);
+    assert_eq!(direct_local.scheme(), "http");
+
+    let mut stream = TcpStream::connect(format!(
+      "127.0.0.1:{}",
+      direct_local.port().unwrap()
+    ))
+    .await
+    .unwrap();
+    stream
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp, end) = read_http_head(&mut stream).await.unwrap();
+    assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("200"));
+
+    stream.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
   }
 
   #[tokio::test]

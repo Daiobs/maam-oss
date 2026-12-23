@@ -295,6 +295,7 @@ fn has_any_ext(s: &str, exts: &[&str]) -> bool {
 
 const IMAGE_EXTS: &[&str] = &[
   ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".heif", ".ico",
+  ".image",
 ];
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"];
 const AUDIO_EXTS: &[&str] = &[".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"];
@@ -372,6 +373,22 @@ pub fn classify_media_kind(url: &str, mime: Option<&str>, name: Option<&str>) ->
     if has_any_ext(cand, ARCHIVE_EXTS) {
       return "file";
     }
+  }
+  if url_low.contains("mime_type=video")
+    || url_low.contains("/video/tos/")
+    || url_low.contains("bytevod.com")
+    || url_low.contains("douyinvod.com")
+    || url_low.contains("vlabvod.com")
+    || url_low.contains("flow-vod")
+  {
+    return "video";
+  }
+  if url_low.contains("mime_type=image")
+    || url_low.contains("imagex")
+    || url_low.contains("byteimg.com")
+    || url_low.contains("image_skill")
+  {
+    return "image";
   }
   "file"
 }
@@ -705,7 +722,19 @@ pub fn is_provider_first_party_media_url(
     "hark" => &["hark.com", "hark.ai"],
     "dot" => &["openai.com", "chatgpt.com"],
     "gemini" => &["gemini.google.com", "google.com", "googleusercontent.com", "lh3.googleusercontent.com"],
-    "xiaodou" => &["doubao.com", "bytedance.com", "byteimg.com"],
+    "xiaodou" => &[
+      "doubao.com",
+      "bytedance.com",
+      "byteimg.com",
+      "bytevod.com",
+      "douyinvod.com",
+      "vlabvod.com",
+      "ibytedtos.com",
+      "bytecdn.cn",
+      "snssdk.com",
+      "365yg.com",
+      "oceancloudapi.com",
+    ],
     _ => &[],
   };
   domains
@@ -765,6 +794,9 @@ pub async fn fetch_media_response_with_timeout(
     let client = builder.build().ok()?;
     send_cookie &= is_provider_first_party_media_url(provider_id, url.as_str());
     let mut request = client.get(url.clone());
+    if provider_id.is_xiaodou() {
+      request = request.header(reqwest::header::REFERER, "https://www.doubao.com/");
+    }
     if send_cookie {
       request = request.header(reqwest::header::COOKIE, cookie_header);
     }

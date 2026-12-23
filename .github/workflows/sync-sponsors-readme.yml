@@ -23,7 +23,7 @@ jobs:
 
       - name: Fetch and update README sponsors block
         env:
-          SPONSORS_README_URL: ${{ vars.DIEHAO_SPONSORS_README_URL || 'https://ldjx7.dpdns.org/v1/sponsors/readme.md' }}
+          SPONSORS_README_URL: ${{ vars.DIEHAO_SPONSORS_README_URL || 'https://api.diehao.top/v1/sponsors/readme.md' }}
           SPONSORS_README_EN_URL: ${{ vars.DIEHAO_SPONSORS_README_EN_URL || '' }}
         run: |
           python3 - <<'PY'

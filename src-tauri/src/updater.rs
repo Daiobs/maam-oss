@@ -90,6 +90,18 @@ pub struct UpdateCheckResult {
   pub filename: Option<String>,
   pub size: Option<u64>,
   pub release_page_url: String,
+  pub min_supported_version: Option<String>,
+  pub min_version_enforce_at_ms: Option<i64>,
+  pub min_version_notice: Option<String>,
+  pub force_update_required: bool,
+  pub grace_update_required: bool,
+  pub hot_update_available: bool,
+  pub hot_update_version: Option<String>,
+  pub hot_update_notes: Option<String>,
+  pub hot_update_changed_files: usize,
+  pub hot_update_total_files: usize,
+  pub hot_update_changed_bytes: u64,
+  pub active_hot_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,6 +139,12 @@ struct LatestManifest {
   pub_date: Option<String>,
   #[serde(default)]
   release_page_url: Option<String>,
+  #[serde(default, alias = "minSupportedVersion")]
+  min_supported_version: Option<String>,
+  #[serde(default, alias = "minVersionEnforceAtMs")]
+  min_version_enforce_at_ms: Option<i64>,
+  #[serde(default, alias = "minVersionNotice")]
+  min_version_notice: Option<String>,
   #[serde(default)]
   platforms: HashMap<String, LatestPlatformAsset>,
 }
@@ -367,6 +385,129 @@ async fn fetch_text_with_status(
   }
 }
 
+fn server_policy_url() -> Option<String> {
+  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
+  let parsed = Url::parse(clean).ok()?;
+  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
+    Some(format!("{clean}/v1/policy/latest"))
+  } else {
+    None
+  }
+}
+
+async fn fetch_server_min_version_policy(
+  app: &AppHandle,
+  user_agent: &str,
+) -> Option<(Option<String>, Option<i64>, Option<String>)> {
+  let url = server_policy_url()?;
+  let (200..=299, body) = fetch_text_with_status(app, &url, user_agent, Some("application/json"))
+    .await
+    .ok()?
+  else {
+    return None;
+  };
+  let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+  let raw_payload = val.get("rawPayload").and_then(|v| v.as_str()).unwrap_or("");
+  let version = val.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+  let signature = val.get("signature").and_then(|v| v.as_str()).unwrap_or("");
+  const PRO_PK: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") {
+    Some(v) => v,
+    None => "",
+  };
+  if !PRO_PK.trim().is_empty() {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    if raw_payload.is_empty() || signature.is_empty() || version <= 0 {
+      return None;
+    }
+    let pk_bytes = URL_SAFE_NO_PAD
+      .decode(PRO_PK.trim())
+      .or_else(|_| STANDARD.decode(PRO_PK.trim()))
+      .ok()?;
+    let pk_arr: [u8; 32] = pk_bytes.try_into().ok()?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).ok()?;
+    let sig_bytes = URL_SAFE_NO_PAD
+      .decode(signature.trim())
+      .or_else(|_| STANDARD.decode(signature.trim()))
+      .ok()?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().ok()?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let signing_input = format!("DHPOL1.{version}.{raw_payload}");
+    if vk.verify(signing_input.as_bytes(), &sig).is_err() {
+      return None;
+    }
+  }
+  let pol = if !raw_payload.is_empty() {
+    serde_json::from_str::<serde_json::Value>(raw_payload).ok()?
+  } else {
+    val.get("policy")?.clone()
+  };
+  let min_ver = pol
+    .get("minSupportedVersion")
+    .and_then(|v| v.as_str())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+  let enforce_at = pol
+    .get("minVersionEnforceAtMs")
+    .and_then(|v| v.as_i64())
+    .filter(|v| *v > 0);
+  let notice = pol
+    .get("minVersionNotice")
+    .and_then(|v| v.as_str())
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+  Some((min_ver, enforce_at, notice))
+}
+
+async fn enrich_update_result(
+  app: &AppHandle,
+  user_agent: &str,
+  mut res: UpdateCheckResult,
+) -> UpdateCheckResult {
+  if let Some((pol_min, pol_at, pol_notice)) =
+    fetch_server_min_version_policy(app, user_agent).await
+  {
+    if pol_min.is_some() {
+      res.min_supported_version = pol_min;
+      res.min_version_enforce_at_ms = pol_at;
+      res.min_version_notice = pol_notice;
+    }
+  }
+  let now_ms = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as i64)
+    .unwrap_or(0);
+  if let Some(ref min_ver) = res.min_supported_version {
+    let outdated = is_newer_version(&res.current_version, min_ver);
+    if outdated {
+      let enforce_at = res.min_version_enforce_at_ms.unwrap_or(0);
+      if enforce_at > 0 && now_ms < enforce_at {
+        res.grace_update_required = true;
+      } else {
+        res.force_update_required = true;
+      }
+    }
+  }
+  res.active_hot_version = crate::hot_update::active_hot_bundle_version(app);
+  if !res.force_update_required {
+    if let Some(hot) = crate::hot_update::check_frontend_hot_update(app).await {
+      if hot.active_version.is_some() {
+        res.active_hot_version = hot.active_version;
+      }
+      if hot.available {
+        res.hot_update_available = true;
+        res.hot_update_version = hot.bundle_version;
+        res.hot_update_notes = hot.notes;
+        res.hot_update_changed_files = hot.changed_files;
+        res.hot_update_total_files = hot.total_files;
+        res.hot_update_changed_bytes = hot.changed_bytes;
+      }
+    }
+  }
+  res
+}
+
 fn manifest_to_update_result(
   _app: &AppHandle,
   current_version: &str,
@@ -392,6 +533,24 @@ fn manifest_to_update_result(
     release_page_url: manifest
       .release_page_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+    min_supported_version: manifest
+      .min_supported_version
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty()),
+    min_version_enforce_at_ms: manifest.min_version_enforce_at_ms.filter(|v| *v > 0),
+    min_version_notice: manifest
+      .min_version_notice
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty()),
+    force_update_required: false,
+    grace_update_required: false,
+    hot_update_available: false,
+    hot_update_version: None,
+    hot_update_notes: None,
+    hot_update_changed_files: 0,
+    hot_update_total_files: 0,
+    hot_update_changed_bytes: 0,
+    active_hot_version: None,
   })
 }
 
@@ -409,7 +568,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
         if let Ok(manifest) = serde_json::from_value::<LatestManifest>(manifest_val) {
           if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest)
           {
-            return Ok(res);
+            return Ok(enrich_update_result(app, &user_agent, res).await);
           }
         }
       }
@@ -419,9 +578,11 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   if let Ok((200..=299, body)) =
     fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
   {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
+    if let Ok(manifest) = serde_json::from_value::<LatestManifest>(
+      serde_json::from_str::<serde_json::Value>(&body).unwrap_or(serde_json::Value::Null),
+    ) {
       if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest) {
-        return Ok(res);
+        return Ok(enrich_update_result(app, &user_agent, res).await);
       }
     }
   }
@@ -435,7 +596,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   .await?;
 
   if status == 404 {
-    return Ok(UpdateCheckResult {
+    let res = UpdateCheckResult {
       current_version: current_version.clone(),
       latest_version: current_version,
       has_update: false,
@@ -446,7 +607,20 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       filename: None,
       size: None,
       release_page_url: RELEASES_PAGE_URL.to_string(),
-    });
+      min_supported_version: None,
+      min_version_enforce_at_ms: None,
+      min_version_notice: None,
+      force_update_required: false,
+      grace_update_required: false,
+      hot_update_available: false,
+      hot_update_version: None,
+      hot_update_notes: None,
+      hot_update_changed_files: 0,
+      hot_update_total_files: 0,
+      hot_update_changed_bytes: 0,
+      active_hot_version: None,
+    };
+    return Ok(enrich_update_result(app, &user_agent, res).await);
   }
 
   if !(200..=299).contains(&status) {
@@ -459,7 +633,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let has_update = is_newer_version(&current_version, &latest_version);
   let asset = select_github_asset(&release.assets, platform_key);
 
-  Ok(UpdateCheckResult {
+  let res = UpdateCheckResult {
     current_version: current_version.clone(),
     latest_version: if latest_version.is_empty() {
       current_version
@@ -476,7 +650,20 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     release_page_url: release
       .html_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-  })
+    min_supported_version: None,
+    min_version_enforce_at_ms: None,
+    min_version_notice: None,
+    force_update_required: false,
+    grace_update_required: false,
+    hot_update_available: false,
+    hot_update_version: None,
+    hot_update_notes: None,
+    hot_update_changed_files: 0,
+    hot_update_total_files: 0,
+    hot_update_changed_bytes: 0,
+    active_hot_version: None,
+  };
+  Ok(enrich_update_result(app, &user_agent, res).await)
 }
 
 #[cfg(desktop)]

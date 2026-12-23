@@ -180,15 +180,23 @@ pub fn build_commander_synthesis_instruction(
     }
   }
   let joined = parts.join("\n\n");
+  let has_worker_media = results
+    .iter()
+    .any(|(_, _, r)| r.as_ref().is_ok_and(|t| t.contains("[已附带产出文件:")));
 
   if is_hark {
+    let media_note = if has_worker_media {
+      "\n（附：上述协作者提交的媒体文件已随本消息一并附上，可直接查看分析。）"
+    } else {
+      ""
+    };
     let round_hint = if round < max_rounds {
       "如果以上内容已经足以回应需求，请直接为我整合成最终完整的成品答案（此时不要再写 `@A:` 分配行）；只有当某位同事执行失败或仍缺关键信息时，才用 `@A: 补充任务` 格式单独追补一句。"
     } else {
       "请直接综合以上各位同事提交的内容，为我整理输出最终完整的成品答案（不要再写 `@A:` 分配行）。"
     };
     return format!(
-      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}"
+      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}{media_note}"
     );
   }
 
@@ -197,6 +205,11 @@ pub fn build_commander_synthesis_instruction(
     .map(|(_, lbl, _)| lbl.trim().trim_start_matches('@'))
     .filter(|s| !s.is_empty())
     .unwrap_or("成员名");
+  let media_note = if has_worker_media {
+    "\n（注：协作者产出的图片/视频/文件已作为本轮附件同步传入你的输入/工作区，可直接读取、分析或进一步处理；若需继续交给其他成员处理，追派时也会自动传递这些附件。）"
+  } else {
+    ""
+  };
   let round_hint = if round < max_rounds {
     format!(
       "当前为第 {round}/{max_rounds} 轮结果验收：若结果已齐备，请直接整合输出最终完整答案（不要再写 `@{first_example}:` 分配行）；仅当某位协作者执行失败或仍缺关键信息时，才用 `@{first_example}: 补充任务` 格式继续追派。"
@@ -207,7 +220,7 @@ pub fn build_commander_synthesis_instruction(
     )
   };
   format!(
-    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}"
+    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}{media_note}"
   )
 }
 

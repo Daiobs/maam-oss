@@ -1292,7 +1292,7 @@ public class AccountSessionPlugin: Plugin {
         invoke.reject(AccountSessionLanguage.text("仅允许 HTTPS 或局域网内网 WebDAV 地址", "Only HTTPS or private LAN HTTP URLs are allowed"))
         return
       }
-      var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+      var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
       req.httpMethod = method
       if let headers = args.headers {
         for (k, v) in headers {
@@ -1323,7 +1323,7 @@ public class AccountSessionPlugin: Plugin {
           return
         }
         let payload = data ?? Data()
-        if payload.count > 24 * 1024 * 1024 {
+        if payload.count > 128 * 1024 * 1024 {
           invoke.reject(AccountSessionLanguage.text("响应内容过大", "Response body too large"))
           return
         }

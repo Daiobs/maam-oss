@@ -371,7 +371,7 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
   };
 
   serde_json::from_slice::<SyncBundlePayload>(&json_bytes)
-    .map_err(|_| "同步备份内容解析失败".to_string())
+    .map_err(|e| format!("同步备份内容解析失败: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1700,6 +1700,99 @@ struct GithubGistApiResp {
   files: BTreeMap<String, Option<GithubGistFileEntry>>,
 }
 
+async fn sync_http_request_with_redirects(
+  method: &str,
+  raw_url: &str,
+  mut headers: HashMap<String, String>,
+  body: Option<String>,
+  allow_redirect: bool,
+  user_agent: &str,
+  err_label: &str,
+) -> Result<(u16, String), String> {
+  let timeout_secs = if matches!(method, "GET" | "PUT" | "POST") {
+    180
+  } else {
+    30
+  };
+  let client = crate::platform::new_reqwest_client_builder()
+    .user_agent(user_agent)
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(Duration::from_secs(15))
+    .timeout(Duration::from_secs(timeout_secs))
+    .build()
+    .map_err(|e| format!("初始化{err_label}请求失败: {e}"))?;
+  let http_method =
+    reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "不支持的 HTTP 方法".to_string())?;
+  let mut current_url =
+    Url::parse(raw_url.trim()).map_err(|_| format!("{err_label}地址格式无效"))?;
+  let can_follow = allow_redirect && matches!(method, "GET" | "HEAD");
+
+  for hop in 0..=5 {
+    let mut req = client.request(http_method.clone(), current_url.clone());
+    for (k, v) in &headers {
+      req = req.header(k.as_str(), v.as_str());
+    }
+    if hop == 0 {
+      if let Some(ref payload) = body {
+        req = req.body(payload.clone());
+      }
+    }
+    let mut resp = req
+      .send()
+      .await
+      .map_err(|e| format!("连接{err_label}服务失败: {e}"))?;
+    let status = resp.status().as_u16();
+    if can_follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+      let Some(loc) = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+      else {
+        return Ok((status, String::new()));
+      };
+      if hop == 5 {
+        return Err(format!("{err_label}重定向次数过多"));
+      }
+      let next_url = current_url
+        .join(loc.trim())
+        .map_err(|_| format!("{err_label}重定向地址无效"))?;
+      let next_scheme = next_url.scheme().to_ascii_lowercase();
+      if current_url.scheme().eq_ignore_ascii_case("https") && next_scheme == "http" {
+        return Err(format!("{err_label}重定向降级为非 HTTPS 地址，已拒绝"));
+      }
+      let same_origin = current_url.scheme().eq_ignore_ascii_case(next_url.scheme())
+        && current_url
+          .host_str()
+          .is_some_and(|h| next_url.host_str().is_some_and(|nh| h.eq_ignore_ascii_case(nh)))
+        && current_url.port_or_known_default() == next_url.port_or_known_default();
+      if !same_origin {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+      }
+      current_url = next_url;
+      continue;
+    }
+
+    let max_bytes = MAX_SYNC_BODY_BYTES + 1024;
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+      return Err("远端 WebDAV 备份文件体积超出限制".to_string());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+      .chunk()
+      .await
+      .map_err(|e| format!("读取{err_label}响应失败: {e}"))?
+    {
+      if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err("远端 WebDAV 备份文件体积超出限制".to_string());
+      }
+      buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    return Ok((status, text));
+  }
+  Err(format!("{err_label}重定向次数过多"))
+}
+
 pub(crate) async fn cloud_http_request(
   app: &tauri::AppHandle,
   method: &str,
@@ -1708,47 +1801,17 @@ pub(crate) async fn cloud_http_request(
   body: Option<String>,
   allow_redirect: bool,
 ) -> Result<(u16, String), String> {
-  #[cfg(desktop)]
-  {
-    let _ = app;
-    let policy = if allow_redirect {
-      reqwest::redirect::Policy::limited(3)
-    } else {
-      reqwest::redirect::Policy::none()
-    };
-    let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.5")
-      .redirect(policy)
-      .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
-      .build()
-      .map_err(|e| format!("初始化云同步请求失败: {e}"))?;
-    let http_method = reqwest::Method::from_bytes(method.as_bytes())
-      .map_err(|_| "不支持的 HTTP 方法".to_string())?;
-    let mut req = client.request(http_method, url);
-    for (k, v) in headers {
-      req = req.header(&k, v);
-    }
-    if let Some(payload) = body {
-      req = req.body(payload);
-    }
-    let resp = req
-      .send()
-      .await
-      .map_err(|e| format!("连接云同步服务失败: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取云同步响应失败: {e}"))?;
-    Ok((status, text))
-  }
-  #[cfg(mobile)]
-  {
-    let _ = allow_redirect;
-    let resp = crate::platform::mobile::http_request(app, method, url, headers, body).await?;
-    Ok((resp.status, resp.body))
-  }
+  let _ = app;
+  sync_http_request_with_redirects(
+    method,
+    url,
+    headers,
+    body,
+    allow_redirect,
+    "MultiAgentAccountManager/0.5",
+    "云同步",
+  )
+  .await
 }
 
 pub async fn test_cloud_sync_connection(
@@ -2294,41 +2357,18 @@ async fn webdav_http_request(
   headers: HashMap<String, String>,
   body: Option<String>,
 ) -> Result<(u16, String), String> {
-  #[cfg(desktop)]
-  {
-    let _ = app;
-    let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.2")
-      .redirect(reqwest::redirect::Policy::none())
-      .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
-      .build()
-      .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
-    let http_method = reqwest::Method::from_bytes(method.as_bytes())
-      .map_err(|_| "不支持的 HTTP 方法".to_string())?;
-    let mut req = client.request(http_method, url);
-    for (k, v) in headers {
-      req = req.header(&k, v);
-    }
-    if let Some(payload) = body {
-      req = req.body(payload);
-    }
-    let resp = req
-      .send()
-      .await
-      .map_err(|e| format!("连接 WebDAV 服务失败: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?;
-    Ok((status, text))
-  }
-  #[cfg(mobile)]
-  {
-    let resp = crate::platform::mobile::http_request(app, method, url, headers, body).await?;
-    Ok((resp.status, resp.body))
-  }
+  let _ = app;
+  let follow = matches!(method, "GET" | "HEAD");
+  sync_http_request_with_redirects(
+    method,
+    url,
+    headers,
+    body,
+    follow,
+    "MultiAgentAccountManager/0.2",
+    "WebDAV",
+  )
+  .await
 }
 
 pub async fn test_webdav_connection(
@@ -2498,6 +2538,8 @@ mod tests {
         auto_alias: false,
         proxy_url: None,
         proxy_via_relay: false,
+        proxy_relay_url: None,
+        proxy_skip_system_proxy: false,
         proxy_pool_id: None,
         proxy_pool_node_id: None,
         proxy_session_nonce: None,

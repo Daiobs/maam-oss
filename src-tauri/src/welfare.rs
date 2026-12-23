@@ -3,7 +3,7 @@ use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, OnceCell};
@@ -15,6 +15,19 @@ const PRO_PUBLIC_KEY_B64: &str = match option_env!("DIEHAO_PRO_PUBLIC_KEY_B64") 
 };
 
 const SPONSORS_SIGN_PREFIX: &str = "DHSPN1";
+static UI_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ui_language(english: bool) {
+  UI_ENGLISH.store(english, Ordering::Relaxed);
+}
+
+fn accept_language_header() -> &'static str {
+  if UI_ENGLISH.load(Ordering::Relaxed) {
+    "en"
+  } else {
+    "zh-CN"
+  }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +179,8 @@ impl SponsorsPayload {
 #[serde(rename_all = "camelCase")]
 pub struct LotteryPrize {
   pub name: String,
+  #[serde(default)]
+  pub name_en: String,
   pub kind: String,
   #[serde(default)]
   pub value: String,
@@ -180,7 +195,11 @@ pub struct LotteryRound {
   pub id: String,
   pub title: String,
   #[serde(default)]
+  pub title_en: String,
+  #[serde(default)]
   pub description: String,
+  #[serde(default)]
+  pub description_en: String,
   #[serde(default)]
   pub prizes: Vec<LotteryPrize>,
   pub status: String,
@@ -214,7 +233,11 @@ pub struct LotteryWinItem {
   pub round_id: String,
   #[serde(default)]
   pub round_title: String,
+  #[serde(default)]
+  pub round_title_en: String,
   pub prize_name: String,
+  #[serde(default)]
+  pub prize_name_en: String,
   pub prize_kind: String,
   #[serde(default)]
   pub prize_value: String,
@@ -245,6 +268,8 @@ fn default_empty_obj() -> Value {
 pub struct LotteryPublicWinner {
   pub username_masked: String,
   pub prize_name: String,
+  #[serde(default)]
+  pub prize_name_en: String,
   pub prize_kind: String,
 }
 
@@ -310,11 +335,33 @@ pub struct LotteryJoinResult {
   pub entry_count: i64,
 }
 
+const SPONSORS_SOFT_TTL: Duration = Duration::from_secs(60);
+const SPONSORS_OFFLINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
 struct SponsorsCacheEntry {
   cache_key: String,
   etag: String,
   fetched_at: Instant,
+  cached_at: Instant,
+  has_missing_images: bool,
+  inlined_images: std::collections::HashMap<String, String>,
   payload: SponsorsPayload,
+}
+
+async fn fallback_cached_sponsors(
+  cache_lock: &Mutex<Option<SponsorsCacheEntry>>,
+  cache_key: &str,
+  start_gen: u64,
+) -> SponsorsPayload {
+  let guard = cache_lock.lock().await;
+  if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+    if let Some(ref entry) = *guard {
+      if entry.cache_key == cache_key && entry.cached_at.elapsed() < SPONSORS_OFFLINE_MAX_AGE {
+        return filter_active_sponsors(entry.payload.clone());
+      }
+    }
+  }
+  SponsorsPayload::disabled()
 }
 
 fn token_fingerprint(token: Option<&str>) -> String {
@@ -733,38 +780,50 @@ pub async fn fetch_sponsors(
   };
 
   let clean_token = resolve_same_origin_token(fallback_url, token, &base_url);
-  let cache_key = format!("{}|{}", base_url, token_fingerprint(clean_token));
+  let cache_key = format!(
+    "{}|{}|{}",
+    base_url,
+    token_fingerprint(clean_token),
+    accept_language_header()
+  );
   let start_gen = SPONSORS_CACHE_GEN.load(Ordering::SeqCst);
 
   let cache_lock = SPONSORS_CACHE
     .get_or_init(|| async { Mutex::new(None) })
     .await;
 
-  let prev_etag = {
+  let (prev_etag, prev_has_missing_images, prev_images) = {
     let guard = cache_lock.lock().await;
     if let Some(ref entry) = *guard {
       if entry.cache_key == cache_key {
-        if !force && entry.fetched_at.elapsed() < Duration::from_secs(300) {
+        if !force && !entry.has_missing_images && entry.fetched_at.elapsed() < SPONSORS_SOFT_TTL {
           return filter_active_sponsors(entry.payload.clone());
         }
-        Some(entry.etag.clone())
+        (
+          Some(entry.etag.clone()),
+          entry.has_missing_images,
+          entry.inlined_images.clone(),
+        )
       } else {
-        None
+        (None, false, std::collections::HashMap::new())
       }
     } else {
-      None
+      (None, false, std::collections::HashMap::new())
     }
   };
 
   let Ok(client) = shared_http_client() else {
-    return SponsorsPayload::disabled();
+    return fallback_cached_sponsors(cache_lock, &cache_key, start_gen).await;
   };
   let url = format!("{base_url}/v1/sponsors/latest");
-  let mut req = client.get(&url).timeout(Duration::from_secs(6));
+  let mut req = client
+    .get(&url)
+    .timeout(Duration::from_secs(6))
+    .header("Accept-Language", accept_language_header());
   if let Some(tok) = clean_token {
     req = req.bearer_auth(tok);
   }
-  if !force {
+  if !force && !prev_has_missing_images {
     if let Some(etag) = prev_etag.as_deref().filter(|s| !s.is_empty()) {
       req = req.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -772,7 +831,7 @@ pub async fn fetch_sponsors(
 
   let resp = match req.send().await {
     Ok(r) => r,
-    Err(_) => return SponsorsPayload::disabled(),
+    Err(_) => return fallback_cached_sponsors(cache_lock, &cache_key, start_gen).await,
   };
 
   if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -780,7 +839,9 @@ pub async fn fetch_sponsors(
     if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
       if let Some(ref mut entry) = *guard {
         if entry.cache_key == cache_key {
-          entry.fetched_at = Instant::now();
+          let now = Instant::now();
+          entry.fetched_at = now;
+          entry.cached_at = now;
           entry.payload = filter_active_sponsors(entry.payload.clone());
           return entry.payload.clone();
         }
@@ -790,7 +851,7 @@ pub async fn fetch_sponsors(
   }
 
   if !resp.status().is_success() {
-    return SponsorsPayload::disabled();
+    return fallback_cached_sponsors(cache_lock, &cache_key, start_gen).await;
   }
 
   let etag = resp
@@ -801,7 +862,7 @@ pub async fn fetch_sponsors(
     .to_string();
 
   let Ok(body) = resp.json::<Value>().await else {
-    return SponsorsPayload::disabled();
+    return fallback_cached_sponsors(cache_lock, &cache_key, start_gen).await;
   };
 
   let version = body.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -812,17 +873,30 @@ pub async fn fetch_sponsors(
   let require_sig = is_official && !PRO_PUBLIC_KEY_B64.trim().is_empty();
   let sponsors_val = if require_sig {
     if version <= 0 || verify_sponsors_signature(version, raw_payload, signature).is_err() {
+      if version == 0
+        && body
+          .get("sponsors")
+          .and_then(|s| s.get("enabled"))
+          .and_then(|v| v.as_bool())
+          == Some(false)
+      {
+        let mut guard = cache_lock.lock().await;
+        if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+          *guard = None;
+        }
+      }
       return SponsorsPayload::disabled();
     }
     match serde_json::from_str::<Value>(raw_payload) {
       Ok(v) => v,
-      Err(_) => return SponsorsPayload::disabled(),
+      Err(_) => return fallback_cached_sponsors(cache_lock, &cache_key, start_gen).await,
     }
   } else {
     body.get("sponsors").cloned().unwrap_or_else(|| json!({}))
   };
 
   let mut payload = sanitize_sponsors(&sponsors_val, version, updated_at_ms);
+  let mut has_missing_images = false;
   let mut inlined_cache: std::collections::HashMap<String, String> =
     std::collections::HashMap::new();
   for item in &mut payload.items {
@@ -843,17 +917,31 @@ pub async fn fetch_sponsors(
       } else {
         let orig = field.clone();
         let res = inline_sponsor_image_if_remote(&orig, max_bytes).await;
-        inlined_cache.insert(orig, res.clone());
-        *field = res;
+        let resolved = if res.is_empty() {
+          has_missing_images = true;
+          prev_images
+            .get(&orig)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_default()
+        } else {
+          res
+        };
+        inlined_cache.insert(orig, resolved.clone());
+        *field = resolved;
       }
     }
   }
   let mut guard = cache_lock.lock().await;
   if SPONSORS_CACHE_GEN.load(Ordering::SeqCst) == start_gen {
+    let now = Instant::now();
     *guard = Some(SponsorsCacheEntry {
       cache_key,
       etag,
-      fetched_at: Instant::now(),
+      fetched_at: now,
+      cached_at: now,
+      has_missing_images,
+      inlined_images: inlined_cache,
       payload: payload.clone(),
     });
   }
@@ -911,7 +999,10 @@ pub async fn fetch_current_lottery(
     return LotteryCurrentPayload::empty();
   };
   let url = format!("{base_url}/v1/lottery/current");
-  let mut req = client.get(&url).timeout(Duration::from_secs(6));
+  let mut req = client
+    .get(&url)
+    .timeout(Duration::from_secs(6))
+    .header("Accept-Language", accept_language_header());
   if let Some(tok) = clean_token {
     req = req.bearer_auth(tok);
   }
@@ -1031,6 +1122,7 @@ pub async fn fetch_my_wins(
   let resp = match client
     .get(&url)
     .timeout(Duration::from_secs(8))
+    .header("Accept-Language", accept_language_header())
     .bearer_auth(tok)
     .send()
     .await
@@ -1085,6 +1177,7 @@ pub async fn claim_lottery_win(
   let resp = client
     .post(&url)
     .timeout(Duration::from_secs(10))
+    .header("Accept-Language", accept_language_header())
     .bearer_auth(token.trim())
     .send()
     .await
@@ -1135,6 +1228,7 @@ pub async fn join_lottery(
   let resp = client
     .post(&url)
     .timeout(Duration::from_secs(10))
+    .header("Accept-Language", accept_language_header())
     .bearer_auth(token.trim())
     .json(&json!({ "roundId": round_id }))
     .send()
@@ -1163,10 +1257,76 @@ pub async fn join_lottery(
   })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnstilePublicConfig {
+  pub enabled: bool,
+  pub site_key: String,
+  pub require_email_code: bool,
+  pub require_register: bool,
+  pub server_origin: String,
+  pub widget_base_url: String,
+}
+
+pub async fn fetch_server_turnstile_config(base_url: &str) -> Result<TurnstilePublicConfig, String> {
+  let clean_base = is_allowed_server_base(base_url)
+    .ok_or_else(|| "服务端地址无效".to_string())?;
+  let parsed = Url::parse(&clean_base).map_err(|_| "服务端地址无效".to_string())?;
+  let server_origin = parsed.origin().ascii_serialization();
+  let widget_base_url = format!("{clean_base}/v1/auth/turnstile");
+  let client = shared_http_client()?;
+  let url = format!("{clean_base}/health");
+  let resp = client
+    .get(&url)
+    .timeout(Duration::from_secs(8))
+    .send()
+    .await
+    .map_err(|e| format!("读取服务端验证配置失败: {e}"))?;
+  if !resp.status().is_success() {
+    return Ok(TurnstilePublicConfig {
+      server_origin,
+      widget_base_url,
+      ..Default::default()
+    });
+  }
+  let val: Value = resp.json().await.unwrap_or(Value::Null);
+  let ts = val.get("turnstile");
+  let enabled = ts
+    .and_then(|v| v.get("enabled"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let site_key = ts
+    .and_then(|v| v.get("siteKey"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  let active = enabled && !site_key.is_empty();
+  let require_email_code = active
+    && ts
+      .and_then(|v| v.get("requireEmailCode"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+  let require_register = active
+    && ts
+      .and_then(|v| v.get("requireRegister"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+  Ok(TurnstilePublicConfig {
+    enabled: active,
+    site_key,
+    require_email_code,
+    require_register,
+    server_origin,
+    widget_base_url,
+  })
+}
+
 pub async fn send_account_email_code(
   base_url: &str,
   token: &str,
   email: &str,
+  turnstile_token: Option<&str>,
 ) -> Result<String, String> {
   let clean_base = is_allowed_server_base(base_url)
     .ok_or_else(|| "服务端地址无效".to_string())?;
@@ -1176,11 +1336,16 @@ pub async fn send_account_email_code(
   }
   let client = shared_http_client()?;
   let url = format!("{clean_base}/v1/auth/email/send-code");
+  let mut payload = json!({ "email": clean_email });
+  if let Some(ts) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+    payload["turnstileToken"] = Value::String(ts.to_string());
+  }
   let resp = client
     .post(&url)
     .timeout(Duration::from_secs(15))
+    .header("Accept-Language", accept_language_header())
     .bearer_auth(token.trim())
-    .json(&json!({ "email": clean_email }))
+    .json(&payload)
     .send()
     .await
     .map_err(|e| format!("发送验证码失败: {e}"))?;
@@ -1226,4 +1391,89 @@ pub async fn bind_account_email(
   }
   invalidate_lottery_cache().await;
   Ok("邮箱绑定成功".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn sample_payload(end_at_ms: i64) -> SponsorsPayload {
+    let mut p = SponsorsPayload::disabled();
+    p.enabled = true;
+    p.version = 5;
+    p.items.push(SponsorItem {
+      id: "ad1".to_string(),
+      name: "Test Ad".to_string(),
+      logo_url: String::new(),
+      banner_url: String::new(),
+      poster_url: String::new(),
+      sidebar_image_url: String::new(),
+      mobile_banner_url: String::new(),
+      desktop_banner_url: String::new(),
+      banner_tone: default_banner_tone(),
+      category: String::new(),
+      tagline: String::new(),
+      perks: Vec::new(),
+      placements: default_placements(),
+      featured: false,
+      badge: String::new(),
+      badge_tone: default_badge_tone(),
+      coupon_code: String::new(),
+      coupon_note: String::new(),
+      platforms: default_platforms(),
+      min_version: String::new(),
+      max_version: String::new(),
+      cta_text: default_cta_text(),
+      link_url: "https://example.com".to_string(),
+      weight: 0,
+      duration_sec: 0,
+      enabled: true,
+      visibility: default_public_visibility(),
+      start_at_ms: 0,
+      end_at_ms,
+    });
+    p
+  }
+
+  #[tokio::test]
+  async fn fallback_cached_sponsors_no_cold_start_and_respects_expiry_and_scope() {
+    let lock = Mutex::new(None);
+    let key = "https://api.diehao.top|anon|zh-CN";
+    assert!(!fallback_cached_sponsors(&lock, key, 0).await.enabled);
+
+    let future_end = now_ms_i64() + 60_000;
+    *lock.lock().await = Some(SponsorsCacheEntry {
+      cache_key: key.to_string(),
+      etag: "\"v5\"".to_string(),
+      fetched_at: Instant::now(),
+      cached_at: Instant::now(),
+      has_missing_images: false,
+      inlined_images: std::collections::HashMap::new(),
+      payload: sample_payload(future_end),
+    });
+    let hit = fallback_cached_sponsors(&lock, key, 0).await;
+    assert!(hit.enabled);
+    assert_eq!(hit.items.len(), 1);
+
+    assert!(!fallback_cached_sponsors(&lock, "https://api.diehao.top|tok1|zh-CN", 0).await.enabled);
+
+    let expired_payload = sample_payload(now_ms_i64() - 1000);
+    lock.lock().await.as_mut().unwrap().payload = expired_payload;
+    let expired = fallback_cached_sponsors(&lock, key, 0).await;
+    assert!(!expired.enabled);
+    assert!(expired.items.is_empty());
+
+    let mut old_entry = sample_payload(future_end);
+    old_entry.enabled = true;
+    *lock.lock().await = Some(SponsorsCacheEntry {
+      cache_key: key.to_string(),
+      etag: "\"v5\"".to_string(),
+      fetched_at: Instant::now(),
+      cached_at: Instant::now() - SPONSORS_OFFLINE_MAX_AGE - Duration::from_secs(1),
+      has_missing_images: false,
+      inlined_images: std::collections::HashMap::new(),
+      payload: old_entry,
+    });
+    assert!(!fallback_cached_sponsors(&lock, key, 0).await.enabled);
+  }
 }

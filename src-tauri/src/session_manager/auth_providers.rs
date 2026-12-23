@@ -2416,9 +2416,12 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       {
         let _ = &profile_dir;
-        builder = builder
-          .data_store_identifier(*parsed_uuid.as_bytes())
-          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        builder = if platform::macos_supports_persistent_data_stores() {
+          builder.data_store_identifier(*parsed_uuid.as_bytes())
+        } else {
+          builder.incognito(true)
+        }
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
       }
 
       #[cfg(not(target_os = "macos"))]
@@ -2445,6 +2448,7 @@ impl SessionManager {
 
       #[cfg(target_os = "macos")]
       if let Some(wv) = app.get_webview(&label) {
+        platform::hydrate_macos13_webview_cookies(app, &wv, parsed_uuid, false).await;
         let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
       }
 

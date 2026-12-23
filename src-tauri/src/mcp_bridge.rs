@@ -2184,6 +2184,8 @@ mod tests {
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),
       proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
       proxy_pool_id: None,
       proxy_pool_node_id: None,
       proxy_session_nonce: Some("secret-nonce".to_string()),

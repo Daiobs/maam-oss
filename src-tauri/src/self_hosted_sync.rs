@@ -256,6 +256,44 @@ pub fn same_server_origin(a: &str, b: &str) -> bool {
     && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
+const LEGACY_OFFICIAL_SERVER_URLS: &[&str] = &["https://ldjx7.dpdns.org"];
+
+pub fn is_legacy_official_server_url(raw: &str) -> bool {
+  LEGACY_OFFICIAL_SERVER_URLS
+    .iter()
+    .any(|legacy| same_server_origin(raw, legacy))
+}
+
+pub fn migrate_legacy_official_server_urls(store: &mut crate::storage::AccountsStoreFile) -> bool {
+  let Some(official) = official_server_url() else {
+    return false;
+  };
+  migrate_legacy_official_server_urls_to(store, &official)
+}
+
+fn migrate_legacy_official_server_urls_to(
+  store: &mut crate::storage::AccountsStoreFile,
+  official: &str,
+) -> bool {
+  let mut changed = false;
+  if !store.cloud_account.server_url.trim().is_empty()
+    && is_legacy_official_server_url(&store.cloud_account.server_url)
+    && !same_server_origin(&store.cloud_account.server_url, official)
+  {
+    store.cloud_account.server_url = official.to_string();
+    changed = true;
+  }
+  if store.settings.webdav.provider == CloudSyncProvider::SelfHosted
+    && !store.settings.webdav.url.trim().is_empty()
+    && is_legacy_official_server_url(&store.settings.webdav.url)
+    && !same_server_origin(&store.settings.webdav.url, official)
+  {
+    store.settings.webdav.url = official.to_string();
+    changed = true;
+  }
+  changed
+}
+
 pub fn normalize_self_hosted_url(raw_url: &str) -> Result<String, String> {
   let clean = normalize_http_sync_url(raw_url, "自建同步服务")?;
   let mut parsed = Url::parse(&clean).map_err(|_| "自建同步服务地址格式无效".to_string())?;
@@ -288,6 +326,7 @@ fn bearer_headers(token: &str, json_body: bool) -> Result<HashMap<String, String
   }
   let mut headers = HashMap::new();
   headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
   if json_body {
     headers.insert(
       "Content-Type".to_string(),
@@ -534,6 +573,7 @@ pub async fn auth_register_or_login(
   username: &str,
   password: &str,
   invite_code: Option<&str>,
+  turnstile_token: Option<&str>,
   device_id: Option<&str>,
   is_register: bool,
 ) -> Result<(String, SelfHostedAuthResult), String> {
@@ -571,12 +611,16 @@ pub async fn auth_register_or_login(
     if let Some(code) = invite_code.map(str::trim).filter(|s| !s.is_empty()) {
       body["inviteCode"] = Value::String(code.to_string());
     }
+    if let Some(ts) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+      body["turnstileToken"] = Value::String(ts.to_string());
+    }
   }
   let mut headers = HashMap::new();
   headers.insert(
     "Content-Type".to_string(),
     "application/json; charset=utf-8".to_string(),
   );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
   let (status, resp_body) =
     cloud_http_request(app, "POST", &endpoint, headers, Some(body.to_string()), false).await?;
   if !(200..300).contains(&status) {
@@ -1501,5 +1545,24 @@ mod tests {
     let f2 = format_stable_device_id("mac", "ABC-123");
     assert_eq!(f1, f2);
     assert_eq!(f1.len(), 32);
+  }
+
+  #[test]
+  fn migrate_legacy_official_server_urls_rewrites_only_legacy_official() {
+    let mut store = crate::storage::AccountsStoreFile::default();
+    store.cloud_account.server_url = "https://ldjx7.dpdns.org".to_string();
+    store.settings.webdav.provider = CloudSyncProvider::SelfHosted;
+    store.settings.webdav.url = "https://ldjx7.dpdns.org/".to_string();
+    assert!(migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    assert_eq!(store.cloud_account.server_url, "https://api.diehao.top");
+    assert_eq!(store.settings.webdav.url, "https://api.diehao.top");
+    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+
+    store.cloud_account.server_url = "https://my-self-host.example.com".to_string();
+    store.settings.webdav.provider = CloudSyncProvider::Webdav;
+    store.settings.webdav.url = "https://ldjx7.dpdns.org".to_string();
+    assert!(!migrate_legacy_official_server_urls_to(&mut store, "https://api.diehao.top"));
+    assert_eq!(store.cloud_account.server_url, "https://my-self-host.example.com");
+    assert_eq!(store.settings.webdav.url, "https://ldjx7.dpdns.org");
   }
 }

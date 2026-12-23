@@ -1756,6 +1756,11 @@ impl MuseNoiseConn {
       extract_muse_daemon_payload_bytes(bytes, max_bytes)
     };
 
+    let total_timeout = if max_bytes > 50 * 1024 * 1024 {
+      Duration::from_secs(300)
+    } else {
+      Duration::from_secs(180)
+    };
     for cand_rel in &cand_paths {
       let encoded_rel = cand_rel
         .split('/')
@@ -1777,7 +1782,7 @@ impl MuseNoiseConn {
           &raw_endpoint,
           &[],
           Duration::from_secs(35),
-          Duration::from_secs(180),
+          total_timeout,
         )
         .await
       {
@@ -1808,7 +1813,7 @@ impl MuseNoiseConn {
             "/fs/read",
             read_body.as_bytes(),
             Duration::from_secs(35),
-            Duration::from_secs(180),
+            total_timeout,
           )
           .await
         {
@@ -2793,8 +2798,16 @@ async fn upload_muse_attachments(
     };
     let rel_path = build_muse_upload_rel_path(&att.name, idx);
 
-    if att.data_base64.trim().is_empty() {
-      if let Some(local_p) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(local_p) = att
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      let prefer_local_stream = att.data_base64.trim().is_empty()
+        || !mime.starts_with("image/")
+        || att.size > MUSE_INLINE_SINGLE_IMAGE_MAX;
+      if prefer_local_stream {
         #[cfg(desktop)]
         {
           upload_muse_local_file(conn, &rel_path, &att.name, local_p).await?;
@@ -2807,7 +2820,7 @@ async fn upload_muse_attachments(
           continue;
         }
         #[cfg(not(desktop))]
-        {
+        if att.data_base64.trim().is_empty() {
           let _ = local_p;
           return Err(format!("移动端无法直接读取本地路径附件「{}」", att.name));
         }
@@ -4298,9 +4311,11 @@ async fn resolve_muse_media_candidates(
       }
       MuseMediaSource::DaemonPath(path) => {
         let max_bytes = if cand.kind == "image" {
-          12 * 1024 * 1024
+          15 * 1024 * 1024
+        } else if cand.kind == "video" {
+          200 * 1024 * 1024
         } else {
-          25 * 1024 * 1024
+          50 * 1024 * 1024
         };
         if let Some((bytes, detected_mime)) = conn
           .fetch_daemon_file_bytes(&path, max_bytes, cand.kind == "image")
@@ -4318,12 +4333,52 @@ async fn resolve_muse_media_candidates(
           } else {
             refined_kind
           };
-          let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-          let data_url = format!("data:{mime};base64,{b64}");
-          if !state.media.iter().any(|existing| existing.url == data_url) {
+          let byte_len = bytes.len() as u64;
+          let media_url = if bytes.len() > 15 * 1024 * 1024 {
+            let raw_ext = cand
+              .name
+              .as_deref()
+              .and_then(|n| n.rsplit_once('.').map(|(_, e)| e))
+              .or_else(|| path.split(['?', '#']).next().and_then(|p| p.rsplit_once('.').map(|(_, e)| e)))
+              .or_else(|| match mime.to_ascii_lowercase().as_str() {
+                "video/mp4" => Some("mp4"),
+                "video/webm" => Some("webm"),
+                "video/quicktime" => Some("mov"),
+                "image/png" => Some("png"),
+                "image/jpeg" => Some("jpg"),
+                "image/webp" => Some("webp"),
+                "audio/mpeg" => Some("mp3"),
+                "audio/wav" => Some("wav"),
+                _ => None,
+              })
+              .map(|e| {
+                let clean: String = e
+                  .chars()
+                  .filter(|c| c.is_ascii_alphanumeric())
+                  .take(8)
+                  .collect();
+                if clean.is_empty() { "bin".to_string() } else { clean.to_ascii_lowercase() }
+              })
+              .unwrap_or_else(|| "bin".to_string());
+            let tmp_name = format!(
+              "diehao-muse-media-{}.{raw_ext}",
+              uuid::Uuid::new_v4().simple()
+            );
+            let tmp_path = std::env::temp_dir().join(&tmp_name);
+            if std::fs::write(&tmp_path, &bytes).is_ok() {
+              format!("muse-temp://{tmp_name}")
+            } else {
+              let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+              format!("data:{mime};base64,{b64}")
+            }
+          } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            format!("data:{mime};base64,{b64}")
+          };
+          if !state.media.iter().any(|existing| existing.url == media_url) {
             state.media.push(GroupMediaAttachment {
               kind: final_kind,
-              url: data_url,
+              url: media_url,
               mime_type: Some(mime),
               name: cand.name.or_else(|| {
                 path
@@ -4335,7 +4390,7 @@ async fn resolve_muse_media_candidates(
               }),
               local_path: None,
               text_preview: None,
-              size_bytes: Some(bytes.len() as u64),
+              size_bytes: Some(byte_len),
               sync_blob_sha256: None,
             });
           }
@@ -5323,9 +5378,58 @@ async fn finalize_muse_reply_media(
   state.reply_text = apply_muse_widget_replacements(&state.reply_text, &state.widgets, true);
 }
 
+fn cleanup_muse_temp_media(media: &[GroupMediaAttachment]) {
+  let temp_dir = std::env::temp_dir();
+  for item in media {
+    if let Some(raw_name) = item.url.trim().strip_prefix("muse-temp://") {
+      if raw_name.starts_with("diehao-muse-media-")
+        && !raw_name.contains('/')
+        && !raw_name.contains('\\')
+        && !raw_name.contains(':')
+        && !raw_name.contains("..")
+      {
+        let _ = std::fs::remove_file(temp_dir.join(raw_name));
+      }
+    }
+  }
+}
+
+struct MuseTempMediaVec(Vec<GroupMediaAttachment>);
+
+impl MuseTempMediaVec {
+  fn new() -> Self {
+    Self(Vec::new())
+  }
+
+  fn take(&mut self) -> Vec<GroupMediaAttachment> {
+    std::mem::take(&mut self.0)
+  }
+}
+
+impl std::ops::Deref for MuseTempMediaVec {
+  type Target = Vec<GroupMediaAttachment>;
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl std::ops::DerefMut for MuseTempMediaVec {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl Drop for MuseTempMediaVec {
+  fn drop(&mut self) {
+    if !self.0.is_empty() {
+      cleanup_muse_temp_media(&self.0);
+    }
+  }
+}
+
 struct MuseStreamState {
   reply_text: String,
-  media: Vec<GroupMediaAttachment>,
+  media: MuseTempMediaVec,
   seen_media_keys: HashSet<String>,
   captured_candidates: Vec<MuseMediaCandidate>,
   widgets: HashMap<String, MuseWidgetReplacement>,
@@ -6804,7 +6908,7 @@ async fn stream_muse_reply_core_ext(
     };
   let mut state = MuseStreamState {
     reply_text: String::new(),
-    media: Vec::new(),
+    media: MuseTempMediaVec::new(),
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
     widgets: HashMap::new(),
@@ -6943,8 +7047,8 @@ async fn stream_muse_reply_core_ext(
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
+              text: state.reply_text.clone(),
+              media: state.media.take(),
               thread_url: None,
             }),
             state.captured_candidates,
@@ -7153,8 +7257,8 @@ async fn stream_muse_reply_core_ext(
             finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
             return (
               ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text,
-                media: state.media,
+                text: state.reply_text.clone(),
+                media: state.media.take(),
                 thread_url: None,
               }),
               state.captured_candidates,
@@ -7215,8 +7319,8 @@ async fn stream_muse_reply_core_ext(
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
+              text: state.reply_text.clone(),
+              media: state.media.take(),
               thread_url: None,
             }),
             state.captured_candidates,
@@ -7261,7 +7365,7 @@ async fn stream_muse_reply_core_ext(
               return (
                 ProtocolOutcome::Ok(ProtocolReply {
                   text: state.reply_text,
-                  media: state.media,
+                  media: state.media.take(),
                   thread_url: None,
                 }),
                 state.captured_candidates,
@@ -7660,8 +7764,8 @@ async fn stream_muse_reply_core_ext(
     );
     (
       ProtocolOutcome::Ok(ProtocolReply {
-        text: state.reply_text,
-        media: state.media,
+        text: state.reply_text.clone(),
+        media: state.media.take(),
         thread_url: None,
       }),
       state.captured_candidates,
@@ -8720,7 +8824,7 @@ pub async fn sync_session_reply_or_approval(
   }
   let mut state = MuseStreamState {
     reply_text: text,
-    media: Vec::new(),
+    media: MuseTempMediaVec::new(),
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
     widgets: HashMap::new(),
@@ -8764,8 +8868,8 @@ pub async fn sync_session_reply_or_approval(
   }
   finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
   ProtocolOutcome::Ok(ProtocolReply {
-    text: state.reply_text,
-    media: state.media,
+    text: state.reply_text.clone(),
+    media: state.media.take(),
     thread_url: clean_sid.map(format_muse_session_thread_url),
   })
 }
@@ -8920,7 +9024,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
 
     let mut state = MuseStreamState {
       reply_text: raw_text,
-      media: Vec::new(),
+      media: MuseTempMediaVec::new(),
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
@@ -8977,10 +9081,15 @@ pub(crate) async fn run_muse_session_followup_watcher(
       let still_expecting_video = muse_text_mentions_media_kind(&final_text) == Some("video")
         && muse_text_promises_async_media(&final_text)
         && !has_video;
-      let _ = tx.send(MuseFollowupEvent::Completed {
+      if let Err(send_err) = tx.send(MuseFollowupEvent::Completed {
         text: final_text,
-        media: state.media,
-      });
+        media: state.media.take(),
+      }) {
+        if let MuseFollowupEvent::Completed { media, .. } = send_err.0 {
+          cleanup_muse_temp_media(&media);
+        }
+        break;
+      }
       if got_new_media && !still_expecting_video {
         break;
       }
@@ -10917,7 +11026,7 @@ mod tests {
 
     let mut state = MuseStreamState {
       reply_text: String::new(),
-      media: Vec::new(),
+      media: MuseTempMediaVec::new(),
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
@@ -11015,7 +11124,7 @@ mod tests {
   fn stale_subagent_state_resets_on_new_root_bubble_and_terminal_tool_keeps_settle() {
     let mut state = MuseStreamState {
       reply_text: "正在做，好了发给你。".to_string(),
-      media: Vec::new(),
+      media: MuseTempMediaVec::new(),
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),

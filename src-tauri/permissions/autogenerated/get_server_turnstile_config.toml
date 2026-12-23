@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-server-turnstile-config"
+description = "Enables the get_server_turnstile_config command without any pre-configured scope."
+commands.allow = ["get_server_turnstile_config"]
+
+[[permission]]
+identifier = "deny-get-server-turnstile-config"
+description = "Denies the get_server_turnstile_config command without any pre-configured scope."
+commands.deny = ["get_server_turnstile_config"]

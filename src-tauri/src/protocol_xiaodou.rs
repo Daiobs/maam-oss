@@ -739,18 +739,90 @@ fn first_nonempty_str<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]
   None
 }
 
+fn decode_possible_base64_http_url(raw: &str) -> Option<String> {
+  use base64::Engine as _;
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("data:") {
+    return Some(trimmed.to_string());
+  }
+  if trimmed.len() < 12
+    || !trimmed
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+  {
+    return None;
+  }
+  let normalized = trimmed.replace('-', "+").replace('_', "/");
+  let pad = (4 - (normalized.len() % 4)) % 4;
+  let padded = format!("{normalized}{}", "=".repeat(pad));
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(padded.as_bytes())
+    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed.as_bytes()))
+    .ok()?;
+  let decoded = String::from_utf8(bytes).ok()?;
+  let dec_trimmed = decoded.trim();
+  let dec_low = dec_trimmed.to_ascii_lowercase();
+  if (dec_low.starts_with("https://") || dec_low.starts_with("http://"))
+    && !dec_trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+  {
+    Some(dec_trimmed.to_string())
+  } else {
+    None
+  }
+}
+
+fn first_url_from_container(val: &Value) -> Option<String> {
+  match val {
+    Value::String(s) => decode_possible_base64_http_url(s),
+    Value::Array(arr) => arr.iter().find_map(first_url_from_container),
+    Value::Object(obj) => {
+      for k in [
+        "main_url",
+        "url",
+        "origin_url",
+        "raw_url",
+        "play_url",
+        "video_url",
+        "backup_url",
+        "backup_url_1",
+      ] {
+        if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+          if let Some(u) = decode_possible_base64_http_url(s) {
+            return Some(u);
+          }
+        }
+      }
+      if let Some(list) = obj.get("url_list").and_then(|v| v.as_array()) {
+        for item in list {
+          if let Some(s) = item.as_str() {
+            if let Some(u) = decode_possible_base64_http_url(s) {
+              return Some(u);
+            }
+          }
+        }
+      }
+      None
+    }
+    _ => None,
+  }
+}
+
 pub(crate) fn collect_xiaodou_media_from_value(
   val: &Value,
   out: &mut Vec<GroupMediaAttachment>,
   depth: u8,
 ) {
-  if depth > 10 || out.len() >= 16 {
+  if depth > 24 || out.len() >= 16 {
     return;
   }
   match val {
     Value::String(s) => {
       let t = s.trim();
-      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 500_000 {
         if let Ok(parsed) = serde_json::from_str::<Value>(t) {
           collect_xiaodou_media_from_value(&parsed, out, depth + 1);
         }
@@ -767,42 +839,75 @@ pub(crate) fn collect_xiaodou_media_from_value(
       let mime = first_nonempty_str(map, &["mime_type", "mimeType", "content_type"])
         .map(ToString::to_string);
 
-      // Video URLs (highest priority over fallback poster images if same object, though both can be extracted carefully)
-      for vkey in ["main_url", "video_url", "play_url", "backup_url"] {
-        if let Some(u) = map.get(vkey).and_then(|v| v.as_str()) {
-          push_unique_xiaodou_media(out, u, "video", mime.clone(), label.clone());
+      let mut picked_video = false;
+      for vkey in [
+        "main_url",
+        "video_url",
+        "play_url",
+        "main_play_url",
+        "mp4_url",
+        "hls_url",
+        "backup_url",
+        "backup_url_1",
+        "backup_play_url",
+      ] {
+        if let Some(raw_u) = map.get(vkey).and_then(|v| v.as_str()) {
+          if let Some(u) = decode_possible_base64_http_url(raw_u) {
+            push_unique_xiaodou_media(out, &u, "video", mime.clone(), label.clone());
+            picked_video = true;
+          }
         }
       }
-
-      // Image URLs (prefer original/raw over preview/thumb when inside same block)
-      let raw_img_url = first_nonempty_str(
-        map,
-        &[
-          "origin_image_url",
-          "origin_url",
-          "raw_url",
-          "image_url",
-        ],
-      );
-      let mut picked_image_ori = false;
-      if let Some(u) = raw_img_url {
-        push_unique_xiaodou_media(out, u, "image", mime.clone(), label.clone());
-        picked_image_ori = true;
-      } else {
-        for subkey in ["image_ori", "image_raw", "image_preview"] {
-          if let Some(sub_url) = map
-            .get(subkey)
-            .and_then(|v| v.get("url"))
-            .and_then(|v| v.as_str())
-          {
-            push_unique_xiaodou_media(out, sub_url, "image", mime.clone(), label.clone());
-            picked_image_ori = subkey != "image_preview";
-            break;
+      for subkey in [
+        "video_ori_raw",
+        "video_ori",
+        "video_raw",
+        "play_info",
+        "play_addr",
+        "play_addr_h264",
+        "play_addr_bytevc1",
+        "download_addr",
+        "video_preview",
+      ] {
+        if let Some(sub_val) = map.get(subkey) {
+          if let Some(sub_url) = first_url_from_container(sub_val) {
+            push_unique_xiaodou_media(out, &sub_url, "video", mime.clone(), label.clone());
+            picked_video = true;
+            if subkey != "video_preview" {
+              break;
+            }
           }
         }
       }
 
-      // Generic file / document URLs
+      let mut picked_image_ori = false;
+      for ikey in [
+        "origin_image_url",
+        "origin_url",
+        "ori_url",
+        "raw_url",
+        "image_url",
+        "large_url",
+        "display_url",
+      ] {
+        if let Some(u) = map.get(ikey).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          push_unique_xiaodou_media(out, u, "image", mime.clone(), label.clone());
+          picked_image_ori = true;
+          break;
+        }
+      }
+      if !picked_image_ori {
+        for subkey in ["image_ori_raw", "image_ori", "image_raw", "image_preview"] {
+          if let Some(sub_val) = map.get(subkey) {
+            if let Some(sub_url) = first_url_from_container(sub_val) {
+              push_unique_xiaodou_media(out, &sub_url, "image", mime.clone(), label.clone());
+              picked_image_ori = subkey != "image_preview";
+              break;
+            }
+          }
+        }
+      }
+
       for fkey in ["download_url", "file_url"] {
         if let Some(u) = map.get(fkey).and_then(|v| v.as_str()) {
           let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
@@ -810,8 +915,16 @@ pub(crate) fn collect_xiaodou_media_from_value(
         }
       }
 
-      // Contextual `url` on explicit media/attachment containers (ignoring user/bot avatars and web citations)
-      if let Some(u) = map.get("url").and_then(|v| v.as_str()) {
+      let fallback_url = map
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+          map
+            .get("url_list")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find_map(|x| x.as_str()))
+        });
+      if let Some(u) = fallback_url {
         let lower_u = u.trim().to_ascii_lowercase();
         let explicit_file_name = first_nonempty_str(map, &["file_name", "filename"]);
         let has_file_meta = explicit_file_name.is_some()
@@ -822,6 +935,7 @@ pub(crate) fn collect_xiaodou_media_from_value(
         if (has_file_meta || kind != "file")
           && !lower_u.contains("avatar")
           && !lower_u.contains("headimg")
+          && !lower_u.contains("/icon")
         {
           push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
         }
@@ -837,6 +951,11 @@ pub(crate) fn collect_xiaodou_media_from_value(
               kl.as_str(),
               "image_preview" | "image_thumb" | "thumb_url" | "preview_url"
             ))
+          || (picked_video
+            && matches!(
+              kl.as_str(),
+              "video_preview" | "cover" | "poster" | "first_frame"
+            ))
         {
           continue;
         }
@@ -844,6 +963,78 @@ pub(crate) fn collect_xiaodou_media_from_value(
       }
     }
     _ => {}
+  }
+}
+
+fn detect_xiaodou_media_creation_hint(val: &Value, depth: u8) -> (bool, bool) {
+  if depth > 8 {
+    return (false, false);
+  }
+  match val {
+    Value::String(s) => {
+      let t = s.trim();
+      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+        if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+          return detect_xiaodou_media_creation_hint(&parsed, depth + 1);
+        }
+      }
+      (false, false)
+    }
+    Value::Array(arr) => {
+      let mut any_m = false;
+      let mut any_v = false;
+      for item in arr {
+        let (m, v) = detect_xiaodou_media_creation_hint(item, depth + 1);
+        any_m |= m;
+        any_v |= v;
+        if any_v {
+          break;
+        }
+      }
+      (any_m, any_v)
+    }
+    Value::Object(map) => {
+      let mut any_m = false;
+      let mut any_v = false;
+      if let Some(bt) = map.get("block_type").and_then(|v| v.as_i64()) {
+        if matches!(bt, 2010 | 2014 | 2074 | 2075 | 2080) {
+          any_m = true;
+          if matches!(bt, 2075 | 2080) {
+            any_v = true;
+          }
+        }
+      }
+      for key in [
+        "creation_block",
+        "image_block",
+        "video_block",
+        "creations",
+        "image_ori",
+        "image_ori_raw",
+        "video_ori",
+        "play_info",
+        "video_info",
+        "video_model",
+        "gen_image",
+        "gen_video",
+      ] {
+        if map.contains_key(key) {
+          any_m = true;
+          if matches!(key, "video_block" | "video_ori" | "play_info" | "video_info" | "video_model" | "gen_video") {
+            any_v = true;
+          }
+        }
+      }
+      for key in ["patch_op", "patch_value", "message", "content_block", "content"] {
+        if let Some(child) = map.get(key) {
+          let (m, v) = detect_xiaodou_media_creation_hint(child, depth + 1);
+          any_m |= m;
+          any_v |= v;
+        }
+      }
+      (any_m, any_v)
+    }
+    _ => (false, false),
   }
 }
 
@@ -855,6 +1046,8 @@ pub struct XiaodouSseAccumulator {
   blocks: HashMap<String, XiaodouAccBlock>,
   full_text: String,
   pub media: Vec<GroupMediaAttachment>,
+  pub saw_media_creation: bool,
+  pub saw_video_creation: bool,
   pub finished: bool,
   pub error_code: Option<i64>,
   pub error_msg: Option<String>,
@@ -865,7 +1058,35 @@ impl XiaodouSseAccumulator {
     Self::default()
   }
 
-  fn upsert_block_text(&mut self, block_id: &str, text: &str, overwrite: bool) {
+  fn drop_synthetic_fallback_buckets(&mut self, block_id: &str) {
+    if block_id != "message" && block_id != "root_blocks" {
+      self.blocks.remove("message");
+      self.blocks.remove("root_blocks");
+      self.block_order.retain(|id| id != "message" && id != "root_blocks");
+    }
+  }
+
+  fn resolve_fallback_block_id(&self, raw_id: &str) -> String {
+    let trimmed = raw_id.trim();
+    if !trimmed.is_empty() {
+      return trimmed.to_string();
+    }
+    self
+      .block_order
+      .iter()
+      .rev()
+      .find(|id| id.as_str() != "message" && id.as_str() != "root_blocks")
+      .cloned()
+      .unwrap_or_else(|| "__default__".to_string())
+  }
+
+  fn upsert_block_text(
+    &mut self,
+    block_id: &str,
+    text: &str,
+    overwrite: bool,
+    allow_prefix_replace: bool,
+  ) {
     if text.is_empty() {
       return;
     }
@@ -874,20 +1095,32 @@ impl XiaodouSseAccumulator {
     } else {
       block_id.trim().to_string()
     };
+    self.drop_synthetic_fallback_buckets(&key);
     if !self.block_order.contains(&key) {
       self.block_order.push(key.clone());
     }
     let entry = self.blocks.entry(key).or_default();
     if overwrite || entry.content.is_empty() {
       entry.content = text.to_string();
-    } else if text.starts_with(entry.content.as_str()) && text.len() >= entry.content.len() {
+    } else if allow_prefix_replace
+      && entry.content.chars().count() >= 2
+      && text.starts_with(entry.content.as_str())
+      && text.len() >= entry.content.len()
+    {
       entry.content = text.to_string();
     } else {
       entry.content.push_str(text);
     }
   }
 
-  fn upsert_code_block(&mut self, block_id: &str, lang: &str, code: &str, overwrite: bool) {
+  fn upsert_code_block(
+    &mut self,
+    block_id: &str,
+    lang: &str,
+    code: &str,
+    overwrite: bool,
+    allow_prefix_replace: bool,
+  ) {
     if code.is_empty() && lang.trim().is_empty() {
       return;
     }
@@ -896,6 +1129,7 @@ impl XiaodouSseAccumulator {
     } else {
       block_id.trim().to_string()
     };
+    self.drop_synthetic_fallback_buckets(&key);
     if !self.block_order.contains(&key) {
       self.block_order.push(key.clone());
     }
@@ -909,10 +1143,62 @@ impl XiaodouSseAccumulator {
     }
     if overwrite || entry.content.is_empty() {
       entry.content = code.to_string();
-    } else if code.starts_with(entry.content.as_str()) && code.len() >= entry.content.len() {
+    } else if allow_prefix_replace
+      && entry.content.chars().count() >= 2
+      && code.starts_with(entry.content.as_str())
+      && code.len() >= entry.content.len()
+    {
       entry.content = code.to_string();
     } else {
       entry.content.push_str(code);
+    }
+  }
+
+  fn apply_content_blocks(
+    &mut self,
+    blocks: &[Value],
+    overwrite_if_longer: bool,
+    allow_prefix_replace: bool,
+  ) {
+    for (idx, b) in blocks.iter().enumerate() {
+      let bid = b
+        .get("block_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("block_{idx}"));
+      let existing_len = self
+        .blocks
+        .get(&bid)
+        .map(|e| e.content.chars().count())
+        .unwrap_or(0);
+      let b_content = b.get("content").unwrap_or(&Value::Null);
+      if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
+        let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
+        let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        if !overwrite_if_longer || code.chars().count() >= existing_len {
+          self.upsert_code_block(&bid, lang, code, overwrite_if_longer, allow_prefix_replace);
+        }
+      } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
+        if let Ok(j) = serde_json::from_str::<Value>(s) {
+          if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
+            let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
+            if !overwrite_if_longer || code.chars().count() >= existing_len {
+              self.upsert_code_block(&bid, lang, code, overwrite_if_longer, allow_prefix_replace);
+            }
+            continue;
+          }
+        }
+        let btxt = extract_text_from_blocks(std::slice::from_ref(b));
+        if !btxt.is_empty() && (!overwrite_if_longer || btxt.chars().count() >= existing_len) {
+          self.upsert_block_text(&bid, &btxt, overwrite_if_longer, allow_prefix_replace);
+        }
+      } else {
+        let btxt = extract_text_from_blocks(std::slice::from_ref(b));
+        if !btxt.is_empty() && (!overwrite_if_longer || btxt.chars().count() >= existing_len) {
+          self.upsert_block_text(&bid, &btxt, overwrite_if_longer, allow_prefix_replace);
+        }
+      }
     }
   }
 
@@ -1026,6 +1312,9 @@ impl XiaodouSseAccumulator {
       if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2)
         || user_type.is_none()
       {
+        let (hm, hv) = detect_xiaodou_media_creation_hint(msg_obj, 0);
+        self.saw_media_creation |= hm;
+        self.saw_video_creation |= hv;
         collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
         let txt = extract_text_from_message_obj(msg_obj);
         if !txt.trim().is_empty()
@@ -1034,107 +1323,45 @@ impl XiaodouSseAccumulator {
           self.full_text = txt;
         }
         if let Some(blocks) = msg_obj.get("content_block").and_then(|v| v.as_array()) {
-          for (idx, b) in blocks.iter().enumerate() {
-            let bid = b
-              .get("block_id")
-              .and_then(|v| v.as_str())
-              .filter(|s| !s.is_empty())
-              .map(ToString::to_string)
-              .unwrap_or_else(|| format!("block_{idx}"));
-            let existing_len = self
-              .blocks
-              .get(&bid)
-              .map(|e| e.content.chars().count())
-              .unwrap_or(0);
-            let b_content = b.get("content").unwrap_or(&Value::Null);
-            if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
-              let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
-              let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-              if code.chars().count() >= existing_len {
-                self.upsert_code_block(&bid, lang, code, true);
-              }
-            } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
-              if let Ok(j) = serde_json::from_str::<Value>(s) {
-                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
-                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                  if code.chars().count() >= existing_len {
-                    self.upsert_code_block(&bid, lang, code, true);
-                  }
-                  continue;
-                }
-              }
-              let btxt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !btxt.is_empty() && btxt.chars().count() >= existing_len {
-                self.upsert_block_text(&bid, &btxt, true);
-              }
-            } else {
-              let btxt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !btxt.is_empty() && btxt.chars().count() >= existing_len {
-                self.upsert_block_text(&bid, &btxt, true);
-              }
-            }
-          }
+          self.apply_content_blocks(blocks, true, true);
         }
       }
       return self.combined_text() != before;
     }
 
+    let (hm, hv) = detect_xiaodou_media_creation_hint(&val, 0);
+    self.saw_media_creation |= hm;
+    self.saw_video_creation |= hv;
     collect_xiaodou_media_from_value(&val, &mut self.media, 0);
 
+    let mut handled_patch = false;
     if let Some(patches) = val.get("patch_op").and_then(|v| v.as_array()) {
       for p in patches {
-        let _patch_type = p.get("patch_type").and_then(|v| v.as_i64()).unwrap_or(0);
+        handled_patch = true;
+        let patch_type = p.get("patch_type").and_then(|v| v.as_i64()).unwrap_or(0);
         let overwrite = false;
+        let allow_prefix_replace = patch_type != 1;
         let pv = p.get("patch_value").unwrap_or(&Value::Null);
-        let top_block_id = p
-          .get("patch_object")
-          .and_then(|v| v.as_str())
-          .unwrap_or("");
+        let top_block_id = self.resolve_fallback_block_id(
+          p.get("patch_object")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        );
 
         if let Some(blocks) = pv.get("content_block").and_then(|v| v.as_array()) {
-          for (idx, b) in blocks.iter().enumerate() {
-            let bid = b
-              .get("block_id")
-              .and_then(|v| v.as_str())
-              .filter(|s| !s.is_empty())
-              .map(ToString::to_string)
-              .unwrap_or_else(|| format!("block_{idx}"));
-            let b_content = b.get("content").unwrap_or(&Value::Null);
-            if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
-              let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
-              let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-              self.upsert_code_block(&bid, lang, code, overwrite);
-            } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
-              if let Ok(j) = serde_json::from_str::<Value>(s) {
-                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
-                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                  self.upsert_code_block(&bid, lang, code, overwrite);
-                  continue;
-                }
-              }
-              let txt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !txt.is_empty() {
-                self.upsert_block_text(&bid, &txt, overwrite);
-              }
-            } else {
-              let txt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !txt.is_empty() {
-                self.upsert_block_text(&bid, &txt, overwrite);
-              }
-            }
-          }
+          self.apply_content_blocks(blocks, overwrite, allow_prefix_replace);
         }
         if let Some(txt) = pv
           .get("text_block")
           .and_then(|t| t.get("text"))
           .and_then(|v| v.as_str())
         {
-          self.upsert_block_text(top_block_id, txt, overwrite);
+          self.upsert_block_text(&top_block_id, txt, overwrite, allow_prefix_replace);
         }
         if let Some(cb) = pv.get("code_block") {
           let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
           let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-          self.upsert_code_block(top_block_id, lang, code, overwrite);
+          self.upsert_code_block(&top_block_id, lang, code, overwrite, allow_prefix_replace);
         }
         if let Some(content_val) = pv.get("content") {
           if let Some(s) = content_val.as_str() {
@@ -1142,48 +1369,68 @@ impl XiaodouSseAccumulator {
               if let Ok(j) = serde_json::from_str::<Value>(s) {
                 if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
                   let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                  self.upsert_code_block(top_block_id, lang, code, overwrite);
+                  self.upsert_code_block(&top_block_id, lang, code, overwrite, allow_prefix_replace);
                 } else if let Some(t) = j.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-                  self.upsert_block_text(top_block_id, t, overwrite);
+                  self.upsert_block_text(&top_block_id, t, overwrite, allow_prefix_replace);
                 }
               }
             } else if !s.is_empty() {
-              self.upsert_block_text(top_block_id, s, overwrite);
+              self.upsert_block_text(&top_block_id, s, overwrite, allow_prefix_replace);
             }
           } else if let Some(cb) = content_val.get("code_block") {
             let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
             let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            self.upsert_code_block(top_block_id, lang, code, overwrite);
+            self.upsert_code_block(&top_block_id, lang, code, overwrite, allow_prefix_replace);
           } else if let Some(t) = content_val
             .get("text_block")
             .and_then(|tb| tb.get("text"))
             .and_then(|v| v.as_str())
           {
-            self.upsert_block_text(top_block_id, t, overwrite);
+            self.upsert_block_text(&top_block_id, t, overwrite, allow_prefix_replace);
           } else if let Some(t) = content_val.get("content").and_then(|v| v.as_str()) {
-            self.upsert_block_text(top_block_id, t, overwrite);
+            self.upsert_block_text(&top_block_id, t, overwrite, allow_prefix_replace);
           }
         }
       }
     }
 
-    if let Some(msg_obj) = val.get("message") {
-      if msg_obj.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
-        let txt = extract_text_from_message_obj(msg_obj);
-        if !txt.trim().is_empty() {
-          self.upsert_block_text("message", &txt, false);
+    if !handled_patch {
+      if let Some(msg_obj) = val.get("message") {
+        if msg_obj.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
+          if let Some(blocks) = msg_obj.get("content_block").and_then(|v| v.as_array()) {
+            self.apply_content_blocks(blocks, true, true);
+          } else if self.blocks.is_empty() {
+            let txt = extract_text_from_message_obj(msg_obj);
+            if !txt.trim().is_empty() {
+              self.upsert_block_text("message", &txt, false, true);
+            }
+          }
         }
       }
-    }
 
-    if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
-      let txt = extract_text_from_blocks(blocks);
-      if !txt.is_empty() {
-        self.upsert_block_text("root_blocks", &txt, false);
+      if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
+        self.apply_content_blocks(blocks, false, false);
       }
     }
 
     self.combined_text() != before
+  }
+}
+
+fn merge_distinct_text_segment(target: &mut String, segment: &str) {
+  let clean = segment.trim();
+  if clean.is_empty() {
+    return;
+  }
+  if target.is_empty() {
+    *target = clean.to_string();
+  } else if target.contains(clean) {
+    return;
+  } else if clean.contains(target.as_str()) {
+    *target = clean.to_string();
+  } else {
+    target.push_str("\n\n");
+    target.push_str(clean);
   }
 }
 
@@ -1193,6 +1440,8 @@ fn find_assistant_reply_in_recent(
   target_conv_id: Option<&str>,
   started_sec: i64,
 ) -> Option<(String, Vec<GroupMediaAttachment>)> {
+  let mut merged_text = String::new();
+  let mut all_media: Vec<GroupMediaAttachment> = Vec::new();
   for msg in messages {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
@@ -1213,14 +1462,120 @@ fn find_assistant_reply_in_recent(
     let matches_time = create_time >= started_sec.saturating_sub(2);
     if matches_qid || matches_time {
       let txt = extract_text_from_message_obj(msg);
-      let mut recent_media = Vec::new();
-      collect_xiaodou_media_from_value(msg, &mut recent_media, 0);
-      if !txt.trim().is_empty() || !recent_media.is_empty() {
-        return Some((txt.trim().to_string(), recent_media));
+      merge_distinct_text_segment(&mut merged_text, &txt);
+      collect_xiaodou_media_from_value(msg, &mut all_media, 0);
+      for item in extract_markdown_media(&txt) {
+        if !all_media.iter().any(|m| m.url == item.url) {
+          all_media.push(item);
+        }
       }
     }
   }
-  None
+  if !merged_text.trim().is_empty() || !all_media.is_empty() {
+    Some((merged_text.trim().to_string(), all_media))
+  } else {
+    None
+  }
+}
+
+pub async fn fetch_latest_reply_for_thread(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  thread_url: Option<&str>,
+) -> ProtocolOutcome<ProtocolReply> {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let snap = match pull_recent_conv(&client, proxy_url, cookie_header, 16).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
+    ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
+    }
+  };
+  let target_cid = thread_url.and_then(parse_xiaodou_conv_id_from_thread_url);
+  let candidates: Vec<&Value> = snap
+    .messages
+    .iter()
+    .filter(|m| m.get("user_type").and_then(|v| v.as_i64()) == Some(2))
+    .filter(|m| {
+      if let Some(ref cid) = target_cid {
+        let mc = m
+          .get("conversation_id")
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .unwrap_or("");
+        mc.is_empty() || mc == cid
+      } else {
+        true
+      }
+    })
+    .collect();
+  let Some(newest) = candidates
+    .iter()
+    .copied()
+    .max_by_key(|m| m.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0))
+  else {
+    return ProtocolOutcome::FallbackWebView("未在小豆会话中找到可同步的回复".to_string());
+  };
+  let newest_rid = newest
+    .get("reply_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  let newest_ts = newest
+    .get("create_time")
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0);
+  let mut merged_text = String::new();
+  let mut all_media: Vec<GroupMediaAttachment> = Vec::new();
+  for m in candidates {
+    let rid = m.get("reply_id").and_then(|v| v.as_str()).map(str::trim);
+    let ts = m.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
+    let same_turn = match newest_rid {
+      Some(nr) => rid == Some(nr) || (newest_ts > 0 && ts >= newest_ts.saturating_sub(15)),
+      None => newest_ts == 0 || ts >= newest_ts.saturating_sub(15),
+    };
+    if !same_turn {
+      continue;
+    }
+    let txt = extract_text_from_message_obj(m);
+    merge_distinct_text_segment(&mut merged_text, &txt);
+    collect_xiaodou_media_from_value(m, &mut all_media, 0);
+    for item in extract_markdown_media(&txt) {
+      if !all_media.iter().any(|existing| existing.url == item.url) {
+        all_media.push(item);
+      }
+    }
+  }
+  if merged_text.trim().is_empty() && all_media.is_empty() {
+    return ProtocolOutcome::FallbackWebView("小豆最新回复暂无可同步内容".to_string());
+  }
+  let conv_id = target_cid
+    .or_else(|| {
+      newest
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    })
+    .unwrap_or(snap.conversation_id);
+  let resolved_thread = if conv_id.is_empty() {
+    None
+  } else {
+    Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{conv_id}"))
+  };
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: merged_text.trim().to_string(),
+    media: all_media,
+    thread_url: resolved_thread,
+  })
 }
 
 pub fn parse_xiaodou_conv_id_from_thread_url(raw: &str) -> Option<String> {
@@ -1558,15 +1913,41 @@ pub async fn send_and_stream_reply_in_channel(
       if c.is_empty() { None } else { Some(c) }
     })
     .map(ToString::to_string);
-  if (final_text.is_empty() && collected_media.is_empty()) || stream_errored || !acc.finished {
+  let text_hints_media = collected_media.is_empty()
+    && final_text.chars().count() <= 160
+    && (final_text.contains("正在生成")
+      || final_text.contains("正在为你生成")
+      || final_text.contains("正在为您生成")
+      || final_text.contains("绘制中")
+      || final_text.contains("生成中"));
+  let needs_media_poll =
+    collected_media.is_empty() && (acc.saw_media_creation || text_hints_media);
+  let is_video_wait = acc.saw_video_creation || final_text.contains("视频");
+  if (final_text.is_empty() && collected_media.is_empty())
+    || stream_errored
+    || !acc.finished
+    || needs_media_poll
+  {
     if stream_errored {
       if let Ok(fresh) = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 120) {
         client = fresh;
       }
     }
-    for _ in 0..6 {
-      tokio::time::sleep(Duration::from_millis(1500)).await;
-      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 10).await {
+    let (max_attempts, poll_ms) = if needs_media_poll && is_video_wait {
+      (24usize, 2500u64)
+    } else if needs_media_poll {
+      (12usize, 2000u64)
+    } else {
+      (6usize, 1500u64)
+    };
+    let mut stale_polls = 0usize;
+    for _ in 0..max_attempts {
+      tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+      let prev_text_len = final_text.chars().count();
+      let prev_media_len = collected_media.len();
+      if let ProtocolOutcome::Ok(snap) =
+        pull_recent_conv(&client, proxy_url, cookie_header, 12).await
+      {
         if let Some((found_txt, found_media)) = find_assistant_reply_in_recent(
           &snap.messages,
           acc.question_id.as_deref(),
@@ -1581,11 +1962,26 @@ pub async fn send_and_stream_reply_in_channel(
               collected_media.push(item);
             }
           }
-          break;
+          let done = if needs_media_poll {
+            !collected_media.is_empty()
+          } else {
+            !final_text.is_empty() || !collected_media.is_empty()
+          };
+          if done {
+            break;
+          }
         }
       }
+      if final_text.chars().count() == prev_text_len && collected_media.len() == prev_media_len {
+        stale_polls += 1;
+        if acc.finished && !acc.saw_media_creation && stale_polls >= 4 {
+          break;
+        }
+      } else {
+        stale_polls = 0;
+      }
     }
-  } else if acc.full_text.trim().is_empty() && !final_text.is_empty() {
+  } else if acc.full_text.trim().is_empty() && !final_text.is_empty() && collected_media.is_empty() {
     if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 6).await {
       if let Some((found_txt, found_media)) = find_assistant_reply_in_recent(
         &snap.messages,

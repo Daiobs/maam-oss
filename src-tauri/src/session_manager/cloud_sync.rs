@@ -121,6 +121,8 @@ impl SessionManager {
           if !effective_include_proxy {
             cloned.proxy_url = None;
             cloned.proxy_via_relay = false;
+            cloned.proxy_relay_url = None;
+            cloned.proxy_skip_system_proxy = false;
             cloned.proxy_pool_id = None;
             cloned.proxy_pool_node_id = None;
             cloned.proxy_session_nonce = None;
@@ -202,6 +204,24 @@ impl SessionManager {
       };
       if include_history {
         locked.storage.include_history(&mut group_chats, &mut cue_direct_chats)?;
+        let strip_heavy_inline_media = |messages: &mut [GroupChatMessage]| {
+          for msg in messages.iter_mut() {
+            for m in msg.media.iter_mut() {
+              if m.url.trim_start().starts_with("data:") && m.url.len() > 64 * 1024 {
+                m.url.clear();
+              }
+            }
+          }
+        };
+        for grp in group_chats.iter_mut() {
+          strip_heavy_inline_media(&mut grp.messages);
+        }
+        for dc in cue_direct_chats.iter_mut() {
+          strip_heavy_inline_media(&mut dc.messages);
+          for topic in dc.archived_topics.iter_mut() {
+            strip_heavy_inline_media(&mut topic.messages);
+          }
+        }
       }
       let app_config = if include_full_config {
         let s = &locked.store.settings;
@@ -787,6 +807,8 @@ impl SessionManager {
             let prev_proxy_state = (
               existing.proxy_url.clone(),
               existing.proxy_via_relay,
+              existing.proxy_relay_url.clone(),
+              existing.proxy_skip_system_proxy,
               existing.proxy_pool_id.clone(),
               existing.proxy_pool_node_id.clone(),
             );
@@ -795,9 +817,21 @@ impl SessionManager {
               existing.proxy_pool_node_id = pool_node_id_valid;
               existing.proxy_url = None;
               existing.proxy_via_relay = false;
+              existing.proxy_relay_url = None;
+              existing.proxy_skip_system_proxy = false;
             } else if proxy_valid.is_some() {
               existing.proxy_url = proxy_valid;
               existing.proxy_via_relay = incoming.proxy_via_relay;
+              existing.proxy_relay_url = if existing.proxy_via_relay {
+                incoming
+                  .proxy_relay_url
+                  .as_deref()
+                  .and_then(|r| crate::singbox_sidecar::normalize_manual_relay_input(r).ok())
+              } else {
+                None
+              };
+              existing.proxy_skip_system_proxy =
+                incoming.proxy_skip_system_proxy && !existing.proxy_via_relay;
               existing.proxy_pool_id = None;
               existing.proxy_pool_node_id = None;
             }
@@ -807,6 +841,8 @@ impl SessionManager {
             let next_proxy_state = (
               existing.proxy_url.clone(),
               existing.proxy_via_relay,
+              existing.proxy_relay_url.clone(),
+              existing.proxy_skip_system_proxy,
               existing.proxy_pool_id.clone(),
               existing.proxy_pool_node_id.clone(),
             );
@@ -857,6 +893,8 @@ impl SessionManager {
               rec.proxy_pool_node_id = pool_node_id_valid;
               rec.proxy_url = None;
               rec.proxy_via_relay = false;
+              rec.proxy_relay_url = None;
+              rec.proxy_skip_system_proxy = false;
               proxy_changed_keys.push(AccountKey {
                 provider_id: rec.provider_id.clone(),
                 uuid: rec.uuid.clone(),
@@ -864,6 +902,16 @@ impl SessionManager {
             } else {
               rec.proxy_url = proxy_valid;
               rec.proxy_via_relay = rec.proxy_via_relay && rec.proxy_url.is_some();
+              rec.proxy_relay_url = if rec.proxy_via_relay {
+                rec
+                  .proxy_relay_url
+                  .as_deref()
+                  .and_then(|r| crate::singbox_sidecar::normalize_manual_relay_input(r).ok())
+              } else {
+                None
+              };
+              rec.proxy_skip_system_proxy =
+                rec.proxy_skip_system_proxy && rec.proxy_url.is_some() && !rec.proxy_via_relay;
               rec.proxy_pool_id = None;
               rec.proxy_pool_node_id = None;
               if rec.proxy_url.is_some() {
@@ -876,6 +924,8 @@ impl SessionManager {
           } else {
             rec.proxy_url = None;
             rec.proxy_via_relay = false;
+            rec.proxy_relay_url = None;
+            rec.proxy_skip_system_proxy = false;
             rec.proxy_pool_id = None;
             rec.proxy_pool_node_id = None;
             rec.proxy_session_nonce = None;
@@ -4455,6 +4505,7 @@ impl SessionManager {
     username: String,
     password: String,
     invite_code: Option<String>,
+    turnstile_token: Option<String>,
     sync_passphrase: String,
     is_register: bool,
     sync_realtime_enabled: bool,
@@ -4482,6 +4533,7 @@ impl SessionManager {
       &username,
       &password,
       invite_code.as_deref(),
+      turnstile_token.as_deref(),
       Some(&local_dev_id),
       is_register,
     )
@@ -4711,6 +4763,7 @@ impl SessionManager {
     username: String,
     password: String,
     invite_code: Option<String>,
+    turnstile_token: Option<String>,
     is_register: bool,
   ) -> Result<ManagerSnapshot, String> {
     let (resolved_url, initial_dev_id) = {
@@ -4753,6 +4806,7 @@ impl SessionManager {
       &username,
       &password,
       invite_code.as_deref(),
+      turnstile_token.as_deref(),
       Some(&local_dev_id),
       is_register,
     )
@@ -5022,9 +5076,43 @@ impl SessionManager {
     crate::welfare::join_lottery(&url, &token, round_id).await
   }
 
-  pub async fn send_account_email_code(&self, email: String) -> Result<String, String> {
+  pub async fn get_server_turnstile_config(
+    &self,
+    server_url: Option<String>,
+  ) -> Result<crate::welfare::TurnstilePublicConfig, String> {
+    let explicit = server_url
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    let url = if let Some(u) = explicit {
+      u
+    } else if let Ok((u, _, _)) = self.resolve_logged_account_credentials().await {
+      u
+    } else {
+      let locked = self.inner.lock().await;
+      crate::self_hosted_sync::official_server_url()
+        .or_else(|| {
+          let u = locked.store.cloud_account.server_url.trim();
+          (!u.is_empty()).then(|| u.to_string())
+        })
+        .or_else(|| {
+          let w = &locked.store.settings.webdav;
+          (w.provider == CloudSyncProvider::SelfHosted && !w.url.trim().is_empty())
+            .then(|| w.url.trim().to_string())
+        })
+        .ok_or_else(|| "未配置服务器地址".to_string())?
+    };
+    crate::welfare::fetch_server_turnstile_config(&url).await
+  }
+
+  pub async fn send_account_email_code(
+    &self,
+    email: String,
+    turnstile_token: Option<String>,
+  ) -> Result<String, String> {
     let (url, token, _) = self.resolve_logged_account_credentials().await?;
-    crate::welfare::send_account_email_code(&url, &token, &email).await
+    crate::welfare::send_account_email_code(&url, &token, &email, turnstile_token.as_deref()).await
   }
 
   pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {

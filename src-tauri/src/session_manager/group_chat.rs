@@ -1928,7 +1928,7 @@ impl SessionManager {
             locked.store.group_chats[g_idx]
               .messages
               .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
+              .any(|m| m.id == *rid && (!m.content.trim().is_empty() || !m.media.is_empty()))
           })
           .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
@@ -2443,10 +2443,10 @@ impl SessionManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| m.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or("attachment")
-            .to_string();
-          if !media_names.contains(&label) {
-            media_names.push(label);
+            .unwrap_or("attachment");
+          let tagged = format!("{label} ({})", m.kind);
+          if !media_names.contains(&tagged) {
+            media_names.push(tagged);
           }
         }
       }
@@ -3013,7 +3013,7 @@ impl SessionManager {
         .and_then(|group| {
           let message = group.messages.iter().find(|m| m.id == msg_id && m.role == "assistant")?;
           let member_key = message.sender.clone()?;
-          if !member_key.provider_id.is_muse() {
+          if !member_key.provider_id.is_muse() && !member_key.provider_id.is_xiaodou() {
             return None;
           }
           let previous_status = message.status;
@@ -3060,23 +3060,44 @@ impl SessionManager {
         .try_lock()
         .map_err(|_| "该成员正在处理其他任务，请稍后再同步".to_string())?;
       let base_key = base_account_key(&member_key);
-      let cookie_header = self
-        .read_protocol_cookie_header_for_key(app, &base_key)
-        .await
-        .unwrap_or_default();
+      let is_xiaodou = member_key.provider_id.is_xiaodou();
+      let cookie_header = if is_xiaodou {
+        self
+          .read_xiaodou_cookie_header_for_key(app, &base_key)
+          .await
+          .unwrap_or_default()
+      } else {
+        self
+          .read_protocol_cookie_header_for_key(app, &base_key)
+          .await
+          .unwrap_or_default()
+      };
       if cookie_header.trim().is_empty() {
-        return Err("未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string());
+        return Err(if is_xiaodou {
+          "未读取到小豆登录 Cookie，请先检查账号登录状态".to_string()
+        } else {
+          "未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string()
+        });
       }
-      let session_id = bound_url
-        .as_deref()
-        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-      match crate::protocol_muse::sync_session_reply_or_approval(
-        proxy_url.as_ref(),
-        &cookie_header,
-        session_id.as_deref(),
-      )
-      .await
-      {
+      let outcome = if is_xiaodou {
+        crate::protocol_xiaodou::fetch_latest_reply_for_thread(
+          proxy_url.as_ref(),
+          &cookie_header,
+          bound_url.as_deref(),
+        )
+        .await
+      } else {
+        let session_id = bound_url
+          .as_deref()
+          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
+        crate::protocol_muse::sync_session_reply_or_approval(
+          proxy_url.as_ref(),
+          &cookie_header,
+          session_id.as_deref(),
+        )
+        .await
+      };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::NeedsApproval {
           thread_url,
           approval,
@@ -4223,7 +4244,7 @@ impl SessionManager {
       .and_then(|um| um.reply_to_id.as_deref())
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
     let quoted_block = quoted_msg_opt.and_then(|qm| {
-      let text = if qm.role == "user" {
+      let mut text_opt = if qm.role == "user" {
         let stripped = Self::strip_routing_mentions(&qm.content, &member_pairs);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
@@ -4233,7 +4254,29 @@ impl SessionManager {
         }
       } else {
         Self::sanitize_history_assistant_text_with_limit(&qm.content, 2000)
-      }?;
+      };
+      if !qm.media.is_empty() {
+        let media_summary = qm
+          .media
+          .iter()
+          .map(|m| {
+            let lbl = m
+              .name
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .unwrap_or("attachment");
+            format!("{lbl} ({})", m.kind)
+          })
+          .collect::<Vec<_>>()
+          .join(", ");
+        let media_note = format!("[附带媒体: {media_summary}]");
+        text_opt = Some(match text_opt {
+          Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+          _ => media_note,
+        });
+      }
+      let text = text_opt?;
       let speaker = if qm.role == "user" {
         "用户".to_string()
       } else {
@@ -4290,10 +4333,32 @@ impl SessionManager {
               && m.id != msg_id
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
-              && !m.content.trim().is_empty()
+              && (!m.content.trim().is_empty() || !m.media.is_empty())
           })
         {
-          if let Some(full_text) = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000) {
+          let mut block_text = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000);
+          if !latest.media.is_empty() {
+            let media_summary = latest
+              .media
+              .iter()
+              .map(|m| {
+                let lbl = m
+                  .name
+                  .as_deref()
+                  .map(str::trim)
+                  .filter(|s| !s.is_empty())
+                  .unwrap_or("attachment");
+                format!("{lbl} ({})", m.kind)
+              })
+              .collect::<Vec<_>>()
+              .join(", ");
+            let media_note = format!("[产出媒体: {media_summary}]");
+            block_text = Some(match block_text {
+              Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+              _ => media_note,
+            });
+          }
+          if let Some(full_text) = block_text {
             seen_speakers.insert(base_mk);
             mentioned_msg_ids.insert(latest.id.clone());
             mentioned_blocks.push(if is_hark {

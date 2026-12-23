@@ -598,13 +598,26 @@ FunctionEnd
 
 Section WebView2
   ; Check if Webview2 is already installed and skip this section
+  StrCpy $4 ""
   ${If} ${RunningX64}
     ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    ${If} $4 == ""
+    ${OrIf} $4 == "0.0.0.0"
+      SetRegView 64
+      ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+      SetRegView lastused
+    ${EndIf}
   ${Else}
     ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
+  ${If} $4 == "0.0.0.0"
+    StrCpy $4 ""
+  ${EndIf}
   ${If} $4 == ""
     ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    ${If} $4 == "0.0.0.0"
+      StrCpy $4 ""
+    ${EndIf}
   ${EndIf}
 
   ${If} $4 == ""
@@ -613,18 +626,41 @@ Section WebView2
     ; Skip if updating
     ${If} $UpdateMode <> 1
       !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Pop $0
-        ${If} $0 == "success"
+          Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+          DetailPrint "$(webview2Downloading)"
+          NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+          Pop $0
+          ${If} $0 == "success"
+            DetailPrint "$(webview2DownloadSuccess)"
+            DetailPrint "$(installingWebview2)"
+            ExecWait `"$TEMP\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install` $1
+            ${If} $1 = 0
+              DetailPrint "$(webview2InstallSuccess)"
+              Goto webview2_done
+            ${EndIf}
+            DetailPrint "$(webview2InstallError)"
+          ${Else}
+            DetailPrint "$(webview2DownloadError)"
+          ${EndIf}
+
+        wv2_try_offline:
+          Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          DetailPrint "Downloading WebView2 Evergreen Standalone offline installer..."
+          !if "${ARCH}" == "arm64"
+            NSISdl::download "https://go.microsoft.com/fwlink/?linkid=2099616" "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          !else if "${ARCH}" == "x86"
+            NSISdl::download "https://go.microsoft.com/fwlink/?linkid=2099617" "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          !else
+            NSISdl::download "https://go.microsoft.com/fwlink/?linkid=2124701" "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          !endif
+          Pop $0
+          ${If} $0 != "success"
+            DetailPrint "$(webview2DownloadError)"
+            Goto wv2_failed
+          ${EndIf}
           DetailPrint "$(webview2DownloadSuccess)"
-        ${Else}
-          DetailPrint "$(webview2DownloadError)"
-          Abort "$(webview2AbortError)"
-        ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
+          StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+          Goto install_webview2
       !endif
 
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
@@ -648,13 +684,34 @@ Section WebView2
       install_webview2:
         DetailPrint "$(installingWebview2)"
         ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
+        ExecWait `"$6" ${WEBVIEW2INSTALLERARGS} /install` $1
         ${If} $1 = 0
           DetailPrint "$(webview2InstallSuccess)"
-        ${Else}
-          DetailPrint "$(webview2InstallError)"
-          Abort "$(webview2AbortError)"
+          Goto webview2_done
         ${EndIf}
+        ${IfNot} ${Silent}
+        ${AndIf} $PassiveMode <> 1
+          DetailPrint "Silent WebView2 install failed (code $1), retrying interactively..."
+          ExecWait `"$6" /install` $1
+          ${If} $1 = 0
+            DetailPrint "$(webview2InstallSuccess)"
+            Goto webview2_done
+          ${EndIf}
+        ${EndIf}
+        DetailPrint "$(webview2InstallError)"
+
+      wv2_failed:
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode = 1
+          DetailPrint "$(webview2InstallError)"
+          Goto webview2_done
+        ${EndIf}
+        !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+          MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(webview2InstallError)" IDRETRY wv2_try_offline IDIGNORE webview2_done
+        !else
+          MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(webview2InstallError)" IDRETRY install_webview2 IDIGNORE webview2_done
+        !endif
+        Abort "$(webview2AbortError)"
       webview2_done:
     ${EndIf}
   ${Else}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rollback-frontend-hot-update"
+description = "Enables the rollback_frontend_hot_update command without any pre-configured scope."
+commands.allow = ["rollback_frontend_hot_update"]
+
+[[permission]]
+identifier = "deny-rollback-frontend-hot-update"
+description = "Denies the rollback_frontend_hot_update command without any pre-configured scope."
+commands.deny = ["rollback_frontend_hot_update"]

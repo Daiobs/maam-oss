@@ -1,6 +1,44 @@
 use super::*;
 
 impl SessionManager {
+  pub(super) fn detect_media_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+      return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+      return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+      return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+      return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+      let brand = &bytes[8..12];
+      if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+        return Some("image/heic");
+      }
+      if brand == b"avif" {
+        return Some("image/avif");
+      }
+      return Some("video/mp4");
+    }
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+      return Some("video/webm");
+    }
+    if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xff, 0xfb]) {
+      return Some("audio/mpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+      return Some("audio/wav");
+    }
+    if bytes.starts_with(b"%PDF-") {
+      return Some("application/pdf");
+    }
+    None
+  }
+
   pub(super) fn safe_media_cache_ext(mime: Option<&str>, name: Option<&str>, url: &str) -> &'static str {
     for raw in [name.unwrap_or(""), url.split(['?', '#']).next().unwrap_or("")] {
       if let Some((_, ext)) = raw.trim().rsplit_once('.') {
@@ -485,7 +523,7 @@ impl SessionManager {
       total_bytes = total_bytes.saturating_add(len);
       entries.push((path, len, modified));
     }
-    if entries.len() <= 400 && total_bytes <= 300 * 1024 * 1024 {
+    if entries.len() <= 400 && total_bytes <= 1024 * 1024 * 1024 {
       return;
     }
     entries.sort_by_key(|(_, _, modified)| *modified);
@@ -494,7 +532,7 @@ impl SessionManager {
       .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let mut remaining_count = entries.len();
     for (path, len, modified) in entries {
-      if remaining_count <= 300 && total_bytes <= 200 * 1024 * 1024 {
+      if remaining_count <= 300 && total_bytes <= 700 * 1024 * 1024 {
         break;
       }
       if modified > recent_cutoff {
@@ -505,6 +543,27 @@ impl SessionManager {
         total_bytes = total_bytes.saturating_sub(len);
       }
     }
+  }
+
+  fn resolve_safe_muse_temp_path(raw_name: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw_name.trim();
+    if !trimmed.starts_with("diehao-muse-media-")
+      || Self::validate_media_cache_filename(trimmed).is_err()
+    {
+      return None;
+    }
+    let temp_dir = std::env::temp_dir();
+    let candidate = temp_dir.join(trimmed);
+    let sym_meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+      return None;
+    }
+    let canon_temp = temp_dir.canonicalize().ok()?;
+    let canon_cand = candidate.canonicalize().ok()?;
+    if canon_cand.parent() != Some(canon_temp.as_path()) {
+      return None;
+    }
+    Some(canon_cand)
   }
 
   pub(super) async fn cache_group_media_attachments(
@@ -523,6 +582,16 @@ impl SessionManager {
     let mut out = Vec::with_capacity(items.len().min(10));
     let mut wrote_file = false;
 
+    if provider_id.is_muse() {
+      for dropped in items.iter().skip(10) {
+        if let Some(raw_tmp) = dropped.url.trim().strip_prefix("muse-temp://") {
+          if let Some(tmp_path) = Self::resolve_safe_muse_temp_path(raw_tmp) {
+            let _ = std::fs::remove_file(&tmp_path);
+          }
+        }
+      }
+    }
+
     for mut item in items.into_iter().take(10) {
       if item.local_path.as_ref().is_some_and(|p| !p.is_empty()) {
         out.push(item);
@@ -532,16 +601,73 @@ impl SessionManager {
       let mut fetched_mime = item.mime_type.clone();
       let mut bytes_opt: Option<Vec<u8>> = None;
 
-      if let Some((mime, bytes)) = Self::decode_data_url_bytes(&trimmed_url) {
+      if let Some(raw_tmp) = trimmed_url.strip_prefix("muse-temp://") {
+        if !provider_id.is_muse() {
+          item.url.clear();
+          continue;
+        }
+        let Some(tmp_path) = Self::resolve_safe_muse_temp_path(raw_tmp) else {
+          item.url.clear();
+          continue;
+        };
+        let Ok(meta) = std::fs::metadata(&tmp_path) else {
+          let _ = std::fs::remove_file(&tmp_path);
+          item.url.clear();
+          continue;
+        };
+        if !meta.is_file() {
+          let _ = std::fs::remove_file(&tmp_path);
+          item.url.clear();
+          continue;
+        }
+        let file_len = meta.len();
+        let refined_kind = crate::protocol_client::classify_media_kind(
+          &trimmed_url,
+          fetched_mime.as_deref(),
+          item.name.as_deref(),
+        );
+        if item.kind == "file" || refined_kind != "file" {
+          item.kind = refined_kind.to_string();
+        }
+        let ext = Self::safe_media_cache_ext(
+          fetched_mime.as_deref(),
+          item.name.as_deref(),
+          raw_tmp,
+        );
+        let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+        let cache_path = cache_dir.join(&cache_name);
+        let moved = std::fs::rename(&tmp_path, &cache_path).or_else(|_| {
+          std::fs::copy(&tmp_path, &cache_path)?;
+          let _ = std::fs::remove_file(&tmp_path);
+          Ok::<_, std::io::Error>(())
+        });
+        if moved.is_ok() {
+          wrote_file = true;
+          item.local_path = Some(cache_name);
+          item.size_bytes = Some(file_len);
+          item.mime_type = fetched_mime.clone();
+          item.url.clear();
+          out.push(item);
+        } else {
+          let _ = std::fs::remove_file(&tmp_path);
+          let _ = std::fs::remove_file(&cache_path);
+        }
+        continue;
+      } else if let Some((mime, bytes)) = Self::decode_data_url_bytes(&trimmed_url) {
         fetched_mime = Some(mime);
         let max_data_bytes = if item.kind == "video" { 50 } else { 15 } * 1024 * 1024;
         if bytes.len() <= max_data_bytes {
           bytes_opt = Some(bytes);
         }
-      } else if let Some(mut response) = crate::protocol_client::fetch_media_response(
-        proxy_url, provider_id, cookie_header, &trimmed_url,
-      )
-      .await
+      } else if let Some(mut response) =
+        crate::protocol_client::fetch_media_response_with_timeout(
+          proxy_url,
+          provider_id,
+          cookie_header,
+          &trimmed_url,
+          if item.kind == "video" { 180 } else { 45 },
+        )
+        .await
       {
         if let Some(content_type) = response
           .headers()
@@ -573,17 +699,26 @@ impl SessionManager {
           }
         }
         let max_bytes = if item.kind == "image" {
-          10
+          15
         } else if item.kind == "video" {
-          80
+          200
         } else {
-          25
+          50
         } * 1024
           * 1024;
         bytes_opt = crate::protocol_client::read_media_bytes(&mut response, max_bytes).await;
       }
 
       if let Some(bytes) = bytes_opt {
+        let missing_or_generic_mime = fetched_mime
+          .as_deref()
+          .map(str::trim)
+          .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("application/octet-stream"));
+        if missing_or_generic_mime {
+          if let Some(sniffed) = Self::detect_media_mime_from_magic(&bytes) {
+            fetched_mime = Some(sniffed.to_string());
+          }
+        }
         let refined_kind = crate::protocol_client::classify_media_kind(
           &trimmed_url,
           fetched_mime.as_deref(),
@@ -712,6 +847,34 @@ impl SessionManager {
       let kind = crate::protocol_client::classify_media_kind("", mime_opt, Some(&att.name));
       if att.data_base64.trim().is_empty() {
         if let Some(ref abs_path) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+          if let Some(raw_cache) = abs_path.strip_prefix("cache:") {
+            let safe_name = Self::validate_media_cache_filename(raw_cache)?;
+            let path = cache_dir.join(safe_name);
+            let meta = std::fs::metadata(&path)
+              .map_err(|_| format!("群共享附件「{}」本地缓存不存在或已清理", att.name))?;
+            if !meta.is_file() {
+              return Err(format!("群共享附件「{}」不是普通文件", att.name));
+            }
+            let resolved_mime = mime_opt
+              .map(ToString::to_string)
+              .unwrap_or_else(|| Self::mime_from_cache_filename(safe_name).to_string());
+            let resolved_kind = crate::protocol_client::classify_media_kind(
+              "",
+              Some(&resolved_mime),
+              Some(&att.name),
+            );
+            out.push(GroupMediaAttachment {
+              kind: resolved_kind.to_string(),
+              url: String::new(),
+              mime_type: Some(resolved_mime),
+              name: Some(att.name.clone()),
+              local_path: Some(safe_name.to_string()),
+              text_preview: None,
+              size_bytes: Some(meta.len()),
+              sync_blob_sha256: None,
+            });
+            continue;
+          }
           let fallback_ext = Self::safe_media_cache_ext(mime_opt, Some(&att.name), &att.name);
           let resolved_mime = mime_opt
             .map(ToString::to_string)
@@ -859,6 +1022,7 @@ impl SessionManager {
     use base64::Engine as _;
     const MAX_SINGLE_BYTES: u64 = 50 * 1024 * 1024;
     const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_STREAM_LOCAL_BYTES: u64 = 200 * 1024 * 1024;
     if items.is_empty() {
       return Vec::new();
     }
@@ -910,26 +1074,42 @@ impl SessionManager {
       let Ok(meta) = std::fs::metadata(&path) else {
         continue;
       };
-      if !meta.is_file() || meta.len() > MAX_SINGLE_BYTES {
+      if !meta.is_file() || meta.len() > MAX_STREAM_LOCAL_BYTES {
         continue;
       }
       let (size, data_base64) = if load_bytes {
-        if total_bytes.saturating_add(meta.len()) > MAX_TOTAL_BYTES {
-          continue;
+        if meta.len() <= MAX_SINGLE_BYTES && total_bytes.saturating_add(meta.len()) <= MAX_TOTAL_BYTES {
+          let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+          };
+          if (bytes.len() as u64) > MAX_SINGLE_BYTES
+            || total_bytes.saturating_add(bytes.len() as u64) > MAX_TOTAL_BYTES
+          {
+            #[cfg(desktop)]
+            {
+              (meta.len() as usize, String::new())
+            }
+            #[cfg(not(desktop))]
+            {
+              continue;
+            }
+          } else {
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            (
+              bytes.len(),
+              base64::engine::general_purpose::STANDARD.encode(&bytes),
+            )
+          }
+        } else {
+          #[cfg(desktop)]
+          {
+            (meta.len() as usize, String::new())
+          }
+          #[cfg(not(desktop))]
+          {
+            continue;
+          }
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-          continue;
-        };
-        if (bytes.len() as u64) > MAX_SINGLE_BYTES
-          || total_bytes.saturating_add(bytes.len() as u64) > MAX_TOTAL_BYTES
-        {
-          continue;
-        }
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        (
-          bytes.len(),
-          base64::engine::general_purpose::STANDARD.encode(&bytes),
-        )
       } else {
         (meta.len() as usize, String::new())
       };
@@ -977,6 +1157,11 @@ impl SessionManager {
       let mut out: Vec<GroupMediaAttachment> = Vec::new();
       let mut seen: HashSet<String> = HashSet::new();
       let msg_opt = grp.messages.iter().find(|m| m.id == msg_id);
+      let user_msg_opt = grp.messages.iter().find(|m| m.id == user_msg_id);
+      let user_reply_to_id = user_msg_opt
+        .and_then(|m| m.reply_to_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
       let task_kind = msg_opt
         .and_then(|m| m.task.as_deref())
         .map(|t| t.kind);
@@ -984,11 +1169,77 @@ impl SessionManager {
 
       if effective_hop == 0 {
         Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
+        if let Some(rid) = user_reply_to_id {
+          Self::collect_message_chain_media(grp, rid, &mut out, &mut seen);
+        }
+        if grp.workflow_mode == GroupWorkflowMode::Review {
+          for m in &grp.messages {
+            if m.id == msg_id {
+              break;
+            }
+            if m.role == "assistant"
+              && m.status == GroupReplyStatus::Done
+              && m
+                .task
+                .as_deref()
+                .is_some_and(|t| t.user_msg_id == user_msg_id)
+            {
+              Self::collect_message_chain_media(grp, &m.id, &mut out, &mut seen);
+            }
+          }
+        }
+        if grp.cross_member_context && out.is_empty() {
+          let member_pairs: Vec<(AccountKey, String)> = grp
+            .members
+            .iter()
+            .filter_map(|mk| {
+              let alias = Self::resolve_member_alias_locked(&locked, mk)?;
+              Some((mk.clone(), alias))
+            })
+            .collect();
+          let user_text_lower = user_msg_opt
+            .map(|m| Self::strip_routing_mentions(&m.content, &member_pairs).to_lowercase())
+            .unwrap_or_default();
+          let target_base = msg_opt
+            .and_then(|m| m.sender.as_ref())
+            .map(base_account_key);
+          let cutoff = grp
+            .messages
+            .iter()
+            .position(|m| m.id == msg_id)
+            .unwrap_or(grp.messages.len());
+          let mut seen_members: HashSet<AccountKey> = HashSet::new();
+          for mk in &grp.members {
+            let bmk = base_account_key(mk);
+            if target_base.as_ref() == Some(&bmk) || !seen_members.insert(bmk) {
+              continue;
+            }
+            let Some(alias) = Self::resolve_member_alias_locked(&locked, mk) else {
+              continue;
+            };
+            let alias_clean = alias.trim().to_lowercase();
+            if alias_clean.chars().count() < 2 || !user_text_lower.contains(&alias_clean) {
+              continue;
+            }
+            if let Some(latest) = grp.messages[..cutoff].iter().rev().find(|m| {
+              m.role == "assistant"
+                && m.id != msg_id
+                && m.status == GroupReplyStatus::Done
+                && m.sender.as_ref().is_some_and(|s| s == mk)
+                && m.media.iter().any(Self::is_attachable_media)
+            }) {
+              Self::collect_message_chain_media(grp, &latest.id, &mut out, &mut seen);
+            }
+          }
+        }
       } else {
         match task_kind {
           Some(GroupTaskKind::CommanderWorker) => {
             if effective_hop == 1 {
               Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
+              if let Some(rid) = user_reply_to_id {
+                Self::collect_message_chain_media(grp, rid, &mut out, &mut seen);
+              }
               for m in &grp.messages {
                 if m.hop_depth == 0
                   && m
@@ -1016,6 +1267,9 @@ impl SessionManager {
               }
               if out.is_empty() {
                 Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
+                if let Some(rid) = user_reply_to_id {
+                  Self::collect_message_chain_media(grp, rid, &mut out, &mut seen);
+                }
               }
             }
           }
@@ -1028,6 +1282,33 @@ impl SessionManager {
                 })
               {
                 Self::collect_message_chain_media(grp, &m.id, &mut out, &mut seen);
+              }
+            }
+            if out.is_empty() && effective_hop > 1 {
+              for r in (1..effective_hop).rev() {
+                for m in &grp.messages {
+                  if m.hop_depth == r
+                    && m.status == GroupReplyStatus::Done
+                    && m.task.as_deref().is_some_and(|t| {
+                      t.user_msg_id == user_msg_id
+                        && matches!(
+                          t.kind,
+                          GroupTaskKind::CommanderWorker | GroupTaskKind::CommanderSummary
+                        )
+                    })
+                  {
+                    Self::collect_message_chain_media(grp, &m.id, &mut out, &mut seen);
+                  }
+                }
+                if !out.is_empty() {
+                  break;
+                }
+              }
+            }
+            if out.is_empty() {
+              Self::collect_message_chain_media(grp, user_msg_id, &mut out, &mut seen);
+              if let Some(rid) = user_reply_to_id {
+                Self::collect_message_chain_media(grp, rid, &mut out, &mut seen);
               }
             }
           }
@@ -1115,12 +1396,17 @@ impl SessionManager {
     if trimmed.is_empty()
       || trimmed.contains('/')
       || trimmed.contains('\\')
+      || trimmed.contains(':')
       || trimmed.contains("..")
       || trimmed.starts_with('.')
     {
       return Err("无效的缓存文件名".to_string());
     }
-    Ok(trimmed)
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+      (Some(std::path::Component::Normal(_)), None) => Ok(trimmed),
+      _ => Err("无效的缓存文件名".to_string()),
+    }
   }
 
   pub(super) async fn ensure_media_cache_file_local(

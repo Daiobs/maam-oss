@@ -81,9 +81,11 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_proxy_relay_url: Option<&str>,
+    proxy_skip_system_proxy: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let (snap_opt, _, _, _) = self
-      .add_account_inner(
+      .add_account_inner_with_relay(
         app,
         raw_provider,
         raw_alias,
@@ -93,6 +95,8 @@ impl SessionManager {
         raw_proxy_pool_id,
         raw_proxy_pool_node_id,
         proxy_via_relay,
+        raw_proxy_relay_url,
+        proxy_skip_system_proxy,
         true,
       )
       .await?;
@@ -100,7 +104,7 @@ impl SessionManager {
     Ok(snap_opt.unwrap_or(self.get_snapshot().await))
   }
 
-  #[allow(clippy::too_many_arguments)]
+  #[allow(clippy::too_many_arguments, dead_code)]
   pub(crate) async fn add_account_inner(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -112,6 +116,40 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    switch_and_sync: bool,
+  ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
+    self
+      .add_account_inner_with_relay(
+        app,
+        raw_provider,
+        raw_alias,
+        raw_proxy_url,
+        raw_timezone,
+        raw_cookies,
+        raw_proxy_pool_id,
+        raw_proxy_pool_node_id,
+        proxy_via_relay,
+        None,
+        None,
+        switch_and_sync,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn add_account_inner_with_relay(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    raw_proxy_relay_url: Option<&str>,
+    proxy_skip_system_proxy: Option<bool>,
     switch_and_sync: bool,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
@@ -159,6 +197,18 @@ impl SessionManager {
     let effective_via_relay = clean_pool_id.is_none()
       && proxy_url.is_some()
       && proxy_via_relay.unwrap_or(false);
+    let proxy_relay_url = if effective_via_relay {
+      match raw_proxy_relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::singbox_sidecar::normalize_manual_relay_input(raw)?),
+        None => None,
+      }
+    } else {
+      None
+    };
+    let effective_skip_system_proxy = clean_pool_id.is_none()
+      && proxy_url.is_some()
+      && !effective_via_relay
+      && proxy_skip_system_proxy.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
@@ -225,6 +275,8 @@ impl SessionManager {
         auto_alias,
         proxy_url,
         proxy_via_relay: effective_via_relay,
+        proxy_relay_url,
+        proxy_skip_system_proxy: effective_skip_system_proxy,
         proxy_pool_id: clean_pool_id.clone(),
         proxy_pool_node_id: clean_pool_node_id.clone(),
         proxy_session_nonce: None,
@@ -390,6 +442,8 @@ impl SessionManager {
     proxy_pool_id: Option<&str>,
     proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_proxy_relay_url: Option<&str>,
+    proxy_skip_system_proxy: Option<bool>,
   ) -> Result<ProxyTestResult, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let entry_url = resolve_provider(&provider_id)
@@ -621,15 +675,28 @@ impl SessionManager {
       .and_then(crate::proxy_bridge::detect_system_proxy_for_socks5);
 
     if proxy_via_relay.unwrap_or(false) && !resolved.trim().is_empty() {
-      let (relay_spec, enable_ipv6) = {
+      let (bypass_tun, enable_ipv6, global_relay_spec) = {
         let locked = self.inner.lock().await;
         (
+          locked.store.settings.relay_proxy.bypass_tun,
+          locked.store.settings.relay_proxy.enable_ipv6,
           crate::singbox_sidecar::resolve_relay_outbound(
             &locked.store.settings.relay_proxy,
             &locked.store.proxy_pools,
           ),
-          locked.store.settings.relay_proxy.enable_ipv6,
         )
+      };
+      let relay_spec = match raw_proxy_relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom_relay) => {
+          let (ob, label) =
+            crate::singbox_sidecar::parse_manual_relay_outbound(custom_relay, "out_relay")?;
+          Some(crate::singbox_sidecar::RelayOutboundSpec {
+            outbound: ob,
+            bypass_tun,
+            label,
+          })
+        }
+        None => global_relay_spec,
       };
       if let Some(relay_spec) = relay_spec {
         return crate::singbox_sidecar::probe_chained_proxy_temp(
@@ -642,24 +709,46 @@ impl SessionManager {
         .await;
       }
       if !is_socks5_single || sys_pre_proxy.is_none() {
-        return Err("请先在「代理池」中启用并配置全局前置线路代理（SOCKS5 模式未配置前置时可关闭此项以默认走系统代理）".to_string());
+        return Err("请填写账号前置线路代理或在「代理池」中启用全局前置线路代理（SOCKS5 模式未配置前置时可关闭此项以默认走系统代理）".to_string());
       }
     }
 
-    let mut result = platform::test_account_proxy(&entry_url, &resolved).await?;
-    let exit_info = if result.ok {
-      platform::probe_proxy_exit_ip(&resolved).await
+    let skip_sys = !proxy_via_relay.unwrap_or(false) && proxy_skip_system_proxy.unwrap_or(false);
+    let direct_local_opt = if skip_sys {
+      match parsed_single.as_ref() {
+        Some(upstream) => Some(crate::proxy_bridge::resolve_local_http_proxy_direct(upstream)?),
+        None => None,
+      }
     } else {
       None
     };
-    let socks_route_tag = if is_socks5_single {
-      let landing_target = parsed_single
-        .as_ref()
-        .and_then(|u| u.host_str().map(|h| match u.port() {
+    let test_proxy_str = direct_local_opt
+      .as_ref()
+      .map(|u| u.as_str())
+      .unwrap_or(resolved.as_str());
+
+    let mut result = platform::test_account_proxy(&entry_url, test_proxy_str).await?;
+    let exit_info = if result.ok {
+      platform::probe_proxy_exit_ip(test_proxy_str).await
+    } else {
+      None
+    };
+    let landing_target = parsed_single
+      .as_ref()
+      .and_then(|u| {
+        u.host_str().map(|h| match u.port() {
           Some(p) => format!("{h}:{p}"),
           None => h.to_string(),
-        }))
-        .unwrap_or_else(|| "落地".to_string());
+        })
+      })
+      .unwrap_or_else(|| "落地".to_string());
+    let socks_route_tag = if skip_sys && parsed_single.is_some() {
+      if is_socks5_single {
+        Some(format!("直连 → SOCKS5({landing_target})（无前置代理）"))
+      } else {
+        Some(format!("直连 → {landing_target}（无前置代理）"))
+      }
+    } else if is_socks5_single {
       if let Some(ref sys) = sys_pre_proxy {
         let sys_host = sys.host_str().unwrap_or("system");
         let sys_port = sys.port_or_known_default().unwrap_or(0);
@@ -706,6 +795,8 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_proxy_relay_url: Option<&str>,
+    proxy_skip_system_proxy: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -784,11 +875,32 @@ impl SessionManager {
       updated.proxy_via_relay = false;
     }
 
+    if updated.proxy_via_relay {
+      if let Some(raw_relay) = raw_proxy_relay_url {
+        let trimmed = raw_relay.trim();
+        updated.proxy_relay_url = if trimmed.is_empty() {
+          None
+        } else {
+          Some(crate::singbox_sidecar::normalize_manual_relay_input(trimmed)?)
+        };
+      }
+    } else {
+      updated.proxy_relay_url = None;
+    }
+
+    if updated.proxy_pool_id.is_some() || updated.proxy_url.is_none() || updated.proxy_via_relay {
+      updated.proxy_skip_system_proxy = false;
+    } else if let Some(skip) = proxy_skip_system_proxy {
+      updated.proxy_skip_system_proxy = skip;
+    }
+
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
+      || updated.proxy_relay_url != locked.store.accounts[index].proxy_relay_url
+      || updated.proxy_skip_system_proxy != locked.store.accounts[index].proxy_skip_system_proxy
       || updated.proxy_pool_id != locked.store.accounts[index].proxy_pool_id
       || updated.proxy_pool_node_id != locked.store.accounts[index].proxy_pool_node_id;
     let timezone_changed = updated.timezone != locked.store.accounts[index].timezone;
@@ -1276,9 +1388,7 @@ impl SessionManager {
       None
     };
     let clean_manual_url = if let Some(raw) = manual_url.map(str::trim).filter(|s| !s.is_empty()) {
-      let parsed = platform::parse_account_proxy(raw)?
-        .ok_or_else(|| "前置线路代理地址无效".to_string())?;
-      Some(platform::format_account_proxy(&parsed))
+      Some(crate::singbox_sidecar::normalize_manual_relay_input(raw)?)
     } else {
       None
     };
@@ -1501,21 +1611,38 @@ impl SessionManager {
           continue;
         }
       }
-      if acc.proxy_pool_id.is_none() && acc.proxy_via_relay && relay_enabled {
+      if acc.proxy_pool_id.is_none()
+        && acc.proxy_via_relay
+        && (relay_enabled || acc.proxy_relay_url.is_some())
+      {
         if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid) {
           unique_proxies.insert(chained.to_string());
           continue;
         }
       }
       if let Some(p) = acc.proxy_url.as_deref() {
-        unique_proxies.insert(platform::resolve_proxy_url_template_with_session(
+        let resolved = platform::resolve_proxy_url_template_with_session(
           p,
           acc.provider_id.as_str(),
           &acc.uuid,
           Some(&acc.alias),
           acc.proxy_session_nonce.as_deref(),
           true,
-        ));
+        );
+        let probe_key = if acc.proxy_pool_id.is_none()
+          && !acc.proxy_via_relay
+          && acc.proxy_skip_system_proxy
+        {
+          platform::parse_account_proxy(&resolved)
+            .ok()
+            .flatten()
+            .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy_direct(&u).ok())
+            .map(|u| u.to_string())
+            .unwrap_or(resolved)
+        } else {
+          resolved
+        };
+        unique_proxies.insert(probe_key);
       }
     }
 
@@ -1695,7 +1822,10 @@ impl SessionManager {
           continue;
         }
       }
-      if acc.proxy_pool_id.is_none() && acc.proxy_via_relay && relay_enabled {
+      if acc.proxy_pool_id.is_none()
+        && acc.proxy_via_relay
+        && (relay_enabled || acc.proxy_relay_url.is_some())
+      {
         if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid) {
           let (ok, latency_ms, message) = result_map
             .get(chained.as_str())
@@ -1722,8 +1852,20 @@ impl SessionManager {
           acc.proxy_session_nonce.as_deref(),
           true,
         );
+        let is_direct_landing =
+          acc.proxy_pool_id.is_none() && !acc.proxy_via_relay && acc.proxy_skip_system_proxy;
+        let probe_key = if is_direct_landing {
+          platform::parse_account_proxy(&resolved_single)
+            .ok()
+            .flatten()
+            .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy_direct(&u).ok())
+            .map(|u| u.to_string())
+            .unwrap_or(resolved_single)
+        } else {
+          resolved_single
+        };
         let (ok, latency_ms, message) = result_map
-          .get(&resolved_single)
+          .get(&probe_key)
           .cloned()
           .unwrap_or((false, None, "未检测到代理状态".to_string()));
         out.push(AccountProxyHealthResult {
@@ -1733,7 +1875,11 @@ impl SessionManager {
           ok,
           latency_ms,
           message,
-          route_label: None,
+          route_label: if is_direct_landing {
+            Some("直连 → 落地代理".to_string())
+          } else {
+            None
+          },
         });
       } else {
         out.push(AccountProxyHealthResult {
