@@ -59,6 +59,33 @@ impl SessionManager {
     }
     #[cfg(windows)]
     {
+      let base_key = base_account_key(key);
+      let (in_warm_pool, profile_dir) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.warm_pool.contains_key(&base_key),
+          locked.app_data_dir.join("profiles").join(&base_key.uuid),
+        )
+      };
+      if !in_warm_pool {
+        if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &hosts);
+          if !hdr.trim().is_empty() {
+            let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+            {
+              let mut sc = self
+                .sync_cookie_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+              sc.insert(key_str, deferred.specs);
+            }
+            if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+              cache.insert(base_key, (hdr.clone(), now_ms()));
+            }
+            return Ok(hdr);
+          }
+        }
+      }
       let specs = self
         .read_windows_cookie_specs_for_hosts(app, key, hosts)
         .await?;
