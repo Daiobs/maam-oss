@@ -5172,9 +5172,9 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
   let url_types_json =
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
-    &["-replace", "CFBundleIdentifier", "-string", "com.ldjx.accountmanager.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "叠号"],
-    &["-replace", "CFBundleDisplayName", "-string", "叠号"],
+    &["-replace", "CFBundleIdentifier", "-string", "com.daiobs.maam-oss.cue-relay"],
+    &["-replace", "CFBundleName", "-string", "叠号 OSS"],
+    &["-replace", "CFBundleDisplayName", "-string", "叠号 OSS"],
     &["-replace", "LSUIElement", "-bool", "true"],
     &["-replace", "CFBundleURLTypes", "-json", url_types_json],
   ];

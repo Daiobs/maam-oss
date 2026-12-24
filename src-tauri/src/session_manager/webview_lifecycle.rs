@@ -5713,7 +5713,7 @@ impl SessionManager {
       )
     };
 
-    if became_authenticated {
+    if became_authenticated && view_instance_id > 0 {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       self.invalidate_sync_cookie_cache(&base_account_key(&key));
       let pdir = {
