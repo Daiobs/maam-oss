@@ -1778,6 +1778,10 @@ async fn update_app_settings(
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
+  media_cache_max_mb: Option<u32>,
+  media_cache_max_files: Option<u32>,
+  protocol_probe_concurrency: Option<u8>,
+  startup_refresh_lightweight_muse: Option<bool>,
   enable_protocol_transport: Option<bool>,
   ui_zoom_percent: Option<u16>,
   reply_notification_enabled: Option<bool>,
@@ -1815,6 +1819,10 @@ async fn update_app_settings(
       max_warm_desktop_views,
       idle_reclaim_mins,
       silent_sync_interval_mins,
+      media_cache_max_mb,
+      media_cache_max_files,
+      protocol_probe_concurrency,
+      startup_refresh_lightweight_muse,
       enable_protocol_transport,
       ui_zoom_percent,
       reply_notification_enabled,
@@ -2133,6 +2141,8 @@ async fn get_local_mcp_status(
       port: storage::default_local_mcp_port(),
       token: String::new(),
       endpoint: String::new(),
+      max_tasks: storage::DEFAULT_LOCAL_MCP_MAX_TASKS,
+      default_new_session: false,
       last_error: None,
     })
   }
@@ -2146,6 +2156,8 @@ async fn update_local_mcp_server(
   enabled: bool,
   port: u16,
   regenerate_token: Option<bool>,
+  max_tasks: Option<u16>,
+  default_new_session: Option<bool>,
 ) -> Result<LocalMcpStatus, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以配置本地 MCP Server".to_string());
@@ -2153,13 +2165,20 @@ async fn update_local_mcp_server(
   #[cfg(desktop)]
   {
     let (_snap, status) = mgr
-      .update_local_mcp_server(&app, enabled, port, regenerate_token.unwrap_or(false))
+      .update_local_mcp_server(
+        &app,
+        enabled,
+        port,
+        regenerate_token.unwrap_or(false),
+        max_tasks,
+        default_new_session,
+      )
       .await?;
     Ok(status)
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, mgr, enabled, port, regenerate_token);
+    let _ = (app, mgr, enabled, port, regenerate_token, max_tasks, default_new_session);
     Err("本地 MCP Server 仅支持桌面端".to_string())
   }
 }

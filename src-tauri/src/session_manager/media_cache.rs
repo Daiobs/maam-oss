@@ -1,5 +1,10 @@
 use super::*;
 
+static MEDIA_CACHE_MAX_MB: std::sync::atomic::AtomicU32 =
+  std::sync::atomic::AtomicU32::new(crate::storage::DEFAULT_MEDIA_CACHE_MAX_MB);
+static MEDIA_CACHE_MAX_FILES: std::sync::atomic::AtomicU32 =
+  std::sync::atomic::AtomicU32::new(crate::storage::DEFAULT_MEDIA_CACHE_MAX_FILES);
+
 impl SessionManager {
   pub(super) fn detect_media_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -504,7 +509,28 @@ impl SessionManager {
     crate::protocol_client::is_provider_first_party_media_url(provider_id, target_url)
   }
 
+  pub(super) fn set_media_cache_limits(max_mb: u32, max_files: u32) {
+    MEDIA_CACHE_MAX_MB.store(
+      crate::storage::normalize_media_cache_max_mb(max_mb),
+      Ordering::SeqCst,
+    );
+    MEDIA_CACHE_MAX_FILES.store(
+      crate::storage::normalize_media_cache_max_files(max_files),
+      Ordering::SeqCst,
+    );
+  }
+
   pub(super) fn prune_media_cache_dir(cache_dir: &Path) {
+    let max_files = MEDIA_CACHE_MAX_FILES.load(Ordering::SeqCst) as usize;
+    let max_bytes = (MEDIA_CACHE_MAX_MB.load(Ordering::SeqCst) as u64).saturating_mul(1024 * 1024);
+    Self::prune_media_cache_dir_with_limits(cache_dir, max_files, max_bytes);
+  }
+
+  pub(super) fn prune_media_cache_dir_with_limits(
+    cache_dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+  ) {
     let Ok(rd) = std::fs::read_dir(cache_dir) else {
       return;
     };
@@ -523,16 +549,18 @@ impl SessionManager {
       total_bytes = total_bytes.saturating_add(len);
       entries.push((path, len, modified));
     }
-    if entries.len() <= 400 && total_bytes <= 1024 * 1024 * 1024 {
+    if entries.len() <= max_files && total_bytes <= max_bytes {
       return;
     }
     entries.sort_by_key(|(_, _, modified)| *modified);
     let recent_cutoff = std::time::SystemTime::now()
       .checked_sub(std::time::Duration::from_secs(10 * 60))
       .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let target_files = (max_files.saturating_mul(3) / 4).max(1);
+    let target_bytes = (max_bytes / 4).saturating_mul(3).max(1);
     let mut remaining_count = entries.len();
     for (path, len, modified) in entries {
-      if remaining_count <= 300 && total_bytes <= 700 * 1024 * 1024 {
+      if remaining_count <= target_files && total_bytes <= target_bytes {
         break;
       }
       if modified > recent_cutoff {

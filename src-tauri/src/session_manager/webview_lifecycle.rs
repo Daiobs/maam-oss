@@ -591,11 +591,14 @@ impl SessionManager {
 
   pub async fn trigger_silent_sync(self: &Arc<Self>, app: &AppHandle, force: bool) {
     let now = now_ms();
-    let (isolate_same_proxy, interval_mins) = {
+    let (isolate_same_proxy, interval_mins, probe_concurrency) = {
       let locked = self.inner.lock().await;
       (
         locked.store.settings.isolate_same_proxy_keep_alive,
         locked.store.settings.silent_sync_interval_mins,
+        crate::storage::normalize_protocol_probe_concurrency(
+          locked.store.settings.protocol_probe_concurrency,
+        ) as usize,
       )
     };
     if !force {
@@ -619,22 +622,14 @@ impl SessionManager {
           .store
           .accounts
           .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
+          .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::LoggedOut)
           .map(|a| a.uuid.clone())
           .collect();
         let lws = locked
           .store
           .accounts
           .iter()
-          .filter(|a| {
-            a.auth_state == AuthState::Authenticated
-              && a.lightweight_chat
-              && (a.provider_id.is_hark()
-                || a.provider_id.is_muse()
-                || a.provider_id.is_xiaodou()
-                || a.provider_id.is_dot()
-                || a.provider_id.is_gemini())
-          })
+          .filter(|a| Self::should_probe_silent_sync_lightweight_account(a))
           .map(|a| AccountKey {
             provider_id: a.provider_id.clone(),
             uuid: a.uuid.clone(),
@@ -642,7 +637,7 @@ impl SessionManager {
           .collect();
         (cues, lws)
       };
-      let sem = Arc::new(tokio::sync::Semaphore::new(2));
+      let sem = Arc::new(tokio::sync::Semaphore::new(probe_concurrency));
       for uuid in cue_uuids {
         let sem_c = Arc::clone(&sem);
         let mgr_cue = Arc::clone(self);
@@ -795,7 +790,7 @@ impl SessionManager {
         }
       }
 
-      let sync_sem = Arc::new(tokio::sync::Semaphore::new(2));
+      let sync_sem = Arc::new(tokio::sync::Semaphore::new(probe_concurrency));
       #[cfg(target_os = "macos")]
       {
         let cold_auth_keys: Vec<AccountKey> = {
@@ -836,22 +831,14 @@ impl SessionManager {
             .store
             .accounts
             .iter()
-            .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
+            .filter(|a| a.provider_id.is_cue() && a.auth_state != AuthState::LoggedOut)
             .map(|a| a.uuid.clone())
             .collect();
           let lws = locked
             .store
             .accounts
             .iter()
-            .filter(|a| {
-              a.auth_state == AuthState::Authenticated
-                && a.lightweight_chat
-                && (a.provider_id.is_hark()
-                  || a.provider_id.is_muse()
-                  || a.provider_id.is_xiaodou()
-                  || a.provider_id.is_dot()
-                  || a.provider_id.is_gemini())
-            })
+            .filter(|a| Self::should_probe_silent_sync_lightweight_account(a))
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
               uuid: a.uuid.clone(),

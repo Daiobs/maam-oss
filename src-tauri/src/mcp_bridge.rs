@@ -824,7 +824,8 @@ struct LocalMcpTaskRecord {
   created_at_ms: u64,
 }
 
-const MAX_LOCAL_MCP_TASKS: usize = 500;
+#[cfg(test)]
+const MAX_LOCAL_MCP_TASKS: usize = crate::storage::DEFAULT_LOCAL_MCP_MAX_TASKS as usize;
 
 type LocalMcpTaskMap = Arc<tokio::sync::Mutex<HashMap<String, LocalMcpTaskRecord>>>;
 
@@ -947,6 +948,10 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "items": { "type": "string" },
             "description": "可选，本地附件文件绝对路径列表（最多 6 个，单文件不超过 50MB）。"
           },
+          "new_session": {
+            "type": "boolean",
+            "description": "可选，设为 true 时本次调用以独立新会话执行（不拼接该账号历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+          },
           "wait_timeout_secs": { "type": "number", "description": "可选，同步等待回复的超时秒数（默认 90，范围 5~600）。" }
         },
         "required": ["prompt"]
@@ -966,6 +971,10 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
             "type": "array",
             "items": { "type": "string" },
             "description": "可选，本地附件文件绝对路径列表（最多 6 个）。"
+          },
+          "new_session": {
+            "type": "boolean",
+            "description": "可选，设为 true 时本次异步任务以独立新会话执行（不拼接该账号历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
           }
         },
         "required": ["prompt"]
@@ -1347,16 +1356,20 @@ fn media_items_to_mcp_json(
     .collect()
 }
 
-async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord) {
+async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_tasks: usize) {
+  let cap = max_tasks.clamp(
+    crate::storage::MIN_LOCAL_MCP_MAX_TASKS as usize,
+    crate::storage::MAX_LOCAL_MCP_MAX_TASKS as usize,
+  );
   let mut guard = tasks.lock().await;
   guard.insert(rec.task_id.clone(), rec);
-  if guard.len() > MAX_LOCAL_MCP_TASKS {
+  if guard.len() > cap {
     let mut entries: Vec<(String, u64)> = guard
       .iter()
       .map(|(k, v)| (k.clone(), v.created_at_ms))
       .collect();
     entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let drop_n = entries.len().saturating_sub(MAX_LOCAL_MCP_TASKS);
+    let drop_n = entries.len().saturating_sub(cap);
     for (k, _) in entries.into_iter().take(drop_n) {
       guard.remove(&k);
     }
@@ -1625,8 +1638,27 @@ async fn execute_diehao_mcp_tool_with_exclude(
         })
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
-      let snap_after = Box::pin(mgr.send_direct_message(app, &pid, &target_uuid, prompt, attachments))
-        .await?;
+      let (max_tasks, default_new_session) = {
+        let locked = mgr.inner.lock().await;
+        let lm = &locked.store.settings.local_mcp;
+        (
+          crate::storage::normalize_local_mcp_max_tasks(lm.max_tasks) as usize,
+          lm.default_new_session,
+        )
+      };
+      let new_session = args
+        .get("new_session")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default_new_session);
+      let snap_after = Box::pin(mgr.send_direct_message_with_options(
+        app,
+        &pid,
+        &target_uuid,
+        prompt,
+        attachments,
+        new_session,
+      ))
+      .await?;
       let assistant_msg_id = snap_after
         .cue_direct_chats
         .iter()
@@ -1659,7 +1691,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         assistant_msg_id,
         created_at_ms: now_epoch_ms(),
       };
-      store_mcp_task(tasks, rec.clone()).await;
+      store_mcp_task(tasks, rec.clone(), max_tasks).await;
 
       if tool_name == "diehao_start_task" {
         return Ok(json!({
@@ -1808,7 +1840,12 @@ async fn execute_diehao_mcp_tool_with_exclude(
         assistant_msg_id: String::new(),
         created_at_ms: now_epoch_ms(),
       };
-      store_mcp_task(tasks, rec.clone()).await;
+      let max_tasks = {
+        let locked = mgr.inner.lock().await;
+        crate::storage::normalize_local_mcp_max_tasks(locked.store.settings.local_mcp.max_tasks)
+          as usize
+      };
+      store_mcp_task(tasks, rec.clone(), max_tasks).await;
 
       let wait_secs = args
         .get("wait_timeout_secs")
@@ -2212,6 +2249,7 @@ impl LocalMcpServerRuntime {
     if initial_cfg.port < 1024 {
       initial_cfg.port = default_local_mcp_port();
     }
+    initial_cfg.max_tasks = crate::storage::normalize_local_mcp_max_tasks(initial_cfg.max_tasks);
     if initial_cfg.token.trim().is_empty() {
       initial_cfg.token = generate_bridge_token();
     }
@@ -2229,6 +2267,7 @@ impl LocalMcpServerRuntime {
   pub fn status(&self) -> LocalMcpStatus {
     let cfg = self.config.lock().map(|g| g.clone()).unwrap_or_default();
     let port = if cfg.port >= 1024 { cfg.port } else { default_local_mcp_port() };
+    let max_tasks = crate::storage::normalize_local_mcp_max_tasks(cfg.max_tasks);
     let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
     LocalMcpStatus {
       supported: true,
@@ -2237,6 +2276,8 @@ impl LocalMcpServerRuntime {
       port,
       token: cfg.token,
       endpoint: format!("http://127.0.0.1:{port}/mcp"),
+      max_tasks,
+      default_new_session: cfg.default_new_session,
       last_error,
     }
   }
@@ -2264,6 +2305,7 @@ impl LocalMcpServerRuntime {
     if next_cfg.port < 1024 {
       next_cfg.port = default_local_mcp_port();
     }
+    next_cfg.max_tasks = crate::storage::normalize_local_mcp_max_tasks(next_cfg.max_tasks);
     if next_cfg.token.trim().is_empty() {
       next_cfg.token = generate_bridge_token();
     }
@@ -2917,12 +2959,12 @@ mod tests {
     };
 
     for idx in 1..=150u64 {
-      store_mcp_task(&tasks, make_rec(idx)).await;
+      store_mcp_task(&tasks, make_rec(idx), MAX_LOCAL_MCP_TASKS).await;
     }
     assert_eq!(tasks.lock().await.len(), 150);
 
     for idx in 151..=525u64 {
-      store_mcp_task(&tasks, make_rec(idx)).await;
+      store_mcp_task(&tasks, make_rec(idx), MAX_LOCAL_MCP_TASKS).await;
     }
     let guard = tasks.lock().await;
     assert_eq!(guard.len(), MAX_LOCAL_MCP_TASKS);
@@ -2931,6 +2973,31 @@ mod tests {
     }
     for idx in 26..=525u64 {
       assert!(guard.contains_key(&format!("mcp_{idx:04}")), "expected recent task {idx} retained");
+    }
+    drop(guard);
+
+    // Custom smaller cap (clamped to >= 100) evicts down to configured limit
+    store_mcp_task(&tasks, make_rec(526), 120).await;
+    let guard2 = tasks.lock().await;
+    assert_eq!(guard2.len(), 120);
+    assert!(!guard2.contains_key("mcp_0406"));
+    assert!(guard2.contains_key("mcp_0407"));
+    assert!(guard2.contains_key("mcp_0526"));
+  }
+
+  #[test]
+  fn mcp_direct_tool_schemas_expose_new_session_option() {
+    let tools = diehao_tools_to_mcp_list();
+    for name in ["diehao_ask_account", "diehao_start_task"] {
+      let tool = tools
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("missing tool {name}"));
+      assert_eq!(
+        tool["inputSchema"]["properties"]["new_session"]["type"],
+        json!("boolean"),
+        "{name} must expose boolean new_session option"
+      );
     }
   }
 

@@ -8,17 +8,30 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
+  "https://github.com/Daiobs/maam-oss/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
+  "https://api.github.com/repos/Daiobs/maam-oss/releases/latest";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+  "https://github.com/Daiobs/maam-oss/releases";
+const FORK_ALLOWED_DOWNLOAD_PREFIX: &str =
+  "https://github.com/daiobs/maam-oss/releases/download/";
+const UPSTREAM_LATEST_API_URL: &str =
+  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
 const UPSTREAM_ISSUE_129_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/issues/129";
+const FALLBACK_FORK_VERSION: &str = "0.9.14-oss.1";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
 };
+
+fn current_fork_version(_app: &AppHandle) -> String {
+  option_env!("MAAM_OSS_VERSION")
+    .map(clean_version)
+    .filter(|v| !v.is_empty())
+    .unwrap_or(FALLBACK_FORK_VERSION)
+    .to_string()
+}
 
 fn is_allowed_http_loopback(url: &Url) -> bool {
   url.scheme() == "http"
@@ -192,21 +205,40 @@ fn clean_version(raw: &str) -> &str {
 #[derive(Debug, Eq, PartialEq)]
 struct ParsedVersion {
   nums: Vec<u64>,
-  is_prerelease: bool,
+  /// Ordering tier for equal core semver:
+  /// (0, 0) = other prerelease (e.g. -beta.1)
+  /// (1, 0) = upstream release (e.g. 0.9.14)
+  /// (2, n) = fork OSS revision (e.g. 0.9.14-oss.1 -> (2, 1))
+  suffix_rank: (u8, u64),
 }
 
 fn parse_version(raw: &str) -> ParsedVersion {
   let no_prefix = clean_version(raw);
   let no_build = no_prefix.split('+').next().unwrap_or(no_prefix);
-  let (core, is_prerelease) = match no_build.split_once('-') {
-    Some((c, pre)) => (c, !pre.trim().is_empty()),
-    None => (no_build, false),
+  let (core, suffix_rank) = match no_build.split_once('-') {
+    Some((c, pre)) => {
+      let pre_trimmed = pre.trim();
+      let pre_lower = pre_trimmed.to_ascii_lowercase();
+      if let Some(rest) = pre_lower.strip_prefix("oss.") {
+        let rev_str = rest.split(['.', '-', '_']).next().unwrap_or("");
+        if let Ok(rev) = rev_str.parse::<u64>() {
+          (c, (2, rev))
+        } else {
+          (c, (0, 0))
+        }
+      } else if pre_trimmed.is_empty() {
+        (c, (1, 0))
+      } else {
+        (c, (0, 0))
+      }
+    }
+    None => (no_build, (1, 0)),
   };
   let nums = core
     .split('.')
     .map(|seg| seg.trim().parse::<u64>().unwrap_or(0))
     .collect();
-  ParsedVersion { nums, is_prerelease }
+  ParsedVersion { nums, suffix_rank }
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -220,7 +252,7 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
       return lv > cv;
     }
   }
-  c.is_prerelease && !l.is_prerelease
+  l.suffix_rank > c.suffix_rank
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
@@ -232,13 +264,36 @@ fn is_allowed_github_host(host: &str) -> bool {
 }
 
 fn validate_download_url(raw: &str) -> Result<Url, String> {
-  let parsed = Url::parse(raw.trim()).map_err(|_| "无效的更新包下载地址".to_string())?;
-  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
+  let trimmed = raw.trim();
+  if trimmed.contains("..") {
+    return Err("更新包下载地址包含非法路径段".to_string());
+  }
+  let parsed = Url::parse(trimmed).map_err(|_| "无效的更新包下载地址".to_string())?;
+  if parsed.scheme() != "https" {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
+  if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+    return Err("更新包下载地址格式不受支持".to_string());
+  }
+  if parsed.query().is_some() || parsed.fragment().is_some() {
+    return Err("更新包下载地址不允许附带查询参数".to_string());
+  }
   let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
-    return Err(format!("不支持的更新源主机: {host}"));
+  if !host.eq_ignore_ascii_case("github.com") {
+    return Err(format!("仅允许从 Daiobs/maam-oss 白名单源下载，已拒绝主机: {host}"));
+  }
+  let lower_full = parsed.as_str().to_ascii_lowercase();
+  if !lower_full.starts_with(FORK_ALLOWED_DOWNLOAD_PREFIX) {
+    return Err(
+      "仅允许从 Daiobs/maam-oss GitHub Releases 下载更新包，已阻止非白名单来源".to_string(),
+    );
+  }
+  let tail = &lower_full[FORK_ALLOWED_DOWNLOAD_PREFIX.len()..];
+  let mut segs = tail.split('/').filter(|s| !s.is_empty());
+  let tag_seg = segs.next();
+  let file_seg = segs.next();
+  if tag_seg.is_none() || file_seg.is_none() || segs.next().is_some() {
+    return Err("更新包下载地址路径不符合 GitHub Release 资产格式".to_string());
   }
   Ok(parsed)
 }
@@ -472,44 +527,64 @@ struct GithubIssueStatus {
   state_reason: Option<String>,
 }
 
-async fn fetch_upstream_issue_129_banner(app: &AppHandle, user_agent: &str, latest_version: &str) -> String {
-  let issue_status = match fetch_text_with_status(
-    app,
-    UPSTREAM_ISSUE_129_API_URL,
-    user_agent,
-    Some("application/vnd.github+json"),
-  )
-  .await
-  {
+async fn fetch_upstream_reminder_banner(app: &AppHandle, user_agent: &str) -> String {
+  let (upstream_rel_res, issue_res) = tokio::join!(
+    fetch_text_with_status(
+      app,
+      UPSTREAM_LATEST_API_URL,
+      user_agent,
+      Some("application/vnd.github+json"),
+    ),
+    fetch_text_with_status(
+      app,
+      UPSTREAM_ISSUE_129_API_URL,
+      user_agent,
+      Some("application/vnd.github+json"),
+    )
+  );
+
+  let upstream_version = match upstream_rel_res {
+    Ok((200..=299, body)) => serde_json::from_str::<GithubRelease>(&body)
+      .ok()
+      .map(|r| clean_version(&r.tag_name).to_string())
+      .filter(|s| !s.is_empty()),
+    _ => None,
+  };
+
+  let issue_status = match issue_res {
     Ok((200..=299, body)) => serde_json::from_str::<GithubIssueStatus>(&body).ok(),
     _ => None,
   };
+
+  let up_ver_label = upstream_version
+    .as_deref()
+    .map(|v| format!("v{v}"))
+    .unwrap_or_else(|| "暂未获取".to_string());
 
   match issue_status {
     Some(st) if st.state.eq_ignore_ascii_case("closed") => {
       let reason = st.state_reason.as_deref().unwrap_or("completed");
       format!(
-        "【上游迁回提醒 · 只读检查】\n\
-         上游 Issue #129 已关闭（{reason}，评论 {} 条），上游最新正式版为 v{latest_version}。\n\
-         建议点击下方「Issue #129」与「发布页」确认修复已合入后，手动下载官方长期稳定版迁回。\n\
-         （当前 Fork 已禁用官方自动覆盖安装与前端热更新，防止误覆盖补丁。）",
+        "【叠号 OSS · Daiobs/maam-oss 白名单更新 + 上游迁回提醒】\n\
+         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
+         • 上游 ldjx7 最新正式版：{up_ver_label} ｜ Issue #129 已关闭（{reason}，评论 {} 条），建议确认修复后迁回官方稳定版。",
         st.comments
       )
     }
     Some(st) => {
       format!(
-        "【临时维护 Fork · 只读检查】\n\
-         上游最新正式版：v{latest_version} ｜ 上游 Issue #129 状态：{}（评论 {} 条，尚未修复）。\n\
-         当前版本已禁用官方自动覆盖安装与前端热更新，防止误覆盖 Issue #129 修复补丁。",
+        "【叠号 OSS · Daiobs/maam-oss 白名单更新】\n\
+         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
+         • 上游只读检查：ldjx7 最新正式版 {up_ver_label} ｜ Issue #129 状态 {}（评论 {} 条，尚未修复）。",
         st.state.to_ascii_uppercase(),
         st.comments
       )
     }
     None => {
       format!(
-        "【临时维护 Fork · 只读检查】\n\
-         上游最新正式版：v{latest_version} ｜ Issue #129 状态暂未获取到（可能受 GitHub API 限流或网络影响，可点下方按钮直达查看）。\n\
-         当前版本已禁用官方自动覆盖安装与前端热更新，防止误覆盖本地补丁。"
+        "【叠号 OSS · Daiobs/maam-oss 白名单更新】\n\
+         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
+         • 上游只读检查：ldjx7 最新正式版 {up_ver_label} ｜ Issue #129 状态暂未获取（可点击下方按钮直达查看）。"
       )
     }
   }
@@ -520,12 +595,26 @@ async fn enrich_update_result(
   user_agent: &str,
   mut res: UpdateCheckResult,
 ) -> UpdateCheckResult {
-  // Temporary OSS fork (maam-oss): read-only upstream release & Issue #129 check only.
-  // Never allow official installer auto-overwrite, min-version lockout, or official frontend hot-update.
-  res.download_url = None;
-  res.sha256 = None;
-  res.filename = None;
-  res.size = None;
+  // Temporary OSS fork (Daiobs/maam-oss):
+  // 1) Allow one-click auto-update ONLY for whitelisted Daiobs/maam-oss Release assets with valid SHA-256.
+  // 2) Keep min-version lockouts and official frontend hot-updates hard-disabled.
+  // 3) Prepend read-only upstream ldjx7 release & Issue #129 status reminder.
+  let valid_sha = extract_sha256_digest(res.sha256.as_deref());
+  let valid_url = res
+    .download_url
+    .as_deref()
+    .and_then(|u| validate_download_url(u).ok())
+    .map(|u| u.to_string());
+  if let (Some(url), Some(sha)) = (valid_url, valid_sha) {
+    res.download_url = Some(url);
+    res.sha256 = Some(sha);
+  } else {
+    res.download_url = None;
+    res.sha256 = None;
+    res.filename = None;
+    res.size = None;
+  }
+
   res.min_supported_version = None;
   res.min_version_enforce_at_ms = None;
   res.min_version_notice = None;
@@ -539,12 +628,12 @@ async fn enrich_update_result(
   res.hot_update_changed_bytes = 0;
   res.active_hot_version = None;
 
-  let banner = fetch_upstream_issue_129_banner(app, user_agent, &res.latest_version).await;
+  let banner = fetch_upstream_reminder_banner(app, user_agent).await;
   let orig = res.release_notes.trim().to_string();
   res.release_notes = if orig.is_empty() {
     banner
   } else {
-    format!("{banner}\n\n--- 上游 Release 说明 ---\n{orig}")
+    format!("{banner}\n\n--- Daiobs/maam-oss Release 说明 ---\n{orig}")
   };
   res
 }
@@ -596,25 +685,9 @@ fn manifest_to_update_result(
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
-  let current_version = app.package_info().version.to_string();
+  let current_version = current_fork_version(app);
   let platform_key = crate::platform::current_platform_name();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-
-  if let Some(srv_url) = server_releases_url() {
-    if let Ok((200..=299, body)) =
-      fetch_text_with_status(app, &srv_url, &user_agent, Some("application/json")).await
-    {
-      if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-        let manifest_val = val.get("manifest").cloned().unwrap_or(val);
-        if let Ok(manifest) = serde_json::from_value::<LatestManifest>(manifest_val) {
-          if let Some(res) = manifest_to_update_result(app, &current_version, platform_key, manifest)
-          {
-            return Ok(enrich_update_result(app, &user_agent, res).await);
-          }
-        }
-      }
-    }
-  }
+  let user_agent = format!("maam-oss/{current_version}");
 
   if let Ok((200..=299, body)) =
     fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
@@ -748,15 +821,14 @@ async fn download_to_updates_cache(
   std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
 
   let dest_path = updates_dir.join(filename);
-  let expected_hex = extract_sha256_digest(expected_sha256);
+  let expected_hex = extract_sha256_digest(expected_sha256)
+    .ok_or_else(|| "更新包缺少有效的 SHA-256 校验值，已拒绝下载".to_string())?;
 
-  if let Some(ref want) = expected_hex {
-    if dest_path.is_file() {
-      if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
-        if actual == *want {
-          let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-          return Ok((dest_path, len));
-        }
+  if dest_path.is_file() {
+    if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
+      if actual == expected_hex {
+        let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+        return Ok((dest_path, len));
       }
     }
   }
@@ -775,6 +847,9 @@ async fn download_to_updates_cache(
 
   if resp.url().scheme() != "https" {
     return Err("下载响应重定向到了非 HTTPS 地址".to_string());
+  }
+  if !resp.url().host_str().is_some_and(is_allowed_github_host) {
+    return Err("下载响应重定向到了非 GitHub 白名单主机".to_string());
   }
   if !resp.status().is_success() {
     return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
@@ -824,11 +899,9 @@ async fn download_to_updates_cache(
   );
 
   let actual_hex = format!("{:x}", hasher.finalize());
-  if let Some(want) = expected_hex {
-    if actual_hex != want {
-      let _ = std::fs::remove_file(&part_path);
-      return Err("更新包 SHA-256 校验失败，请重试".to_string());
-    }
+  if actual_hex != expected_hex {
+    let _ = std::fs::remove_file(&part_path);
+    return Err("更新包 SHA-256 校验失败，请重试".to_string());
   }
 
   if dest_path.exists() {
@@ -1121,13 +1194,66 @@ async fn install_windows_update(
 }
 
 pub async fn download_and_install_update(
-  _app: &AppHandle,
-  _req: InstallUpdateRequest,
+  app: &AppHandle,
+  req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
-  Err(
-    "当前为临时维护 Fork（叠号 OSS），已禁用官方自动覆盖安装以保护 Issue #129 修复补丁。如需迁回官方版，请点击「发布页」确认修复后手动下载安装。"
-      .to_string(),
-  )
+  let _guard = UpdateLockGuard::try_acquire()?;
+  let validated_url = validate_download_url(&req.download_url)?;
+  let expected_sha256 = extract_sha256_digest(req.sha256.as_deref())
+    .ok_or_else(|| "更新包缺少有效的 SHA-256 校验值，已拒绝安装".to_string())?;
+
+  #[cfg(desktop)]
+  {
+    let current_version = current_fork_version(app);
+    let user_agent = format!("maam-oss/{current_version}");
+    let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
+    let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
+
+    let (dest_path, downloaded) = download_to_updates_cache(
+      app,
+      validated_url.as_str(),
+      Some(&expected_sha256),
+      &filename,
+      &user_agent,
+    )
+    .await
+    .map_err(|e| {
+      emit_progress(app, "error", 0, None, None, &e);
+      e
+    })?;
+
+    #[cfg(windows)]
+    {
+      return install_windows_update(app, &dest_path, downloaded)
+        .await
+        .map_err(|e| {
+          emit_progress(app, "error", downloaded, Some(downloaded), None, &e);
+          e
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      return install_macos_update(app, &dest_path, downloaded)
+        .await
+        .map_err(|e| {
+          emit_progress(app, "error", downloaded, Some(downloaded), None, &e);
+          e
+        });
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+      let _ = (dest_path, downloaded);
+      Err("当前桌面平台暂不支持自动安装，请前往 Daiobs/maam-oss 发布页手动下载".to_string())
+    }
+  }
+
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, validated_url, expected_sha256);
+    Err("当前平台暂不支持自动更新，请前往 Daiobs/maam-oss 发布页手动下载".to_string())
+  }
 }
 
 pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), String> {
@@ -1761,5 +1887,54 @@ mod tests {
     let flat: serde_json::Value = serde_json::from_str(raw).expect("flat json");
     let parsed_flat = parse_remote_thanks_config(flat).expect("parse flat thanks");
     assert_eq!(parsed_flat.wechat.len(), 1);
+  }
+
+  #[test]
+  fn oss_version_comparison_orders_fork_revisions_accurately() {
+    assert!(is_newer_version("0.9.14-beta.1", "0.9.14"));
+    assert!(is_newer_version("0.9.14", "0.9.14-oss.1"));
+    assert!(is_newer_version("0.9.14-oss.1", "0.9.14-oss.2"));
+    assert!(is_newer_version("0.9.14-oss.9", "0.9.14-oss.10"));
+    assert!(is_newer_version("0.9.13-oss.2", "0.9.14-oss.1"));
+    assert!(is_newer_version("0.9.14-oss.10", "0.9.15-oss.1"));
+    assert!(!is_newer_version("0.9.14-oss.2", "0.9.14-oss.2"));
+    assert!(!is_newer_version("0.9.14-oss.2", "0.9.14-oss.1"));
+    assert!(!is_newer_version("0.9.14-oss.1", "0.9.14"));
+    assert!(!is_newer_version("0.9.14-oss.1", "0.9.13-oss.9"));
+  }
+
+  #[test]
+  fn download_url_whitelist_allows_only_daiobs_maam_oss_releases() {
+    assert!(validate_download_url(
+      "https://github.com/Daiobs/maam-oss/releases/download/v0.9.14-oss.1/maam-oss-windows-x64-setup.exe"
+    )
+    .is_ok());
+    assert!(validate_download_url(
+      "https://github.com/daiobs/maam-oss/releases/download/v0.9.14-oss.2/maam-oss-macos-universal.dmg"
+    )
+    .is_ok());
+
+    // Reject upstream repo, arbitrary hosts, HTTP, path traversal, and query params
+    assert!(validate_download_url(
+      "https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.9.14/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "http://github.com/Daiobs/maam-oss/releases/download/v0.9.14-oss.1/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "https://github.com/Daiobs/maam-oss/releases/download/../ldjx7/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "https://github.com/Daiobs/maam-oss/releases/download/v0.9.14-oss.1/setup.exe?foo=1"
+    )
+    .is_err());
+    assert!(validate_download_url(
+      "https://evil.example.com/Daiobs/maam-oss/releases/download/v0.9.14-oss.1/setup.exe"
+    )
+    .is_err());
+    assert!(validate_download_url("http://127.0.0.1:8080/setup.exe").is_err());
   }
 }

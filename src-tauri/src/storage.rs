@@ -232,6 +232,18 @@ pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 4;
 pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
 pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 30;
 pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
+pub const DEFAULT_MEDIA_CACHE_MAX_MB: u32 = 4096;
+pub const MIN_MEDIA_CACHE_MAX_MB: u32 = 512;
+pub const MAX_MEDIA_CACHE_MAX_MB: u32 = 32768;
+pub const DEFAULT_MEDIA_CACHE_MAX_FILES: u32 = 2000;
+pub const MIN_MEDIA_CACHE_MAX_FILES: u32 = 400;
+pub const MAX_MEDIA_CACHE_MAX_FILES: u32 = 10000;
+pub const DEFAULT_PROTOCOL_PROBE_CONCURRENCY: u8 = 12;
+pub const MIN_PROTOCOL_PROBE_CONCURRENCY: u8 = 1;
+pub const MAX_PROTOCOL_PROBE_CONCURRENCY: u8 = 32;
+pub const DEFAULT_LOCAL_MCP_MAX_TASKS: u16 = 500;
+pub const MIN_LOCAL_MCP_MAX_TASKS: u16 = 100;
+pub const MAX_LOCAL_MCP_MAX_TASKS: u16 = 5000;
 
 pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
   raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
@@ -241,12 +253,44 @@ pub fn normalize_idle_reclaim_mins(raw: u16) -> u16 {
   raw.min(MAX_IDLE_RECLAIM_MINS)
 }
 
+pub fn normalize_media_cache_max_mb(raw: u32) -> u32 {
+  raw.clamp(MIN_MEDIA_CACHE_MAX_MB, MAX_MEDIA_CACHE_MAX_MB)
+}
+
+pub fn normalize_media_cache_max_files(raw: u32) -> u32 {
+  raw.clamp(MIN_MEDIA_CACHE_MAX_FILES, MAX_MEDIA_CACHE_MAX_FILES)
+}
+
+pub fn normalize_protocol_probe_concurrency(raw: u8) -> u8 {
+  raw.clamp(MIN_PROTOCOL_PROBE_CONCURRENCY, MAX_PROTOCOL_PROBE_CONCURRENCY)
+}
+
+pub fn normalize_local_mcp_max_tasks(raw: u16) -> u16 {
+  raw.clamp(MIN_LOCAL_MCP_MAX_TASKS, MAX_LOCAL_MCP_MAX_TASKS)
+}
+
 fn default_max_warm_desktop_views() -> u8 {
   DEFAULT_WARM_DESKTOP_VIEWS
 }
 
 fn default_idle_reclaim_mins() -> u16 {
   DEFAULT_IDLE_RECLAIM_MINS
+}
+
+fn default_media_cache_max_mb() -> u32 {
+  DEFAULT_MEDIA_CACHE_MAX_MB
+}
+
+fn default_media_cache_max_files() -> u32 {
+  DEFAULT_MEDIA_CACHE_MAX_FILES
+}
+
+fn default_protocol_probe_concurrency() -> u8 {
+  DEFAULT_PROTOCOL_PROBE_CONCURRENCY
+}
+
+fn default_local_mcp_max_tasks() -> u16 {
+  DEFAULT_LOCAL_MCP_MAX_TASKS
 }
 
 pub fn normalize_ui_zoom_percent(raw: u16) -> u16 {
@@ -678,6 +722,10 @@ pub struct LocalMcpServerConfig {
   pub port: u16,
   #[serde(default)]
   pub token: String,
+  #[serde(default = "default_local_mcp_max_tasks")]
+  pub max_tasks: u16,
+  #[serde(default)]
+  pub default_new_session: bool,
 }
 
 impl Default for LocalMcpServerConfig {
@@ -686,6 +734,8 @@ impl Default for LocalMcpServerConfig {
       enabled: false,
       port: default_local_mcp_port(),
       token: String::new(),
+      max_tasks: default_local_mcp_max_tasks(),
+      default_new_session: false,
     }
   }
 }
@@ -699,6 +749,10 @@ pub struct LocalMcpStatus {
   pub port: u16,
   pub token: String,
   pub endpoint: String,
+  #[serde(default = "default_local_mcp_max_tasks")]
+  pub max_tasks: u16,
+  #[serde(default)]
+  pub default_new_session: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub last_error: Option<String>,
 }
@@ -801,6 +855,14 @@ pub struct AppSettings {
   pub idle_reclaim_mins: u16,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
+  #[serde(default = "default_media_cache_max_mb")]
+  pub media_cache_max_mb: u32,
+  #[serde(default = "default_media_cache_max_files")]
+  pub media_cache_max_files: u32,
+  #[serde(default = "default_protocol_probe_concurrency")]
+  pub protocol_probe_concurrency: u8,
+  #[serde(default = "default_true")]
+  pub startup_refresh_lightweight_muse: bool,
   #[serde(default = "default_true")]
   pub enable_protocol_transport: bool,
   #[serde(default = "default_true")]
@@ -875,6 +937,10 @@ impl Default for AppSettings {
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
+      media_cache_max_mb: default_media_cache_max_mb(),
+      media_cache_max_files: default_media_cache_max_files(),
+      protocol_probe_concurrency: default_protocol_probe_concurrency(),
+      startup_refresh_lightweight_muse: true,
       enable_protocol_transport: true,
       reply_notification_enabled: true,
       reply_sound_enabled: true,
@@ -2507,6 +2573,37 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     {
       settings.silent_sync_interval_mins = interval.min(120) as u16;
     }
+    if let Some(max_mb) = settings_obj
+      .get("mediaCacheMaxMb")
+      .or_else(|| settings_obj.get("media_cache_max_mb"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.media_cache_max_mb =
+        normalize_media_cache_max_mb(max_mb.min(u32::MAX as u64) as u32);
+    }
+    if let Some(max_files) = settings_obj
+      .get("mediaCacheMaxFiles")
+      .or_else(|| settings_obj.get("media_cache_max_files"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.media_cache_max_files =
+        normalize_media_cache_max_files(max_files.min(u32::MAX as u64) as u32);
+    }
+    if let Some(conc) = settings_obj
+      .get("protocolProbeConcurrency")
+      .or_else(|| settings_obj.get("protocol_probe_concurrency"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.protocol_probe_concurrency =
+        normalize_protocol_probe_concurrency(conc.min(u8::MAX as u64) as u8);
+    }
+    if let Some(startup_ref) = settings_obj
+      .get("startupRefreshLightweightMuse")
+      .or_else(|| settings_obj.get("startup_refresh_lightweight_muse"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.startup_refresh_lightweight_muse = startup_ref;
+    }
     if let Some(proto) = settings_obj
       .get("enableProtocolTransport")
       .or_else(|| settings_obj.get("enable_protocol_transport"))
@@ -2878,6 +2975,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           parsed_lm.port = default_local_mcp_port();
         }
         parsed_lm.token = parsed_lm.token.trim().to_string();
+        parsed_lm.max_tasks = normalize_local_mcp_max_tasks(parsed_lm.max_tasks);
         settings.local_mcp = parsed_lm;
       }
     }
@@ -4842,5 +4940,52 @@ mod tests {
       migrated_consented.settings.telemetry_consent_version,
       CURRENT_TELEMETRY_CONSENT_VERSION
     );
+  }
+
+  #[test]
+  fn migrate_scale_and_mcp_runtime_settings_defaults_and_clamping() {
+    use super::{
+      DEFAULT_LOCAL_MCP_MAX_TASKS, DEFAULT_MEDIA_CACHE_MAX_FILES, DEFAULT_MEDIA_CACHE_MAX_MB,
+      DEFAULT_PROTOCOL_PROBE_CONCURRENCY, MAX_LOCAL_MCP_MAX_TASKS, MAX_MEDIA_CACHE_MAX_MB,
+      MAX_PROTOCOL_PROBE_CONCURRENCY, MIN_MEDIA_CACHE_MAX_FILES,
+    };
+    // 1. Legacy payload without new keys uses safe defaults
+    let legacy = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": {
+        "localMcp": { "enabled": true, "port": 19732 }
+      }
+    });
+    let (legacy_store, _) = migrate_from_value(legacy).expect("migrate legacy settings");
+    assert_eq!(legacy_store.settings.media_cache_max_mb, DEFAULT_MEDIA_CACHE_MAX_MB);
+    assert_eq!(legacy_store.settings.media_cache_max_files, DEFAULT_MEDIA_CACHE_MAX_FILES);
+    assert_eq!(legacy_store.settings.protocol_probe_concurrency, DEFAULT_PROTOCOL_PROBE_CONCURRENCY);
+    assert!(legacy_store.settings.startup_refresh_lightweight_muse);
+    assert_eq!(legacy_store.settings.local_mcp.max_tasks, DEFAULT_LOCAL_MCP_MAX_TASKS);
+    assert!(!legacy_store.settings.local_mcp.default_new_session);
+
+    // 2. Out-of-range values are clamped cleanly
+    let custom = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": {
+        "mediaCacheMaxMb": 999999,
+        "mediaCacheMaxFiles": 10,
+        "protocolProbeConcurrency": 99,
+        "startupRefreshLightweightMuse": false,
+        "localMcp": {
+          "enabled": true,
+          "port": 19732,
+          "maxTasks": 9000,
+          "defaultNewSession": true
+        }
+      }
+    });
+    let (custom_store, _) = migrate_from_value(custom).expect("migrate custom settings");
+    assert_eq!(custom_store.settings.media_cache_max_mb, MAX_MEDIA_CACHE_MAX_MB);
+    assert_eq!(custom_store.settings.media_cache_max_files, MIN_MEDIA_CACHE_MAX_FILES);
+    assert_eq!(custom_store.settings.protocol_probe_concurrency, MAX_PROTOCOL_PROBE_CONCURRENCY);
+    assert!(!custom_store.settings.startup_refresh_lightweight_muse);
+    assert_eq!(custom_store.settings.local_mcp.max_tasks, MAX_LOCAL_MCP_MAX_TASKS);
+    assert!(custom_store.settings.local_mcp.default_new_session);
   }
 }

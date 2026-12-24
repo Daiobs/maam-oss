@@ -1213,6 +1213,10 @@ impl SessionManager {
     crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
     crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
+    Self::set_media_cache_limits(
+      loaded.store.settings.media_cache_max_mb,
+      loaded.store.settings.media_cache_max_files,
+    );
     crate::observability::log_event(
       "INFO",
       "app",
@@ -1419,6 +1423,62 @@ impl SessionManager {
         remote_hosts: HashMap::new(),
         last_direct_stream_push_ms: HashMap::new(),
       }),
+    }
+  }
+
+  pub(super) fn should_probe_startup_lightweight_account(
+    acc: &AccountRecord,
+    include_muse_hark: bool,
+  ) -> bool {
+    if acc.auth_state == AuthState::LoggedOut {
+      return false;
+    }
+    acc.provider_id.is_cue()
+      || (acc.lightweight_chat
+        && (acc.provider_id.is_xiaodou()
+          || acc.provider_id.is_dot()
+          || (include_muse_hark && (acc.provider_id.is_muse() || acc.provider_id.is_hark()))))
+  }
+
+  pub(super) fn should_probe_silent_sync_lightweight_account(acc: &AccountRecord) -> bool {
+    acc.auth_state != AuthState::LoggedOut
+      && acc.lightweight_chat
+      && (acc.provider_id.is_hark()
+        || acc.provider_id.is_muse()
+        || acc.provider_id.is_xiaodou()
+        || acc.provider_id.is_dot()
+        || acc.provider_id.is_gemini())
+  }
+
+  pub(super) async fn protocol_probe_concurrency(&self) -> usize {
+    let locked = self.inner.lock().await;
+    crate::storage::normalize_protocol_probe_concurrency(
+      locked.store.settings.protocol_probe_concurrency,
+    ) as usize
+  }
+
+  pub(super) async fn probe_imported_account_once(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+  ) {
+    if key.provider_id.is_cue() {
+      let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        self.refresh_cue_account_status(app, &key.uuid),
+      )
+      .await;
+    } else if key.provider_id.is_xiaodou()
+      || key.provider_id.is_dot()
+      || key.provider_id.is_gemini()
+      || key.provider_id.is_hark()
+      || key.provider_id.is_muse()
+    {
+      let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        self.refresh_lightweight_account_status(app, key.clone(), false),
+      )
+      .await;
     }
   }
 
@@ -3348,30 +3408,52 @@ impl SessionManager {
       mgr_periodic
         .run_cloud_auto_pull(&app_periodic, true)
         .await;
-      let lw_keys: Vec<AccountKey> = {
+      let (lw_keys, probe_concurrency): (Vec<AccountKey>, usize) = {
         let locked = mgr_periodic.inner.lock().await;
-        locked
+        let include_muse_hark = locked.store.settings.startup_refresh_lightweight_muse;
+        let conc = crate::storage::normalize_protocol_probe_concurrency(
+          locked.store.settings.protocol_probe_concurrency,
+        ) as usize;
+        let keys = locked
           .store
           .accounts
           .iter()
-          .filter(|a| {
-            a.auth_state == AuthState::Authenticated
-              && (a.provider_id.is_cue()
-                || ((a.provider_id.is_xiaodou() || a.provider_id.is_dot()) && a.lightweight_chat))
-          })
+          .filter(|a| Self::should_probe_startup_lightweight_account(a, include_muse_hark))
           .map(|a| AccountKey {
             provider_id: a.provider_id.clone(),
             uuid: a.uuid.clone(),
           })
-          .collect()
+          .collect();
+        (keys, conc)
       };
-      for key in lw_keys {
-        if key.provider_id.is_cue() {
-          let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
-        } else {
-          let _ = mgr_periodic
-            .refresh_lightweight_account_status(&app_periodic, key, false)
-            .await;
+      if !lw_keys.is_empty() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(probe_concurrency));
+        let mut handles = Vec::with_capacity(lw_keys.len());
+        for key in lw_keys {
+          let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+          };
+          let mgr_item = Arc::clone(&mgr_periodic);
+          let app_item = app_periodic.clone();
+          handles.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            if key.provider_id.is_cue() {
+              let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                mgr_item.refresh_cue_account_status(&app_item, &key.uuid),
+              )
+              .await;
+            } else {
+              let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                mgr_item.refresh_lightweight_account_status(&app_item, key, false),
+              )
+              .await;
+            }
+          }));
+        }
+        for h in handles {
+          let _ = h.await;
         }
       }
       mgr_periodic

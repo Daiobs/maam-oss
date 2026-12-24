@@ -251,6 +251,8 @@ export interface LocalMcpServerConfig {
   enabled: boolean;
   port: number;
   token: string;
+  maxTasks?: number;
+  defaultNewSession?: boolean;
 }
 
 export interface LocalMcpStatus {
@@ -260,6 +262,8 @@ export interface LocalMcpStatus {
   port: number;
   token: string;
   endpoint: string;
+  maxTasks?: number;
+  defaultNewSession?: boolean;
   lastError?: string | null;
 }
 
@@ -334,6 +338,10 @@ export interface AppSettings {
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
   silentSyncIntervalMins: number;
+  mediaCacheMaxMb?: number;
+  mediaCacheMaxFiles?: number;
+  protocolProbeConcurrency?: number;
+  startupRefreshLightweightMuse?: boolean;
   enableProtocolTransport?: boolean;
   uiZoomPercent?: number;
   downloadDirectory?: string;
