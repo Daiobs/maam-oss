@@ -20,6 +20,12 @@
 4. **补丁 3（禁用官方自动覆盖安装与前端热更新，保留只读上游追踪）**
    - `src-tauri/src/updater.rs` & `src-tauri/src/hot_update.rs` & `src/main.ts`：彻底禁用官方覆盖安装、最低版本锁屏与官方前端增量热更新，防止补丁被覆盖；同时保留「检查更新」面板对上游 `ldjx7/multi-agent-account-manager` 最新 Release 与 **Issue #129 状态**的只读检查及一键跳转。
 
+5. **补丁 4（本地 MCP 通用只读代理池元数据透传与异步任务扩容 · `v0.9.13-oss.2`）**
+   - 全部改动收敛在 `src-tauri/src/mcp_bridge.rs` 单文件（100% 业务中立，不改动 `store.json` / `.maam` 存档结构）：
+     - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` 与 `proxy_pool_name`，新增可选筛选参数 `proxy_pool_id`（精确）与 `proxy_pool_name`（大小写不敏感精确），绝不暴露代理地址、订阅或凭据。
+     - 新增只读工具 `diehao_list_proxy_pools`（支持可选 `provider_id` 过滤），返回各代理池 `id` / `name` / `timezone` / `account_count` 以及 `unassigned_account_count`。
+     - 将 `store_mcp_task` 本地 MCP 异步任务缓存上限由 `100` 扩展至 `MAX_LOCAL_MCP_TASKS = 500`。
+
 ---
 
 ## 二、云端构建（GitHub Actions）
