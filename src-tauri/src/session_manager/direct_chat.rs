@@ -1840,6 +1840,27 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
+    self
+      .send_direct_message_with_options(
+        app,
+        raw_provider,
+        raw_uuid,
+        raw_content,
+        attachments,
+        false,
+      )
+      .await
+  }
+
+  pub async fn send_direct_message_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_content: &str,
+    attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    new_session: bool,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
       && !provider_id.is_hark()
@@ -2072,22 +2093,38 @@ impl SessionManager {
           }
         }
       }
-      let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
-      let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
+      let bound_thread = if new_session {
+        None
+      } else {
+        locked.store.cue_direct_chats[pos].thread_url.clone()
+      };
+      let last_remote_event_id = if new_session {
+        None
+      } else {
+        locked.store.cue_direct_chats[pos].last_remote_event_id.clone()
+      };
       let mut ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
         let base_p = if content.is_empty() && !atts.is_empty() {
           "请查看并处理我上传的附件。"
         } else {
           content.as_str()
         };
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p)
-          .or_else(|| {
-            if content.is_empty() && !atts.is_empty() {
-              Some(base_p.to_string())
-            } else {
-              None
-            }
-          })
+        if new_session {
+          if content.is_empty() && !atts.is_empty() {
+            Some(base_p.to_string())
+          } else {
+            None
+          }
+        } else {
+          Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p)
+            .or_else(|| {
+              if content.is_empty() && !atts.is_empty() {
+                Some(base_p.to_string())
+              } else {
+                None
+              }
+            })
+        }
       } else if key.provider_id.is_cue() {
         active_cue_agent
           .as_ref()
@@ -2216,7 +2253,7 @@ impl SessionManager {
     crate::observability::record_feature("chat.direct.send");
     crate::observability::record_feature(&format!("provider.{}", key.provider_id.as_str()));
     if remote_target_device_id.is_none() {
-      self.dispatch_direct_turn_with_brain_targets(
+      self.dispatch_direct_turn_with_brain_targets_and_options(
         app,
         key,
         proxy_url,
@@ -2231,6 +2268,7 @@ impl SessionManager {
         Some(user_msg_id),
         assistant_msg_id,
         true,
+        new_session,
       );
     }
 
@@ -2702,6 +2740,44 @@ impl SessionManager {
     user_msg_id: Option<String>,
     assistant_msg_id: String,
     allow_read_followup: bool,
+  ) {
+    self.dispatch_direct_turn_with_brain_targets_and_options(
+      app,
+      key,
+      proxy_url,
+      timezone,
+      external_agent,
+      brain_targets,
+      content,
+      attachments,
+      bound_thread_url,
+      last_remote_event_id,
+      context_prompt,
+      user_msg_id,
+      assistant_msg_id,
+      allow_read_followup,
+      false,
+    );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn dispatch_direct_turn_with_brain_targets_and_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    proxy_url: Option<Url>,
+    timezone: Option<String>,
+    external_agent: Option<ExternalAgentRecord>,
+    brain_targets: Vec<ResolvedBrainTarget>,
+    content: String,
+    attachments: Vec<crate::protocol_client::DirectUploadAttachment>,
+    bound_thread_url: Option<String>,
+    last_remote_event_id: Option<String>,
+    context_prompt: Option<String>,
+    user_msg_id: Option<String>,
+    assistant_msg_id: String,
+    allow_read_followup: bool,
+    ephemeral_session: bool,
   ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
@@ -3473,7 +3549,7 @@ impl SessionManager {
             let clear_ctx = {
               let mut locked = mgr.inner.lock().await;
               locked.xiaodou_pending_clear.remove(&key)
-            };
+            } || ephemeral_session;
             let xd_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_xiaodou::send_and_stream_reply_with_attachments_in_channel(
               proxy_url.as_ref(),
@@ -3629,15 +3705,17 @@ impl SessionManager {
                 && c.account_uuid == key.uuid
             }) {
               let in_active_topic = chat.messages.iter().any(|m| m.id == assistant_msg_id);
-              if let Some(eid) = last_ev_id {
-                if in_active_topic {
-                  chat.last_remote_event_id = Some(eid);
-                } else if let Some(topic) = chat
-                  .archived_topics
-                  .iter_mut()
-                  .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
-                {
-                  topic.last_remote_event_id = Some(eid);
+              if !ephemeral_session {
+                if let Some(eid) = last_ev_id {
+                  if in_active_topic {
+                    chat.last_remote_event_id = Some(eid);
+                  } else if let Some(topic) = chat
+                    .archived_topics
+                    .iter_mut()
+                    .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+                  {
+                    topic.last_remote_event_id = Some(eid);
+                  }
                 }
               }
               if let Some(ref urid) = user_rid {
@@ -3699,7 +3777,7 @@ impl SessionManager {
               Some(reply.text),
               Some(None),
               media,
-              if switched_to_alias.is_some() {
+              if switched_to_alias.is_some() || ephemeral_session {
                 None
               } else {
                 reply.thread_url

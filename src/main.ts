@@ -770,6 +770,10 @@ type ModalMode =
       maxWarmDesktopViews: number;
       idleReclaimMins: number;
       silentSyncIntervalMins: number;
+      mediaCacheMaxMb: number;
+      mediaCacheMaxFiles: number;
+      protocolProbeConcurrency: number;
+      startupRefreshLightweightMuse: boolean;
       enableProtocolTransport: boolean;
       museVideoAutoSwitchEnabled: boolean;
       museVideoSwitchScope: "same_group" | "specific_group" | "all";
@@ -819,6 +823,8 @@ type ModalMode =
       cuPerms?: DesktopPermissionStatus | null;
       localMcpEnabledDraft: boolean;
       localMcpPortDraft: number;
+      localMcpMaxTasksDraft: number;
+      localMcpDefaultNewSessionDraft: boolean;
       localMcpStatus?: LocalMcpStatus | null;
       mcpNameDraft: string;
       mcpTransportDraft: McpTransportKind;
@@ -2505,6 +2511,7 @@ const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" 
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 const PROJECT_GITHUB_URL = "https://github.com/ldjx7/multi-agent-account-manager";
+const UPSTREAM_RELEASES_URL = "https://github.com/ldjx7/multi-agent-account-manager/releases";
 const UPSTREAM_ISSUE_129_URL = "https://github.com/ldjx7/multi-agent-account-manager/issues/129";
 const ICON_GITHUB = `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
@@ -11164,7 +11171,11 @@ function renderUpdateModal(): string {
     const noteText = res.releaseNotes.trim();
     if (hasUpdate) {
       bodyHtml += `<div class="update-notes">${escapeHtml(noteText || t("包含稳定性改进与问题修复。"))}</div>`;
-      bodyHtml += `<div class="modal-desc">${tHtml("当前为临时维护 Fork（叠号 OSS），已禁用自动覆盖安装与热更新；请点击「Issue #129」与「发布页」确认修复后手动下载官方版。")}</div>`;
+      if (res.downloadUrl) {
+        bodyHtml += `<div class="modal-desc">${tHtml("自动更新受白名单与 SHA-256 强制校验保护，仅从 Daiobs/maam-oss 下载，不会拉取官方覆盖包或热更新。")}</div>`;
+      } else {
+        bodyHtml += `<div class="modal-desc">${tHtml("检测到 Daiobs/maam-oss 新版本，但当前平台暂未提供带 SHA-256 校验的安装包，请点击「Fork 发布页」手动下载。")}</div>`;
+      }
     } else {
       bodyHtml += `<div class="update-notes">${escapeHtml(noteText || t("当前已是最新版本。"))}</div>`;
     }
@@ -11221,7 +11232,7 @@ function renderUpdateModal(): string {
       }</button>`;
 
   const pageBtn = res?.releasePageUrl
-    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("发布页")}</button>`
+    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("Fork 发布页")}</button>`
     : "";
 
   return `
@@ -11232,7 +11243,7 @@ function renderUpdateModal(): string {
         ${bodyHtml}
         <div class="modal-footer">
           ${res?.forceUpdateRequired ? "" : `<button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>`}
-          <button id="update-github-btn" class="btn" type="button">GitHub</button>
+          <button id="update-upstream-btn" class="btn" type="button">${tHtml("上游 Releases")}</button>
           <button id="update-issue129-btn" class="btn" type="button">Issue #129</button>
           ${pageBtn}
           ${primaryBtn}
@@ -12749,6 +12760,55 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
         <div class="modal-hint">${tHtml("窗口切回与定时检查均受此间隔限制；设为 0 则仅手动刷新。")}</div>
       </div>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-probe-concurrency-input">${tHtml("后台协议探活并发数")}</label>
+        </div>
+        <input id="modal-probe-concurrency-input" class="modal-input" type="number" min="1" max="32" step="1" value="${escapeHtml(String(modal.protocolProbeConcurrency))}" ${saving ? "disabled" : ""} />
+        <div class="preset-chips">
+          ${[
+            { val: 4, label: t("4 保守") },
+            { val: 8, label: t("8 均衡") },
+            { val: 12, label: t("12 推荐") },
+            { val: 24, label: t("24 极速") },
+          ]
+            .map(
+              (p) =>
+                `<button class="preset-chip" data-probe-concurrency-preset="${p.val}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="modal-hint">${tHtml("批量导入 .maam、冷启动刷新与保活探活时的最大并发数（1–32）。多号（50–100+）推荐 12–24；同代理多号可适当调低。")}</div>
+      </div>
+      <label class="setting-row" for="modal-startup-refresh-lw-checkbox">
+        <span class="setting-label">${tHtml("启动时自动并发刷新轻量 Muse / Hark 账号余额与灰号状态")}</span>
+        <input id="modal-startup-refresh-lw-checkbox" class="setting-checkbox" type="checkbox" ${modal.startupRefreshLightweightMuse ? "checked" : ""} ${saving ? "disabled" : ""} />
+      </label>
+      <div class="modal-hint">${tHtml("开启后，应用重启时在后台并发刷新轻量模式 Muse / Hark 账号（含待检测灰号）状态与积分余额。")}</div>
+      <div class="setting-field">
+        <div class="setting-field-head">
+          <label class="modal-desc" for="modal-media-cache-mb-input">${tHtml("媒体缓存容量上限（MB）")}</label>
+        </div>
+        <input id="modal-media-cache-mb-input" class="modal-input" type="number" min="512" max="32768" step="256" value="${escapeHtml(String(modal.mediaCacheMaxMb))}" ${saving ? "disabled" : ""} />
+        <div class="preset-chips">
+          ${[
+            { val: 1024, label: "1 GB" },
+            { val: 4096, label: "4 GB" },
+            { val: 8192, label: "8 GB" },
+            { val: 16384, label: "16 GB" },
+          ]
+            .map(
+              (p) =>
+                `<button class="preset-chip" data-media-cache-mb-preset="${p.val}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="setting-field-head" style="margin-top:8px;">
+          <label class="modal-desc" for="modal-media-cache-files-input">${tHtml("媒体缓存文件数上限")}</label>
+        </div>
+        <input id="modal-media-cache-files-input" class="modal-input" type="number" min="400" max="10000" step="100" value="${escapeHtml(String(modal.mediaCacheMaxFiles))}" ${saving ? "disabled" : ""} />
+        <div class="modal-hint">${tHtml("批量生图/视频时，本地 media_cache 超出任一上限后自动清理 10 分钟前最旧文件至上限的 75%（容量 512–32768 MB，文件数 400–10000）。")}</div>
+      </div>
       ` : ""}
     `;
 
@@ -13316,11 +13376,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <label class="modal-desc" for="mcp-local-port">${tHtml("监听端口")}</label>
             <input id="mcp-local-port" class="modal-input" type="number" min="1024" max="65535" value="${modal.localMcpPortDraft}" ${saving ? "disabled" : ""} />
           </div>
+          <div class="cu-field cu-field-sm">
+            <label class="modal-desc" for="mcp-local-max-tasks">${tHtml("异步任务缓存上限")}</label>
+            <input id="mcp-local-max-tasks" class="modal-input" type="number" min="100" max="5000" step="50" value="${modal.localMcpMaxTasksDraft}" ${saving ? "disabled" : ""} />
+          </div>
           <div class="cu-field">
             <label class="modal-desc">${tHtml("服务地址")}</label>
             <input class="modal-input" readonly value="${escapeHtml(localMcpSt?.endpoint || `http://127.0.0.1:${modal.localMcpPortDraft}/mcp`)}" />
           </div>
         </div>
+        <label class="modal-check-row">
+          <input id="mcp-local-default-new-session" class="setting-checkbox" type="checkbox" ${modal.localMcpDefaultNewSessionDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+          <span>${tHtml("默认以独立新会话执行 MCP 任务（不拼接历史上下文、不覆盖原线程；单次调用仍可用 new_session 参数覆盖）")}</span>
+        </label>
         <div class="mcp-btn-row">
           <button id="mcp-local-save-btn" class="mini-btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("保存本地服务")}</button>
           <button id="mcp-local-regen-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
@@ -23515,8 +23583,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelector("#update-github-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
+  document.querySelector("#update-upstream-btn")?.addEventListener("click", () => {
+    void invoke("open_external_url", { url: UPSTREAM_RELEASES_URL }).catch(() => {});
   });
 
   document.querySelector("#topbar-thanks-btn")?.addEventListener("click", () => {
@@ -25766,6 +25834,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ),
       idleReclaimMins: Math.max(0, Math.min(180, state.settings.idleReclaimMins ?? 30)),
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
+      mediaCacheMaxMb: Math.max(512, Math.min(32768, state.settings.mediaCacheMaxMb ?? 4096)),
+      mediaCacheMaxFiles: Math.max(400, Math.min(10000, state.settings.mediaCacheMaxFiles ?? 2000)),
+      protocolProbeConcurrency: Math.max(1, Math.min(32, state.settings.protocolProbeConcurrency ?? 12)),
+      startupRefreshLightweightMuse: state.settings.startupRefreshLightweightMuse ?? true,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
       museVideoAutoSwitchEnabled: Boolean(state.settings.museVideoAutoSwitchEnabled),
       museVideoSwitchScope:
@@ -25842,6 +25914,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cuPerms: null,
       localMcpEnabledDraft: Boolean(lm?.enabled),
       localMcpPortDraft: lm?.port ?? 19732,
+      localMcpMaxTasksDraft: Math.max(100, Math.min(5000, lm?.maxTasks ?? 500)),
+      localMcpDefaultNewSessionDraft: Boolean(lm?.defaultNewSession),
       localMcpStatus: null,
       mcpNameDraft: "",
       mcpTransportDraft: "stdio",
@@ -25890,6 +25964,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       startImStatusPolling(openingModal);
       const initMcpEnabled = openingModal.localMcpEnabledDraft;
       const initMcpPort = openingModal.localMcpPortDraft;
+      const initMcpMaxTasks = openingModal.localMcpMaxTasksDraft;
+      const initMcpDefaultNewSession = openingModal.localMcpDefaultNewSessionDraft;
       const initGwEnabled = openingModal.gwEnabledDraft;
       const initGwPort = openingModal.gwPortDraft;
       const initGwAllowLan = openingModal.gwAllowLanDraft;
@@ -25915,6 +25991,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
             if (openingModal.localMcpPortDraft === initMcpPort) {
               openingModal.localMcpPortDraft = mcpSt.port;
+            }
+            if (
+              typeof mcpSt.maxTasks === "number" &&
+              openingModal.localMcpMaxTasksDraft === initMcpMaxTasks
+            ) {
+              openingModal.localMcpMaxTasksDraft = mcpSt.maxTasks;
+            }
+            if (
+              typeof mcpSt.defaultNewSession === "boolean" &&
+              openingModal.localMcpDefaultNewSessionDraft === initMcpDefaultNewSession
+            ) {
+              openingModal.localMcpDefaultNewSessionDraft = mcpSt.defaultNewSession;
             }
           }
           if (gwSt) {
@@ -31088,6 +31176,63 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector<HTMLInputElement>("#modal-probe-concurrency-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.protocolProbeConcurrency = Number.isFinite(parsed)
+        ? Math.min(32, Math.max(1, parsed))
+        : 12;
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-probe-concurrency-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const parsed = Number.parseInt(btn.dataset.probeConcurrencyPreset ?? "12", 10);
+      modal.protocolProbeConcurrency = Number.isFinite(parsed)
+        ? Math.min(32, Math.max(1, parsed))
+        : 12;
+      const input = document.querySelector<HTMLInputElement>("#modal-probe-concurrency-input");
+      if (input) input.value = String(modal.protocolProbeConcurrency);
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-startup-refresh-lw-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.startupRefreshLightweightMuse = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-media-cache-mb-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.mediaCacheMaxMb = Number.isFinite(parsed)
+        ? Math.min(32768, Math.max(512, parsed))
+        : 4096;
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-media-cache-mb-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const parsed = Number.parseInt(btn.dataset.mediaCacheMbPreset ?? "4096", 10);
+      modal.mediaCacheMaxMb = Number.isFinite(parsed)
+        ? Math.min(32768, Math.max(512, parsed))
+        : 4096;
+      const input = document.querySelector<HTMLInputElement>("#modal-media-cache-mb-input");
+      if (input) input.value = String(modal.mediaCacheMaxMb);
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-media-cache-files-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.mediaCacheMaxFiles = Number.isFinite(parsed)
+        ? Math.min(10000, Math.max(400, parsed))
+        : 2000;
+    }
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-add-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "add" || modal.saving) return;
@@ -32160,6 +32305,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const val = Number((ev.currentTarget as HTMLInputElement).value);
     if (Number.isFinite(val)) modal.localMcpPortDraft = Math.round(val);
   });
+  document.querySelector<HTMLInputElement>("#mcp-local-max-tasks")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "settings") return;
+    const val = Number((ev.currentTarget as HTMLInputElement).value);
+    if (Number.isFinite(val)) {
+      modal.localMcpMaxTasksDraft = Math.max(100, Math.min(5000, Math.round(val)));
+    }
+  });
+  document.querySelector<HTMLInputElement>("#mcp-local-default-new-session")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "settings") return;
+    modal.localMcpDefaultNewSessionDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
   const saveLocalMcp = async (regenerateToken: boolean) => {
     const cur = modal;
     if (cur.kind !== "settings" || cur.saving) return;
@@ -32171,11 +32327,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         enabled: cur.localMcpEnabledDraft,
         port: Math.max(1024, Math.min(65535, cur.localMcpPortDraft || 19732)),
         regenerateToken,
+        maxTasks: Math.max(100, Math.min(5000, cur.localMcpMaxTasksDraft || 500)),
+        defaultNewSession: cur.localMcpDefaultNewSessionDraft,
       });
       if (modal === cur) {
         cur.localMcpStatus = st;
         cur.localMcpEnabledDraft = st.enabled;
         cur.localMcpPortDraft = st.port;
+        cur.localMcpMaxTasksDraft = st.maxTasks ?? cur.localMcpMaxTasksDraft;
+        cur.localMcpDefaultNewSessionDraft =
+          st.defaultNewSession ?? cur.localMcpDefaultNewSessionDraft;
         showInlineNotice(regenerateToken ? t("本地 MCP 密钥已重置") : t("本地 MCP 服务配置已保存"));
       }
     } catch (err) {
@@ -33320,6 +33481,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
           idleReclaimMins: currentModal.idleReclaimMins,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
+          mediaCacheMaxMb: currentModal.mediaCacheMaxMb,
+          mediaCacheMaxFiles: currentModal.mediaCacheMaxFiles,
+          protocolProbeConcurrency: currentModal.protocolProbeConcurrency,
+          startupRefreshLightweightMuse: currentModal.startupRefreshLightweightMuse,
           enableProtocolTransport: currentModal.enableProtocolTransport,
           uiZoomPercent: currentModal.uiZoomPercent,
           replyNotificationEnabled: currentModal.replyNotificationEnabled,
@@ -33434,19 +33599,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (saved && !isMobilePlatform(state.platform)) {
           const prevMcp = snapshot?.settings.localMcp;
           const nextMcpPort = Math.max(1024, Math.min(65535, currentModal.localMcpPortDraft || 19732));
+          const nextMcpMaxTasks = Math.max(100, Math.min(5000, currentModal.localMcpMaxTasksDraft || 500));
+          const nextMcpDefaultNewSession = Boolean(currentModal.localMcpDefaultNewSessionDraft);
           const mcpChanged =
             Boolean(currentModal.localMcpEnabledDraft) !== Boolean(prevMcp?.enabled) ||
-            nextMcpPort !== (prevMcp?.port ?? 19732);
+            nextMcpPort !== (prevMcp?.port ?? 19732) ||
+            nextMcpMaxTasks !== (prevMcp?.maxTasks ?? 500) ||
+            nextMcpDefaultNewSession !== Boolean(prevMcp?.defaultNewSession);
           if (mcpChanged) {
             try {
               const mcpSt = await invoke<LocalMcpStatus>("update_local_mcp_server", {
                 enabled: currentModal.localMcpEnabledDraft,
                 port: nextMcpPort,
                 regenerateToken: false,
+                maxTasks: nextMcpMaxTasks,
+                defaultNewSession: nextMcpDefaultNewSession,
               });
               currentModal.localMcpStatus = mcpSt;
               currentModal.localMcpEnabledDraft = mcpSt.enabled;
               currentModal.localMcpPortDraft = mcpSt.port;
+              currentModal.localMcpMaxTasksDraft = mcpSt.maxTasks ?? nextMcpMaxTasks;
+              currentModal.localMcpDefaultNewSessionDraft =
+                mcpSt.defaultNewSession ?? nextMcpDefaultNewSession;
               snapshot = await invoke<ManagerSnapshot>("get_manager_state");
             } catch (mcpErr) {
               currentModal.error = String(mcpErr);

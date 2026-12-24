@@ -3031,3 +3031,77 @@
     );
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  #[test]
+  fn gray_unknown_accounts_are_included_in_startup_and_silent_sync_probes() {
+    let mut muse_unknown = make_test_account(ProviderId::muse(), "11111111-1111-4111-8111-111111111111", "M-Unknown");
+    muse_unknown.auth_state = AuthState::Unknown;
+    muse_unknown.lightweight_chat = true;
+
+    let mut muse_logged_out = make_test_account(ProviderId::muse(), "22222222-2222-4222-8222-222222222222", "M-Out");
+    muse_logged_out.auth_state = AuthState::LoggedOut;
+    muse_logged_out.lightweight_chat = true;
+
+    let mut muse_web = make_test_account(ProviderId::muse(), "33333333-3333-4333-8333-333333333333", "M-Web");
+    muse_web.auth_state = AuthState::Unknown;
+    muse_web.lightweight_chat = false;
+
+    let mut hark_unknown = make_test_account(ProviderId::hark(), "44444444-4444-4444-8444-444444444444", "H-Unknown");
+    hark_unknown.auth_state = AuthState::Unknown;
+    hark_unknown.lightweight_chat = true;
+
+    let mut cue_unknown = make_test_account(ProviderId::cue(), "55555555-5555-4555-8555-555555555555", "C-Unknown");
+    cue_unknown.auth_state = AuthState::Unknown;
+
+    let mut dot_unknown = make_test_account(ProviderId::dot(), "66666666-6666-4666-8666-666666666666", "D-Unknown");
+    dot_unknown.auth_state = AuthState::Unknown;
+    dot_unknown.lightweight_chat = true;
+
+    // Silent sync: includes Unknown lightweight accounts across Muse/Hark/Dot, excludes LoggedOut and web-mode Muse
+    assert!(SessionManager::should_probe_silent_sync_lightweight_account(&muse_unknown));
+    assert!(SessionManager::should_probe_silent_sync_lightweight_account(&hark_unknown));
+    assert!(SessionManager::should_probe_silent_sync_lightweight_account(&dot_unknown));
+    assert!(!SessionManager::should_probe_silent_sync_lightweight_account(&muse_logged_out));
+    assert!(!SessionManager::should_probe_silent_sync_lightweight_account(&muse_web));
+
+    // Startup probe with include_muse_hark=true: includes Unknown Muse/Hark/Cue/Dot, excludes LoggedOut & web-mode
+    assert!(SessionManager::should_probe_startup_lightweight_account(&muse_unknown, true));
+    assert!(SessionManager::should_probe_startup_lightweight_account(&hark_unknown, true));
+    assert!(SessionManager::should_probe_startup_lightweight_account(&cue_unknown, true));
+    assert!(SessionManager::should_probe_startup_lightweight_account(&dot_unknown, true));
+    assert!(!SessionManager::should_probe_startup_lightweight_account(&muse_logged_out, true));
+    assert!(!SessionManager::should_probe_startup_lightweight_account(&muse_web, true));
+
+    // Startup probe with include_muse_hark=false: skips Muse/Hark while still probing Cue/Dot
+    assert!(!SessionManager::should_probe_startup_lightweight_account(&muse_unknown, false));
+    assert!(!SessionManager::should_probe_startup_lightweight_account(&hark_unknown, false));
+    assert!(SessionManager::should_probe_startup_lightweight_account(&cue_unknown, false));
+    assert!(SessionManager::should_probe_startup_lightweight_account(&dot_unknown, false));
+  }
+
+  #[test]
+  fn prune_media_cache_dir_with_limits_respects_configurable_caps() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-custom-prune-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let old_time = std::time::SystemTime::now()
+      .checked_sub(std::time::Duration::from_secs(3600))
+      .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+    for i in 0..450u32 {
+      let p = temp_dir.join(format!("cache_{i:04}.bin"));
+      std::fs::write(&p, b"0123456789").expect("write cache file");
+      if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+        let _ = f.set_modified(old_time);
+      }
+    }
+
+    // With custom limit 600 files / 100 MB, all 450 old files survive (unlike legacy 400 cap)
+    SessionManager::prune_media_cache_dir_with_limits(&temp_dir, 600, 100 * 1024 * 1024);
+    assert_eq!(std::fs::read_dir(&temp_dir).unwrap().count(), 450);
+
+    // With limit 400 files, old files prune down to 75% target (300)
+    SessionManager::prune_media_cache_dir_with_limits(&temp_dir, 400, 100 * 1024 * 1024);
+    assert_eq!(std::fs::read_dir(&temp_dir).unwrap().count(), 300);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }

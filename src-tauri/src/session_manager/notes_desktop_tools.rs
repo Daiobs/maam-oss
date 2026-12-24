@@ -3456,6 +3456,10 @@ impl SessionManager {
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
     silent_sync_interval_mins: Option<u16>,
+    media_cache_max_mb: Option<u32>,
+    media_cache_max_files: Option<u32>,
+    protocol_probe_concurrency: Option<u8>,
+    startup_refresh_lightweight_muse: Option<bool>,
     enable_protocol_transport: Option<bool>,
     ui_zoom_percent: Option<u16>,
     reply_notification_enabled: Option<bool>,
@@ -3560,6 +3564,21 @@ impl SessionManager {
       let next_interval = silent_sync_interval_mins
         .map(|v| v.min(120))
         .unwrap_or(previous.silent_sync_interval_mins);
+      let next_media_cache_max_mb = media_cache_max_mb
+        .map(crate::storage::normalize_media_cache_max_mb)
+        .unwrap_or_else(|| crate::storage::normalize_media_cache_max_mb(previous.media_cache_max_mb));
+      let next_media_cache_max_files = media_cache_max_files
+        .map(crate::storage::normalize_media_cache_max_files)
+        .unwrap_or_else(|| {
+          crate::storage::normalize_media_cache_max_files(previous.media_cache_max_files)
+        });
+      let next_probe_concurrency = protocol_probe_concurrency
+        .map(crate::storage::normalize_protocol_probe_concurrency)
+        .unwrap_or_else(|| {
+          crate::storage::normalize_protocol_probe_concurrency(previous.protocol_probe_concurrency)
+        });
+      let next_startup_refresh_lw =
+        startup_refresh_lightweight_muse.unwrap_or(previous.startup_refresh_lightweight_muse);
       let next_protocol = enable_protocol_transport.unwrap_or(previous.enable_protocol_transport);
       let next_ui_zoom = ui_zoom_percent
         .map(normalize_ui_zoom_percent)
@@ -3646,6 +3665,10 @@ impl SessionManager {
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
       locked.store.settings.silent_sync_interval_mins = next_interval;
+      locked.store.settings.media_cache_max_mb = next_media_cache_max_mb;
+      locked.store.settings.media_cache_max_files = next_media_cache_max_files;
+      locked.store.settings.protocol_probe_concurrency = next_probe_concurrency;
+      locked.store.settings.startup_refresh_lightweight_muse = next_startup_refresh_lw;
       locked.store.settings.enable_protocol_transport = next_protocol;
       locked.store.settings.ui_zoom_percent = next_ui_zoom;
       locked.store.settings.reply_notification_enabled = next_reply_notif;
@@ -3699,6 +3722,7 @@ impl SessionManager {
         Self::evict_warm_pool_if_needed(app, &mut locked, None, next_max_warm as usize);
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
+      Self::set_media_cache_limits(next_media_cache_max_mb, next_media_cache_max_files);
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
       crate::observability::set_telemetry_enabled(next_telemetry_enabled);

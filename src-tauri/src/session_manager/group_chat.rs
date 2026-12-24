@@ -925,6 +925,8 @@ impl SessionManager {
     enabled: bool,
     port: u16,
     regenerate_token: bool,
+    max_tasks: Option<u16>,
+    default_new_session: Option<bool>,
   ) -> Result<(ManagerSnapshot, crate::storage::LocalMcpStatus), String> {
     if port < 1024 {
       return Err("端口号须在 1024 ~ 65535 之间".to_string());
@@ -934,6 +936,14 @@ impl SessionManager {
       let mut cfg = locked.store.settings.local_mcp.clone();
       cfg.enabled = enabled;
       cfg.port = port;
+      if let Some(mt) = max_tasks {
+        cfg.max_tasks = crate::storage::normalize_local_mcp_max_tasks(mt);
+      } else {
+        cfg.max_tasks = crate::storage::normalize_local_mcp_max_tasks(cfg.max_tasks);
+      }
+      if let Some(dns) = default_new_session {
+        cfg.default_new_session = dns;
+      }
       if regenerate_token || cfg.token.trim().is_empty() {
         cfg.token = crate::browser_bridge::generate_bridge_token();
       }

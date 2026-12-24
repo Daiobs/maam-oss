@@ -1899,34 +1899,45 @@ impl SessionManager {
       let app_bg = app.clone();
       let bg_keys = refreshed_keys;
       tauri::async_runtime::spawn(async move {
-        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let concurrency = mgr.protocol_probe_concurrency().await;
+        let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let mut handles = Vec::with_capacity(bg_keys.len());
         for key in bg_keys {
           let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
           };
+          let sem_retry = Arc::clone(&sem);
           let mgr_item = Arc::clone(&mgr);
           let app_item = app_bg.clone();
           handles.push(tauri::async_runtime::spawn(async move {
-            let _permit = permit;
-            if key.provider_id.is_cue() {
-              let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                mgr_item.refresh_cue_account_status(&app_item, &key.uuid),
-              )
-              .await;
-            } else if key.provider_id.is_xiaodou()
+            let is_protocol_probe_provider = key.provider_id.is_cue()
+              || key.provider_id.is_xiaodou()
               || key.provider_id.is_dot()
               || key.provider_id.is_gemini()
               || key.provider_id.is_hark()
-              || key.provider_id.is_muse()
-            {
-              let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                mgr_item.refresh_lightweight_account_status(&app_item, key.clone(), false),
-              )
-              .await;
+              || key.provider_id.is_muse();
+            mgr_item.probe_imported_account_once(&app_item, &key).await;
+            drop(permit);
+
+            // If a burst import left this account in AuthState::Unknown (e.g. timeout or proxy jitter),
+            // back off briefly and retry once so it does not remain stuck gray.
+            if is_protocol_probe_provider {
+              let still_unknown = {
+                let locked = mgr_item.inner.lock().await;
+                locked
+                  .store
+                  .accounts
+                  .iter()
+                  .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+                  .is_some_and(|a| a.auth_state == AuthState::Unknown)
+              };
+              if still_unknown {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if let Ok(_retry_permit) = sem_retry.acquire_owned().await {
+                  mgr_item.probe_imported_account_once(&app_item, &key).await;
+                }
+              }
             }
             #[cfg(desktop)]
             {
