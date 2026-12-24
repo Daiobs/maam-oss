@@ -2560,6 +2560,7 @@ async fn import_sync_bundle(
   passphrase: String,
   include_proxy: Option<bool>,
   include_full_config: Option<bool>,
+  auto_include_proxy_if_has_pools: Option<bool>,
 ) -> Result<ImportSyncBundleResponse, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以导入同步备份".to_string());
@@ -2571,6 +2572,7 @@ async fn import_sync_bundle(
       passphrase,
       include_proxy.unwrap_or(false),
       include_full_config.unwrap_or(false),
+      auto_include_proxy_if_has_pools.unwrap_or(false),
     )
     .await
 }
@@ -3909,24 +3911,24 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
       std::path::PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join("com.ldjx.accountmanager")
+        .join("com.daiobs.maam-oss")
     });
   }
   #[cfg(windows)]
   {
     return std::env::var_os("APPDATA")
-      .map(|appdata| std::path::PathBuf::from(appdata).join("com.ldjx.accountmanager"));
+      .map(|appdata| std::path::PathBuf::from(appdata).join("com.daiobs.maam-oss"));
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-      return Some(std::path::PathBuf::from(xdg).join("com.ldjx.accountmanager"));
+      return Some(std::path::PathBuf::from(xdg).join("com.daiobs.maam-oss"));
     }
     std::env::var_os("HOME").map(|home| {
       std::path::PathBuf::from(home)
         .join(".local")
         .join("share")
-        .join("com.ldjx.accountmanager")
+        .join("com.daiobs.maam-oss")
     })
   }
 }
@@ -4107,7 +4109,7 @@ pub fn run() {
 
         let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号 OSS", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -4117,7 +4119,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip("叠号 OSS · 临时维护版")
           .show_menu_on_left_click(false)
           .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

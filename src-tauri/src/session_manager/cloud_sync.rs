@@ -2051,10 +2051,13 @@ impl SessionManager {
     passphrase: String,
     include_proxy: bool,
     include_full_config: bool,
+    auto_include_proxy_if_has_pools: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     let payload = Self::decrypt_sync_bundle_async(bundle_json, passphrase).await?;
+    let effective_include_proxy =
+      include_proxy || (auto_include_proxy_if_has_pools && !payload.proxy_pools.is_empty());
     self
-      .apply_sync_bundle(app, payload, include_proxy, include_full_config)
+      .apply_sync_bundle(app, payload, effective_include_proxy, include_full_config)
       .await
   }
 

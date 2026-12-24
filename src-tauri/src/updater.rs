@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,8 @@ const GITHUB_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
   "https://github.com/ldjx7/multi-agent-account-manager/releases";
+const UPSTREAM_ISSUE_129_API_URL: &str =
+  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/issues/129";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -460,51 +463,89 @@ async fn fetch_server_min_version_policy(
   Some((min_ver, enforce_at, notice))
 }
 
+#[derive(Debug, Deserialize)]
+struct GithubIssueStatus {
+  state: String,
+  #[serde(default)]
+  comments: usize,
+  #[serde(default)]
+  state_reason: Option<String>,
+}
+
+async fn fetch_upstream_issue_129_banner(app: &AppHandle, user_agent: &str, latest_version: &str) -> String {
+  let issue_status = match fetch_text_with_status(
+    app,
+    UPSTREAM_ISSUE_129_API_URL,
+    user_agent,
+    Some("application/vnd.github+json"),
+  )
+  .await
+  {
+    Ok((200..=299, body)) => serde_json::from_str::<GithubIssueStatus>(&body).ok(),
+    _ => None,
+  };
+
+  match issue_status {
+    Some(st) if st.state.eq_ignore_ascii_case("closed") => {
+      let reason = st.state_reason.as_deref().unwrap_or("completed");
+      format!(
+        "【上游迁回提醒 · 只读检查】\n\
+         上游 Issue #129 已关闭（{reason}，评论 {} 条），上游最新正式版为 v{latest_version}。\n\
+         建议点击下方「Issue #129」与「发布页」确认修复已合入后，手动下载官方长期稳定版迁回。\n\
+         （当前 Fork 已禁用官方自动覆盖安装与前端热更新，防止误覆盖补丁。）",
+        st.comments
+      )
+    }
+    Some(st) => {
+      format!(
+        "【临时维护 Fork · 只读检查】\n\
+         上游最新正式版：v{latest_version} ｜ 上游 Issue #129 状态：{}（评论 {} 条，尚未修复）。\n\
+         当前版本已禁用官方自动覆盖安装与前端热更新，防止误覆盖 Issue #129 修复补丁。",
+        st.state.to_ascii_uppercase(),
+        st.comments
+      )
+    }
+    None => {
+      format!(
+        "【临时维护 Fork · 只读检查】\n\
+         上游最新正式版：v{latest_version} ｜ Issue #129 状态暂未获取到（可能受 GitHub API 限流或网络影响，可点下方按钮直达查看）。\n\
+         当前版本已禁用官方自动覆盖安装与前端热更新，防止误覆盖本地补丁。"
+      )
+    }
+  }
+}
+
 async fn enrich_update_result(
   app: &AppHandle,
   user_agent: &str,
   mut res: UpdateCheckResult,
 ) -> UpdateCheckResult {
-  if let Some((pol_min, pol_at, pol_notice)) =
-    fetch_server_min_version_policy(app, user_agent).await
-  {
-    if pol_min.is_some() {
-      res.min_supported_version = pol_min;
-      res.min_version_enforce_at_ms = pol_at;
-      res.min_version_notice = pol_notice;
-    }
-  }
-  let now_ms = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .map(|d| d.as_millis() as i64)
-    .unwrap_or(0);
-  if let Some(ref min_ver) = res.min_supported_version {
-    let outdated = is_newer_version(&res.current_version, min_ver);
-    if outdated {
-      let enforce_at = res.min_version_enforce_at_ms.unwrap_or(0);
-      if enforce_at > 0 && now_ms < enforce_at {
-        res.grace_update_required = true;
-      } else {
-        res.force_update_required = true;
-      }
-    }
-  }
-  res.active_hot_version = crate::hot_update::active_hot_bundle_version(app);
-  if !res.force_update_required {
-    if let Some(hot) = crate::hot_update::check_frontend_hot_update(app).await {
-      if hot.active_version.is_some() {
-        res.active_hot_version = hot.active_version;
-      }
-      if hot.available {
-        res.hot_update_available = true;
-        res.hot_update_version = hot.bundle_version;
-        res.hot_update_notes = hot.notes;
-        res.hot_update_changed_files = hot.changed_files;
-        res.hot_update_total_files = hot.total_files;
-        res.hot_update_changed_bytes = hot.changed_bytes;
-      }
-    }
-  }
+  // Temporary OSS fork (maam-oss): read-only upstream release & Issue #129 check only.
+  // Never allow official installer auto-overwrite, min-version lockout, or official frontend hot-update.
+  res.download_url = None;
+  res.sha256 = None;
+  res.filename = None;
+  res.size = None;
+  res.min_supported_version = None;
+  res.min_version_enforce_at_ms = None;
+  res.min_version_notice = None;
+  res.force_update_required = false;
+  res.grace_update_required = false;
+  res.hot_update_available = false;
+  res.hot_update_version = None;
+  res.hot_update_notes = None;
+  res.hot_update_changed_files = 0;
+  res.hot_update_total_files = 0;
+  res.hot_update_changed_bytes = 0;
+  res.active_hot_version = None;
+
+  let banner = fetch_upstream_issue_129_banner(app, user_agent, &res.latest_version).await;
+  let orig = res.release_notes.trim().to_string();
+  res.release_notes = if orig.is_empty() {
+    banner
+  } else {
+    format!("{banner}\n\n--- 上游 Release 说明 ---\n{orig}")
+  };
   res
 }
 
@@ -1080,94 +1121,13 @@ async fn install_windows_update(
 }
 
 pub async fn download_and_install_update(
-  app: &AppHandle,
-  req: InstallUpdateRequest,
+  _app: &AppHandle,
+  _req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
-  let validated_url = validate_download_url(&req.download_url)?;
-  let _guard = UpdateLockGuard::try_acquire()?;
-  let current_version = app.package_info().version.to_string();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-  let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
-  let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
-
-  #[cfg(target_os = "android")]
-  {
-    let sha = extract_sha256_digest(req.sha256.as_deref());
-    let res = crate::platform::mobile::download_and_install_apk(
-      app,
-      validated_url.as_str(),
-      sha.as_deref(),
-      &filename,
-      &user_agent,
-    )
-    .await?;
-    Ok(InstallUpdateOutcome {
-      status: res.status,
-      message: res.message,
-    })
-  }
-
-  #[cfg(target_os = "ios")]
-  {
-    let _ = (filename, user_agent);
-    crate::platform::mobile::open_external_url(app, validated_url.as_str()).await?;
-    Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: "已在 Safari 打开新版 IPA 下载地址，下载后请通过自签工具覆盖安装".to_string(),
-    })
-  }
-
-  #[cfg(desktop)]
-  {
-    let (dest_path, downloaded) = match download_to_updates_cache(
-      app,
-      validated_url.as_str(),
-      req.sha256.as_deref(),
-      &filename,
-      &user_agent,
-    )
-    .await
-    {
-      Ok(pair) => pair,
-      Err(err) => {
-        emit_progress(app, "error", 0, None, None, &err);
-        return Err(err);
-      }
-    };
-
-    #[cfg(target_os = "macos")]
-    {
-      match install_macos_update(app, &dest_path, downloaded).await {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-          emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
-          Err(err)
-        }
-      }
-    }
-
-    #[cfg(windows)]
-    {
-      match install_windows_update(app, &dest_path, downloaded).await {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-          emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
-          Err(err)
-        }
-      }
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-      open::that_detached(&dest_path).map_err(|e| format!("打开更新文件失败: {e}"))?;
-      let msg = "已下载更新包并打开文件";
-      emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-      Ok(InstallUpdateOutcome {
-        status: "installer_launched".to_string(),
-        message: msg.to_string(),
-      })
-    }
-  }
+  Err(
+    "当前为临时维护 Fork（叠号 OSS），已禁用官方自动覆盖安装以保护 Issue #129 修复补丁。如需迁回官方版，请点击「发布页」确认修复后手动下载安装。"
+      .to_string(),
+  )
 }
 
 pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), String> {

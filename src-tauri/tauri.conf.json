@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
+  "productName": "叠号 OSS",
   "version": "0.9.14",
-  "identifier": "com.ldjx.accountmanager",
+  "identifier": "com.daiobs.maam-oss",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

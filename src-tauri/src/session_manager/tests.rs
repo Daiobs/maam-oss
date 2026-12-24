@@ -2920,3 +2920,114 @@
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn deferred_windows_cookies_persist_across_restart_and_match_multi_host() {
+    let tmp = std::env::temp_dir().join(format!("maam-deferred-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let specs = vec![
+      platform::ImportedCookieSpec {
+        name: "hatch_sess".to_string(),
+        value: "tok_muse_123".to_string(),
+        domain: ".muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("Lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+      platform::ImportedCookieSpec {
+        name: "cue_auth".to_string(),
+        value: "tok_cue_456".to_string(),
+        domain: ".manus.im".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("Lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+    ];
+    SessionManager::save_deferred_windows_cookies(&tmp, &specs, &["muse.ai".to_string()]).unwrap();
+    let loaded = SessionManager::load_deferred_windows_cookies(&tmp)
+      .expect("deferred cookies must remain readable after restart");
+    assert_eq!(loaded.specs.len(), 2);
+
+    let muse_hdr = SessionManager::build_cookie_header_for_hosts(
+      &loaded.specs,
+      &["muse.ai".to_string()],
+    );
+    assert_eq!(muse_hdr, "hatch_sess=tok_muse_123");
+
+    let cue_hdr = SessionManager::build_cookie_header_for_hosts(
+      &loaded.specs,
+      &["cue.im".to_string(), "manus.im".to_string()],
+    );
+    assert_eq!(cue_hdr, "cue_auth=tok_cue_456");
+
+    SessionManager::clear_deferred_windows_cookies(&tmp);
+    assert!(SessionManager::load_deferred_windows_cookies(&tmp).is_none());
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[tokio::test]
+  async fn background_protocol_probe_vid_zero_preserves_deferred_windows_cookies() {
+    let tmp = std::env::temp_dir().join(format!("maam-issue129-test-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uuid = "00000000-0000-4000-8000-000000000129";
+    let profile_dir = tmp.join("profiles").join(uuid);
+    let specs = vec![platform::ImportedCookieSpec {
+      name: "hatch_sess".to_string(),
+      value: "tok_129".to_string(),
+      domain: ".muse.ai".to_string(),
+      path: "/".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: None,
+      max_age_secs: None,
+    }];
+    SessionManager::save_deferred_windows_cookies(&profile_dir, &specs, &["muse.ai".to_string()]).unwrap();
+
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![make_test_account(ProviderId::muse(), uuid, "muse-129")],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&tmp.join("accounts.json"), &initial).unwrap();
+
+    let mgr = SessionManager::new(tmp.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let (snap_opt, became_authenticated, _, _, _) = {
+      let mut locked = mgr.inner.lock().await;
+      SessionManager::apply_detected_metadata_locked(
+        &mut locked,
+        &key,
+        0,
+        None,
+        None,
+        None,
+        Some("100%".to_string()),
+        Some(0),
+        None,
+      )
+    };
+    assert!(snap_opt.is_some());
+    assert!(became_authenticated);
+    assert!(
+      SessionManager::load_deferred_windows_cookies(&profile_dir).is_some(),
+      "deferred cookies must survive vid==0 protocol probe"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
