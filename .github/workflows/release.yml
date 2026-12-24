@@ -10,6 +10,11 @@ on:
         type: boolean
         default: true
         required: false
+      build_macos:
+        description: Also build macOS Universal DMG/archive (default Windows x64 only)
+        type: boolean
+        default: false
+        required: false
       release_tag:
         description: Optional release tag when running workflow_dispatch (default v<version>-oss.1)
         type: string
@@ -20,28 +25,10 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
     timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS Universal
-            runner: macos-15
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            build: --target universal-apple-darwin --bundles app
-            artifact: macos-universal-dmg
-            path: |
-              src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-              src-tauri/target/universal-apple-darwin/release/bundle/macos/maam-oss-macos-universal.app.tar.gz
-          - name: Windows x64
-            runner: windows-2025
-            targets: x86_64-pc-windows-msvc
-            build: --target x86_64-pc-windows-msvc --bundles nsis
-            artifact: windows-x64-nsis
-            path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,24 +39,88 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.targets }}
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+      - name: Resolve Fork version metadata
+        shell: bash
+        run: |
+          cfg_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            tag="${{ inputs.release_tag }}"
+          else
+            tag="v${cfg_version}-oss.1"
+          fi
+          ver="${tag#v}"
+          ver="${ver#V}"
+          echo "MAAM_OSS_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "Resolved MAAM_OSS_VERSION=${ver} (tag=${tag}, base=${cfg_version})"
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
-        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
       - name: Build frontend and run full Rust unit test suite
         shell: bash
         run: |
           npm run build
           cargo test --manifest-path src-tauri/Cargo.toml --lib
-      - name: Build clean OSS Tauri desktop app
+      - name: Build clean OSS Tauri Windows installer
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-nsis
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS Universal
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
+    runs-on: macos-15
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - name: Resolve Fork version metadata
+        shell: bash
+        run: |
+          cfg_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            tag="${{ inputs.release_tag }}"
+          else
+            tag="v${cfg_version}-oss.1"
+          fi
+          ver="${tag#v}"
+          ver="${ver#V}"
+          echo "MAAM_OSS_VERSION=${ver}" >> "$GITHUB_ENV"
+          echo "Resolved MAAM_OSS_VERSION=${ver} (tag=${tag}, base=${cfg_version})"
+      - run: npm ci
+      - name: Fetch sing-box sidecar binaries
+        run: node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build frontend and run full Rust unit test suite
+        shell: bash
+        run: |
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Build clean OSS Tauri macOS app
         env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS Universal' && '13.0' || '' }}
-        run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: npm run tauri -- build --target universal-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - name: Pack macOS DMG and archive
-        if: matrix.name == 'macOS Universal'
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -104,14 +155,16 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.path }}
+          name: macos-universal-dmg
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/maam-oss-macos-universal.app.tar.gz
           if-no-files-found: error
 
   publish:
     name: Publish OSS Release
-    needs: [desktop]
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    needs: [windows, macos]
+    if: ${{ always() && needs.windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -122,37 +175,47 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v7
         with:
-          name: macos-universal-dmg
-          path: ${{ runner.temp }}/artifacts/macos
-      - uses: actions/download-artifact@v7
-        with:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
-      - name: Prepare release assets and checksums
+      - uses: actions/download-artifact@v7
+        if: needs.macos.result == 'success'
+        with:
+          name: macos-universal-dmg
+          path: ${{ runner.temp }}/artifacts/macos
+      - name: Prepare release assets, SHA256SUMS.txt, and latest.json
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           mkdir -p "$pub_dir"
 
-          mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
-          mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
-
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ]; then
-            echo "Missing required desktop build artifact(s)" >&2
+          if [ -z "$win_exe" ]; then
+            echo "Missing required Windows NSIS installer artifact" >&2
             exit 1
           fi
-
-          cp "$mac_tar" "$pub_dir/maam-oss-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/maam-oss-macos-universal.dmg"
           cp "$win_exe" "$pub_dir/maam-oss-windows-x64-setup.exe"
+          win_sha=$(sha256sum "$pub_dir/maam-oss-windows-x64-setup.exe" | awk '{print $1}')
+          win_size=$(stat -c%s "$pub_dir/maam-oss-windows-x64-setup.exe")
+
+          sum_files=("maam-oss-windows-x64-setup.exe")
+          has_macos=0
+          mac_tar_sha=""
+          mac_tar_size="0"
+          if [ -d "$RUNNER_TEMP/artifacts/macos" ]; then
+            mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
+            mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
+            if [ -n "$mac_tar" ] && [ -n "$mac_dmg" ]; then
+              cp "$mac_tar" "$pub_dir/maam-oss-macos-universal.app.tar.gz"
+              cp "$mac_dmg" "$pub_dir/maam-oss-macos-universal.dmg"
+              mac_tar_sha=$(sha256sum "$pub_dir/maam-oss-macos-universal.app.tar.gz" | awk '{print $1}')
+              mac_tar_size=$(stat -c%s "$pub_dir/maam-oss-macos-universal.app.tar.gz")
+              sum_files+=("maam-oss-macos-universal.dmg" "maam-oss-macos-universal.app.tar.gz")
+              has_macos=1
+            fi
+          fi
 
           (
             cd "$pub_dir"
-            sha256sum \
-              maam-oss-windows-x64-setup.exe \
-              maam-oss-macos-universal.dmg \
-              maam-oss-macos-universal.app.tar.gz \
-              > SHA256SUMS.txt
+            sha256sum "${sum_files[@]}" > SHA256SUMS.txt
           )
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
@@ -163,28 +226,100 @@ jobs:
           else
             tag="v${cfg_version}-oss.1"
           fi
+          ver="${tag#v}"
+          ver="${ver#V}"
+          pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          release_page_url="https://github.com/Daiobs/maam-oss/releases/tag/${tag}"
+          win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
           ## 叠号 OSS 临时维护构建 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`）。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`），已同步上游 `v__CFG_VERSION__` 账号分组、批量删除、Muse 视频冷却自动切号等新能力。
 
-          ### 包含补丁
-          1. **数据目录与安装路径 100% 隔离**：使用独立标识 `com.daiobs.maam-oss`（Windows 默认安装目录 `DiehaoOSS`，独立数据目录 `%APPDATA%\com.daiobs.maam-oss`），不读取或修改官方版数据。
-          2. **修复上游 Issue #129 & 重启后延迟 Cookie 读取**：`webview_lifecycle.rs` 清理 `.deferred-sync-cookies.json` 前校验 `view_instance_id > 0`，并补齐 Windows 多域名协议（Cue/小豆）对延迟 Cookie 的冷启动读取，导入 `.maam` 后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
-          3. **修复导入 `.maam` 漏勾代理池体验**：加载 `.maam` 导入文件且用户未手动取消时，若包内包含代理池则默认合并导入。
-          4. **禁用官方自动覆盖安装与前端热更新**：保留只读上游版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 状态提醒，待上游正式修复后可一键迁回官方长期稳定版。
-          5. **本地 MCP 通用只读代理池元数据与并发扩容**：`diehao_list_accounts` 透传脱敏的 `proxy_pool_id` / `proxy_pool_name` 并支持按池筛选；新增严格脱敏只读工具 `diehao_list_proxy_pools`（含各池账号计数与 `unassigned_account_count`）；本地 MCP 异步任务缓存上限由 `100` 扩展至 `500`（全程零业务命名耦合，不改存档格式）。
+          ### 本版新增与核心补丁
+          1. **数据目录与安装路径 100% 隔离**：独立标识 `com.daiobs.maam-oss`（Windows 默认安装目录 `DiehaoOSS`，独立数据目录 `%APPDATA%\com.daiobs.maam-oss`），绝不读取或修改官方版数据。
+          2. **修复上游 Issue #129 & 重启后延迟 Cookie 读取**：`webview_lifecycle.rs` 清理 `.deferred-sync-cookies.json` 前校验 `view_instance_id > 0`，并补齐 Windows 多域名协议对延迟 Cookie 的冷启动读取，导入 `.maam` 后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
+          3. **批量导入灰号（`AuthState::Unknown`）自动恢复**：
+             - 定时保活与顶栏手动刷新（`trigger_silent_sync`）及冷启动并发刷新均放宽轻量账号探活条件为 `auth_state != LoggedOut`，不再永久忽略待检测灰号。
+             - `.maam` 批量导入后后台探活若首次 15s 超时或仍为 `Unknown`，延迟 2 秒自动重试 1 次，降低集中导入时的偶发代理抖动残留。
+          4. **修复导入 `.maam` 漏勾代理池坑**：加载 `.maam` 文件且用户未手动取消时，若包内含代理池则默认合并导入。
+          5. **白名单自动更新（仅指向 `Daiobs/maam-oss`）+ 上游只读提醒**：
+             - 内置「检查更新」指向 `Daiobs/maam-oss`（提供 `latest.json` 与强制 SHA-256 校验，Rust 底层硬白名单校验 `https://github.com/Daiobs/maam-oss/releases/download/...`），不会下载官方覆盖包或启用官方热更新。
+             - 同步保留上游 `ldjx7/multi-agent-account-manager` 最新版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 只读状态提醒。
+          6. **多号（50–100+）与 MCP 运行态可配置参数**（均可在「设置」中随时调整，向下兼容旧版配置与 `.maam`）：
+             - 媒体缓存容量上限（默认 `4096 MB`，可调 `512–32768 MB`）与文件数上限（默认 `2000`，可调 `400–10000`）。
+             - 后台协议探活并发数（默认 `12`，可调 `1–32`）与冷启动自动并发刷新轻量 Muse / Hark 开关（默认开启）。
+             - 本地 MCP：`diehao_list_accounts` 透传脱敏 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `video_quota_cooldown_until_ms`；新增只读 `diehao_list_proxy_pools`；任务缓存上限（默认 `500`，可调 `100–5000`）及独立新会话 `new_session` 默认开关与单次参数。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包
-          - `maam-oss-macos-universal.dmg`：macOS Apple Silicon + Intel 通用镜像
-          - `maam-oss-macos-universal.app.tar.gz`：macOS 通用应用压缩包
+          - `latest.json`：`Daiobs/maam-oss` 白名单自动更新清单（含 SHA-256 与文件大小）
           - `SHA256SUMS.txt`：产物 SHA-256 校验值
           EOF
           sed -i "s|__TAG__|${tag}|g; s|__CFG_VERSION__|${cfg_version}|g" "$pub_dir/release-notes.txt"
 
+          notes_text=$(cat "$pub_dir/release-notes.txt")
+          if [ "$has_macos" -eq 1 ]; then
+            mac_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-macos-universal.app.tar.gz"
+            jq -n \
+              --arg version "$ver" \
+              --arg notes "$notes_text" \
+              --arg pub_date "$pub_date" \
+              --arg release_page_url "$release_page_url" \
+              --arg win_url "$win_url" \
+              --arg win_sha "$win_sha" \
+              --argjson win_size "$win_size" \
+              --arg mac_url "$mac_url" \
+              --arg mac_sha "$mac_tar_sha" \
+              --argjson mac_size "$mac_tar_size" \
+              '{
+                version: $version,
+                notes: $notes,
+                pub_date: $pub_date,
+                release_page_url: $release_page_url,
+                platforms: {
+                  windows: {
+                    url: $win_url,
+                    sha256: $win_sha,
+                    filename: "maam-oss-windows-x64-setup.exe",
+                    size: $win_size
+                  },
+                  macos: {
+                    url: $mac_url,
+                    sha256: $mac_sha,
+                    filename: "maam-oss-macos-universal.app.tar.gz",
+                    size: $mac_size
+                  }
+                }
+              }' > "$pub_dir/latest.json"
+          else
+            jq -n \
+              --arg version "$ver" \
+              --arg notes "$notes_text" \
+              --arg pub_date "$pub_date" \
+              --arg release_page_url "$release_page_url" \
+              --arg win_url "$win_url" \
+              --arg win_sha "$win_sha" \
+              --argjson win_size "$win_size" \
+              '{
+                version: $version,
+                notes: $notes,
+                pub_date: $pub_date,
+                release_page_url: $release_page_url,
+                platforms: {
+                  windows: {
+                    url: $win_url,
+                    sha256: $win_sha,
+                    filename: "maam-oss-windows-x64-setup.exe",
+                    size: $win_size
+                  }
+                }
+              }' > "$pub_dir/latest.json"
+          fi
+
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "HAS_MACOS=$has_macos" >> "$GITHUB_ENV"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -192,10 +327,15 @@ jobs:
           pub_dir="$RUNNER_TEMP/publish"
           files=(
             "$pub_dir/maam-oss-windows-x64-setup.exe"
-            "$pub_dir/maam-oss-macos-universal.dmg"
-            "$pub_dir/maam-oss-macos-universal.app.tar.gz"
+            "$pub_dir/latest.json"
             "$pub_dir/SHA256SUMS.txt"
           )
+          if [ "${HAS_MACOS:-0}" = "1" ]; then
+            files+=(
+              "$pub_dir/maam-oss-macos-universal.dmg"
+              "$pub_dir/maam-oss-macos-universal.app.tar.gz"
+            )
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
             gh release edit "$RELEASE_TAG" --title "叠号 OSS $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"

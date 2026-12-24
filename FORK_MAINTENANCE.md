@@ -1,40 +1,42 @@
 # Daiobs/maam-oss — 临时维护 Fork 说明
 
-本仓库是开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)（Apache-2.0）的**极简临时维护 Fork**，仅用于在上游尚未合入修复前解决以下痛点；**待上游官方正式修复 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 后，推荐切回官方长期稳定版**。
+本仓库是开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)（Apache-2.0，当前基线 `v0.9.14`）的**极简临时维护 Fork**，仅用于在上游尚未合入修复前解决以下痛点；**待上游官方正式修复 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 后，推荐切回官方长期稳定版**。
 
 ---
 
-## 一、与上游的 4 项外科手术级差异（分支 `patch/issue-129-oss`）
+## 一、与上游的外科手术级差异（分支 `patch/issue-129-oss`）
 
 1. **物理与数据目录 100% 隔离**
    - `src-tauri/tauri.conf.json`：`productName = "叠号 OSS"`、`identifier = "com.daiobs.maam-oss"`
    - `src-tauri/src/lib.rs`、`src-tauri/src/platform.rs`、`src-tauri/src/session_manager/mod.rs`、`src-tauri/nsis/installer.nsi`、`index.html`：统一隔离数据目录（Windows `%APPDATA%\com.daiobs.maam-oss`、macOS `~/Library/Application Support/com.daiobs.maam-oss`）、Windows 默认安装目录（`DiehaoOSS`）与 macOS Cue Relay Bundle ID，**绝不读取或修改官方版 `%APPDATA%\com.ldjx.accountmanager\`**。
 
-2. **补丁 1（核心 · 修复上游 Issue #129 及重启后延迟 Cookie 读取）**
-   - `src-tauri/src/session_manager/webview_lifecycle.rs`：在 `apply_detected_metadata` 清理 `.deferred-sync-cookies.json` 与协议缓存前增加 `view_instance_id > 0` 校验，避免后台协议探活（`view_instance_id == 0`）误删待落盘的同步 Cookie。
-   - `src-tauri/src/session_manager/auth_providers.rs`：在 Windows `read_multi_host_cookie_header`（Cue / 小豆）中补充 `!in_warm_pool` 时直读 `.deferred-sync-cookies.json` 的回落路径，与 `direct_chat.rs`（Muse / Hark / Gemini / Dot）和额度同步保持一致，确保导入 `.maam` 及重启后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
+2. **补丁 1（核心 · 修复上游 Issue #129、重启延迟 Cookie 与灰号补探）**
+   - `src-tauri/src/session_manager/webview_lifecycle.rs`：在 `apply_detected_metadata` 清理 `.deferred-sync-cookies.json` 与协议缓存前增加 `view_instance_id > 0` 校验，避免后台协议探活（`view_instance_id == 0`）误删待落盘的同步 Cookie；`trigger_silent_sync` 放宽轻量账号与 Cue 探活筛选为 `auth_state != AuthState::LoggedOut`，确保待检测灰号自动补探。
+   - `src-tauri/src/session_manager/auth_providers.rs`：在 Windows `read_multi_host_cookie_header`（Cue / 小豆）中补充 `!in_warm_pool` 时直读 `.deferred-sync-cookies.json` 的回落路径。
+   - `src-tauri/src/session_manager/cloud_sync.rs` & `mod.rs`：`.maam` 批量导入后若账号 15s 首次探活超时或仍为 `AuthState::Unknown`，延迟 2 秒自动重试 1 次；冷启动异步并发刷新同样纳入 `auth_state != AuthState::LoggedOut` 灰号。
 
 3. **补丁 2（修复导入 `.maam` 漏勾代理池坑）**
-   - `src/main.ts` + `src-tauri/src/lib.rs` + `src-tauri/src/session_manager/cloud_sync.rs`：在「多端加密同步 → 加密备份文件」选择或粘贴 `.maam` 导入时，只要用户未手动取消勾选，UI 自动勾选代理/代理池开关并在解密后若包内 `proxy_pools` 非空则自动合并导入；若用户手动取消勾选，则严格尊重用户选择。
+   - `src/main.ts` + `src-tauri/src/lib.rs` + `src-tauri/src/session_manager/cloud_sync.rs`：选择或粘贴 `.maam` 导入时，只要用户未手动取消勾选，若包内 `proxy_pools` 非空则自动合并导入；若用户手动取消勾选，则严格尊重用户选择。
 
-4. **补丁 3（禁用官方自动覆盖安装与前端热更新，保留只读上游追踪）**
-   - `src-tauri/src/updater.rs` & `src-tauri/src/hot_update.rs` & `src/main.ts`：彻底禁用官方覆盖安装、最低版本锁屏与官方前端增量热更新，防止补丁被覆盖；同时保留「检查更新」面板对上游 `ldjx7/multi-agent-account-manager` 最新 Release 与 **Issue #129 状态**的只读检查及一键跳转。
+4. **补丁 3（白名单自动更新仅指向 `Daiobs/maam-oss` + 保留上游只读追踪）**
+   - `src-tauri/src/updater.rs` & `src-tauri/src/hot_update.rs` & `src/main.ts`：
+     - 自动更新清单切换到 `Daiobs/maam-oss` `latest.json`（支持 `-oss.<N>` 修订号比较），Rust 底层硬白名单限制仅允许 `https://github.com/Daiobs/maam-oss/releases/download/...` 且**强制 64 位十六进制 SHA-256 校验**，彻底禁用官方覆盖安装、最低版本锁屏与官方前端热更新。
+     - 保留对上游 `ldjx7/multi-agent-account-manager` 最新 Release 与 **Issue #129 状态**的只读检查及一键跳转。
 
-5. **补丁 4（本地 MCP 通用只读代理池元数据透传与异步任务扩容 · `v0.9.13-oss.2`）**
-   - 全部改动收敛在 `src-tauri/src/mcp_bridge.rs` 单文件（100% 业务中立，不改动 `store.json` / `.maam` 存档结构）：
-     - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` 与 `proxy_pool_name`，新增可选筛选参数 `proxy_pool_id`（精确）与 `proxy_pool_name`（大小写不敏感精确），绝不暴露代理地址、订阅或凭据。
-     - 新增只读工具 `diehao_list_proxy_pools`（支持可选 `provider_id` 过滤），返回各代理池 `id` / `name` / `timezone` / `account_count` 以及 `unassigned_account_count`。
-     - 将 `store_mcp_task` 本地 MCP 异步任务缓存上限由 `100` 扩展至 `MAX_LOCAL_MCP_TASKS = 500`。
+5. **补丁 4（本地 MCP 通用脱敏元数据与多号可配置运行参数）**
+   - 100% 业务中立，全部新增配置带 `#[serde(default)]` 向下兼容官方与历史 `.maam`：
+     - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `video_quota_cooldown_until_ms`，新增可选筛选参数 `proxy_pool_id` / `proxy_pool_name`；新增只读工具 `diehao_list_proxy_pools`。
+     - 可配置媒体缓存上限（`mediaCacheMaxMb` 默认 `4096`，范围 `512–32768`；`mediaCacheMaxFiles` 默认 `2000`，范围 `400–10000`）、后台协议探活并发数（`protocolProbeConcurrency` 默认 `12`，范围 `1–32`）与冷启动并发刷新轻量 Muse / Hark 开关（`startupRefreshLightweightMuse` 默认开启）。
+     - 本地 MCP 支持配置异步任务缓存上限（`maxTasks` 默认 `500`，范围 `100–5000`）与独立新会话模式（`defaultNewSession` 默认关闭，同时在 `diehao_ask_account` / `diehao_start_task` 支持按次传 `new_session: boolean`）。
 
 ---
 
 ## 二、云端构建（GitHub Actions）
 
-- 使用 `.github/workflows/release.yml`（不启用 `.pro-overlay`，严格基于 `src-tauri/tauri.desktop.conf.json` 干净开源构建），自动产出：
+- 使用 `.github/workflows/release.yml`（不启用 `.pro-overlay`，基于 `src-tauri/tauri.desktop.conf.json` 干净开源构建），推送 `v*` Tag 默认构建 Windows x64 安装包（`workflow_dispatch` 可选勾选 `build_macos` 同步构建 macOS Universal DMG），自动产出：
   - `maam-oss-windows-x64-setup.exe`（Windows x64 NSIS 安装包）
-  - `maam-oss-macos-universal.dmg`（macOS Apple Silicon + Intel 通用 DMG）
-  - `maam-oss-macos-universal.app.tar.gz` 与 `SHA256SUMS.txt`
-- 触发方式：推送 `v*` Tag（如 `v0.9.13-oss.1`）或在 Actions 页面手动运行 `Build OSS Desktop Installers`。
+  - `latest.json`（`Daiobs/maam-oss` 自动更新清单，含 SHA-256 与文件大小）
+  - `SHA256SUMS.txt`（产物 SHA-256 校验值）
 
 ---
 
