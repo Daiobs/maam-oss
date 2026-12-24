@@ -1,8 +1,6 @@
 name: Build Sync Server Docker
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version_tag:
@@ -22,6 +20,7 @@ permissions:
 
 jobs:
   docker:
+    if: github.repository == 'ldjx7/multi-agent-account-manager'
     name: Docker (linux/amd64, linux/arm64)
     runs-on: ubuntu-24.04
     steps:

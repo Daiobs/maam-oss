@@ -1,20 +1,19 @@
-name: Build installers
+name: Build OSS Desktop Installers
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      android_variant:
-        description: Android build type
-        type: choice
-        options: [release, debug]
-        default: release
-        required: true
       publish_release:
         description: Publish GitHub Release
         type: boolean
-        default: false
+        default: true
+        required: false
+      release_tag:
+        description: Optional release tag when running workflow_dispatch (default v<version>-oss.1)
+        type: string
+        default: ""
         required: false
 
 permissions:
@@ -29,15 +28,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
+          - name: macOS Universal
             runner: macos-15
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: macos-universal-dmg
             path: |
               src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-              src-tauri/target/universal-apple-darwin/release/bundle/macos/account-manager-macos-universal.app.tar.gz
-          - name: Windows
+              src-tauri/target/universal-apple-darwin/release/bundle/macos/maam-oss-macos-universal.app.tar.gz
+          - name: Windows x64
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
             build: --target x86_64-pc-windows-msvc --bundles nsis
@@ -47,54 +46,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check optional private extension overlay
-        id: pro_overlay
-        env:
-          PRO_REPO_DEPLOY_KEY: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          PRO_REPO_TOKEN: ${{ secrets.PRO_REPO_TOKEN }}
-          PRO_REPO: ${{ secrets.PRO_REPO }}
-        shell: bash
-        run: |
-          if [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_DEPLOY_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=ssh" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=token" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "auth=none" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout private extension overlay (SSH)
-        if: steps.pro_overlay.outputs.auth == 'ssh'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          ssh-key: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          path: .pro-overlay
-          persist-credentials: false
-      - name: Checkout private extension overlay (Token)
-        if: steps.pro_overlay.outputs.auth == 'token'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          token: ${{ secrets.PRO_REPO_TOKEN }}
-          path: .pro-overlay
-          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
-      - name: Apply private extension overlay
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        shell: bash
-        run: node .pro-overlay/scripts/apply-pro.mjs
-      - name: Setup Go for social-bridge
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: .pro-overlay/social-bridge/go.mod
-          cache-dependency-path: .pro-overlay/social-bridge/go.sum
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.targets }}
@@ -104,17 +59,18 @@ jobs:
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
-      - name: Build social-bridge sidecar binaries
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        run: node .pro-overlay/scripts/build-social-bridge.mjs --targets ${{ matrix.targets }} --out-dir src-tauri/binaries
-      - env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
-          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS' && '13.0' || '' }}
-        run: npm run tauri -- build ${{ matrix.build }} --config ${{ steps.pro_overlay.outputs.enabled == 'true' && 'src-tauri/tauri.desktop.pro.conf.json' || 'src-tauri/tauri.desktop.conf.json' }} --ci
-      - name: Pack macOS DMG and update archive
-        if: matrix.name == 'macOS'
+      - name: Build frontend and run targeted Issue #129 Rust unit tests
+        if: matrix.name == 'Windows x64'
+        shell: bash
+        run: |
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml --lib deferred_windows_cookies -- --nocapture
+      - name: Build clean OSS Tauri desktop app
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS Universal' && '13.0' || '' }}
+        run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Pack macOS DMG and archive
+        if: matrix.name == 'macOS Universal'
         run: |
           macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
           dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
@@ -124,7 +80,7 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
-          COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
+          COPYFILE_DISABLE=1 tar -czf "$macos_dir/maam-oss-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage"
           rm -rf "$dmg_stage" "$dmg_dir"
@@ -133,10 +89,10 @@ jobs:
           ln -s /Applications "$dmg_stage/Applications"
           touch "$dmg_stage/.metadata_never_index"
 
-          dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
+          dmg_out="$dmg_dir/maam-oss-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "叠号" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            if hdiutil create -volname "叠号 OSS" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
@@ -153,340 +109,10 @@ jobs:
           path: ${{ matrix.path }}
           if-no-files-found: error
 
-  android:
-    name: Android
-    runs-on: ubuntu-24.04
-    timeout-minutes: 70
-    env:
-      NDK_VERSION: 28.2.13676358
-      BUILD_TOOLS: 36.0.0
-      SINGBOX_ANDROID_ABIS: arm64-v8a
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
-      CARGO_PROFILE_RELEASE_LTO: thin
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-      CARGO_PROFILE_RELEASE_PANIC: abort
-      CARGO_PROFILE_RELEASE_STRIP: "true"
-      APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check optional private extension overlay
-        id: pro_overlay
-        env:
-          PRO_REPO_DEPLOY_KEY: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          PRO_REPO_TOKEN: ${{ secrets.PRO_REPO_TOKEN }}
-          PRO_REPO: ${{ secrets.PRO_REPO }}
-        shell: bash
-        run: |
-          if [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_DEPLOY_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=ssh" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=token" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "auth=none" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout private extension overlay (SSH)
-        if: steps.pro_overlay.outputs.auth == 'ssh'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          ssh-key: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          path: .pro-overlay
-          persist-credentials: false
-      - name: Checkout private extension overlay (Token)
-        if: steps.pro_overlay.outputs.auth == 'token'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          token: ${{ secrets.PRO_REPO_TOKEN }}
-          path: .pro-overlay
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-      - name: Apply private extension overlay
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        shell: bash
-        run: node .pro-overlay/scripts/apply-pro.mjs
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.25.x'
-          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
-      - name: Install Android SDK and NDK
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri -> target
-      - run: npm ci
-      - run: npm run tauri -- android init --ci --skip-targets-install
-      - name: Set localized Android launcher name
-        run: |
-          python3 - <<'PY'
-          import pathlib, re
-          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
-          en_strings = res_dir / "values" / "strings.xml"
-          txt = en_strings.read_text(encoding="utf-8")
-          for key in ("app_name", "main_activity_title"):
-              txt = re.sub(
-                  rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
-                  txt,
-              )
-          en_strings.write_text(txt, encoding="utf-8")
-          zh_dir = res_dir / "values-zh"
-          zh_dir.mkdir(parents=True, exist_ok=True)
-          zh_txt = txt
-          for key in ("app_name", "main_activity_title"):
-              zh_txt = re.sub(
-                  rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1叠号\2',
-                  zh_txt,
-              )
-          (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
-          PY
-      - name: Pin Android compileSdk/targetSdk to 36
-        run: |
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
-          txt = p.read_text(encoding="utf-8")
-          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
-          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
-          if "isMinifyEnabled = true" not in txt:
-              txt = txt.replace(
-                  'getByName("release") {',
-                  'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
-                  1,
-              )
-          if "useLegacyPackaging" in txt:
-              txt = re.sub(r"useLegacyPackaging\s*=\s*true", "useLegacyPackaging = false", txt)
-          else:
-              txt = txt.replace(
-                  "    compileOptions {",
-                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = false\n        }\n    }\n    compileOptions {",
-                  1,
-              )
-          p.write_text(txt, encoding="utf-8")
-          PY
-      - name: Patch AndroidManifest soft input mode
-        run: |
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-          txt = p.read_text(encoding="utf-8")
-          if "android:windowSoftInputMode" not in txt:
-              txt = re.sub(
-                  r'(<activity\b[^>]*android:name="\.MainActivity")',
-                  r'\1\n            android:windowSoftInputMode="adjustResize"',
-                  txt,
-                  count=1,
-              )
-              p.write_text(txt, encoding="utf-8")
-          PY
-      - name: Build test APK
-        if: env.APK_VARIANT == 'debug'
-        env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
-          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-        run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
-              ok=1
-              break
-            fi
-            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
-          debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
-          : "${debug_apk:?Missing debug APK}"
-          cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
-      - name: Build release APK
-        if: env.APK_VARIANT == 'release'
-        env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
-          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-        run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --target aarch64 --ci; then
-              ok=1
-              break
-            fi
-            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
-      - name: Sign release APK
-        if: env.APK_VARIANT == 'release'
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
-          keystore="$RUNNER_TEMP/android-release.keystore"
-          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
-          trap 'rm -f "$keystore" "$aligned"' EXIT
-          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
-          : "${unsigned:?Missing unsigned APK}"
-          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
-          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out "$RUNNER_TEMP/account-manager-release.apk" \
-            "$aligned"
-      - name: Verify APK signature
-        run: |
-          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
-          : "${apk:?Missing built APK}"
-          if [ "$APK_VARIANT" = "release" ]; then
-            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
-            echo "$verify_out"
-            echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
-            echo "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
-            echo "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
-          else
-            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
-          fi
-          python3 - "$apk" <<'PY'
-          import struct, sys, zipfile
-          apk = sys.argv[1]
-          with zipfile.ZipFile(apk) as zf:
-              for info in zf.infolist():
-                  if not (info.filename.startswith("lib/arm64-v8a/") and info.filename.endswith(".so")):
-                      continue
-                  data = zf.read(info.filename)
-                  e_phoff = struct.unpack_from("<Q", data, 32)[0]
-                  e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
-                  aligns = []
-                  for i in range(e_phnum):
-                      off = e_phoff + i * e_phentsize
-                      p_type, _, _, _, _, _, _, p_align = struct.unpack_from("<IIQQQQQQ", data, off)
-                      if p_type == 1:
-                          aligns.append(p_align)
-                  print(f"ELF {info.filename}: compress={info.compress_type} PT_LOAD aligns={aligns}")
-                  if not aligns or any(a < 16384 for a in aligns):
-                      raise SystemExit(f"16KB alignment check failed for {info.filename}: {aligns}")
-          PY
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android-universal-${{ env.APK_VARIANT }}
-          path: ${{ runner.temp }}/account-manager-*.apk
-          if-no-files-found: error
-
-  ios:
-    name: iOS (Unsigned IPA)
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check optional private extension overlay
-        id: pro_overlay
-        env:
-          PRO_REPO_DEPLOY_KEY: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          PRO_REPO_TOKEN: ${{ secrets.PRO_REPO_TOKEN }}
-          PRO_REPO: ${{ secrets.PRO_REPO }}
-        shell: bash
-        run: |
-          if [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_DEPLOY_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=ssh" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "auth=token" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "auth=none" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Checkout private extension overlay (SSH)
-        if: steps.pro_overlay.outputs.auth == 'ssh'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          ssh-key: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
-          path: .pro-overlay
-          persist-credentials: false
-      - name: Checkout private extension overlay (Token)
-        if: steps.pro_overlay.outputs.auth == 'token'
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.PRO_REPO }}
-          token: ${{ secrets.PRO_REPO_TOKEN }}
-          path: .pro-overlay
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-      - name: Apply private extension overlay
-        if: steps.pro_overlay.outputs.enabled == 'true'
-        shell: bash
-        run: node .pro-overlay/scripts/apply-pro.mjs
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.25.x'
-          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ./src-tauri -> target
-      - name: Ensure iOS CLI dependencies
-        run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
-      - run: npm ci
-      - name: Build unsigned iOS IPA
-        env:
-          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
-          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
-          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
-        run: bash scripts/build-ios-ipa.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ios-unsigned-ipa
-          path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
-          if-no-files-found: error
-
   publish:
-    name: Publish Release
-    needs: [desktop, android, ios]
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
+    name: Publish OSS Release
+    needs: [desktop]
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -503,15 +129,7 @@ jobs:
         with:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
-      - uses: actions/download-artifact@v7
-        with:
-          name: android-universal-release
-          path: ${{ runner.temp }}/artifacts/android
-      - uses: actions/download-artifact@v7
-        with:
-          name: ios-unsigned-ipa
-          path: ${{ runner.temp }}/artifacts/ios
-      - name: Prepare release assets and latest.json
+      - name: Prepare release assets and checksums
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           mkdir -p "$pub_dir"
@@ -519,126 +137,68 @@ jobs:
           mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
           mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
-          android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
-          ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ]; then
-            echo "Missing required build artifact(s)" >&2
+          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ]; then
+            echo "Missing required desktop build artifact(s)" >&2
             exit 1
           fi
 
-          cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
-          cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
-          cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
+          cp "$mac_tar" "$pub_dir/maam-oss-macos-universal.app.tar.gz"
+          cp "$mac_dmg" "$pub_dir/maam-oss-macos-universal.dmg"
+          cp "$win_exe" "$pub_dir/maam-oss-windows-x64-setup.exe"
 
-          if [ ! -f browser-extension/manifest.json ]; then
-            echo "Missing browser-extension/manifest.json" >&2
-            exit 1
-          fi
-          zip -r "$pub_dir/account-manager-browser-extension.zip" browser-extension \
-            -x '*.DS_Store' '*__MACOSX*' '*.map'
+          (
+            cd "$pub_dir"
+            sha256sum \
+              maam-oss-windows-x64-setup.exe \
+              maam-oss-macos-universal.dmg \
+              maam-oss-macos-universal.app.tar.gz \
+              > SHA256SUMS.txt
+          )
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
-            version=$(printf '%s' "$tag" | sed 's/^[vV]//')
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            tag="${{ inputs.release_tag }}"
           else
-            version="$cfg_version"
-            tag="v${version}"
+            tag="v${cfg_version}-oss.1"
           fi
 
-          mac_sha=$(sha256sum "$pub_dir/account-manager-macos-universal.app.tar.gz" | awk '{print $1}')
-          mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
-          win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
-          win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
-          ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
-          ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
+          cat > "$pub_dir/release-notes.txt" <<'EOF'
+          ## 叠号 OSS 临时维护构建 (__TAG__)
 
-          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
-          pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          prev_tag=$(git tag --sort=-creatordate | grep -vxF "$tag" | head -n 1 || true)
-          if [ -n "$prev_tag" ]; then
-            notes=$(git log "${prev_tag}..HEAD" --pretty=format:"- %s" 2>/dev/null || true)
-          fi
-          if [ -z "${notes:-}" ]; then
-            notes=$(git log -n 10 --pretty=format:"- %s" 2>/dev/null || echo "Release ${tag}")
-          fi
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`）。
 
-          jq -n \
-            --arg version "$version" \
-            --arg notes "$notes" \
-            --arg pub_date "$pub_date" \
-            --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
-            --arg min_supported_version "${{ vars.DIEHAO_MIN_SUPPORTED_VERSION || '0.9.7' }}" \
-            --arg mac_url "${base_url}/account-manager-macos-universal.app.tar.gz" \
-            --arg mac_sha "$mac_sha" \
-            --argjson mac_size "$mac_size" \
-            --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
-            --arg win_sha "$win_sha" \
-            --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
-            --arg apk_sha "$apk_sha" \
-            --argjson apk_size "$apk_size" \
-            --arg ipa_url "${base_url}/account-manager-ios-unsigned.ipa" \
-            --arg ipa_sha "$ipa_sha" \
-            --argjson ipa_size "$ipa_size" \
-            '{
-              version: $version,
-              notes: $notes,
-              pub_date: $pub_date,
-              release_page_url: $release_page_url,
-              min_supported_version: $min_supported_version,
-              platforms: {
-                macos: {
-                  url: $mac_url,
-                  sha256: $mac_sha,
-                  filename: "account-manager-macos-universal.app.tar.gz",
-                  size: $mac_size
-                },
-                windows: {
-                  url: $win_url,
-                  sha256: $win_sha,
-                  filename: "account-manager-windows-x64-setup.exe",
-                  size: $win_size
-                },
-                android: {
-                  url: $apk_url,
-                  sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
-                  size: $apk_size
-                },
-                ios: {
-                  url: $ipa_url,
-                  sha256: $ipa_sha,
-                  filename: "account-manager-ios-unsigned.ipa",
-                  size: $ipa_size
-                }
-              }
-            }' > "$pub_dir/latest.json"
+          ### 包含补丁
+          1. **数据目录与安装路径 100% 隔离**：使用独立标识 `com.daiobs.maam-oss`（Windows 默认安装目录 `DiehaoOSS`，独立数据目录 `%APPDATA%\com.daiobs.maam-oss`），不读取或修改官方版数据。
+          2. **修复上游 Issue #129 & 重启后延迟 Cookie 读取**：`webview_lifecycle.rs` 清理 `.deferred-sync-cookies.json` 前校验 `view_instance_id > 0`，并补齐 Windows 多域名协议（Cue/小豆）对延迟 Cookie 的冷启动读取，导入 `.maam` 后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
+          3. **修复导入 `.maam` 漏勾代理池体验**：加载 `.maam` 导入文件且用户未手动取消时，若包内包含代理池则默认合并导入。
+          4. **禁用官方自动覆盖安装与前端热更新**：保留只读上游版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 状态提醒，待上游正式修复后可一键迁回官方长期稳定版。
+
+          ### 产物说明
+          - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包
+          - `maam-oss-macos-universal.dmg`：macOS Apple Silicon + Intel 通用镜像
+          - `maam-oss-macos-universal.app.tar.gz`：macOS 通用应用压缩包
+          - `SHA256SUMS.txt`：产物 SHA-256 校验值
+          EOF
+          sed -i "s|__TAG__|${tag}|g; s|__CFG_VERSION__|${cfg_version}|g" "$pub_dir/release-notes.txt"
 
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-          printf '%s\n' "$notes" > "$pub_dir/release-notes.txt"
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           files=(
-            "$pub_dir/account-manager-macos-universal.app.tar.gz"
-            "$pub_dir/account-manager-macos-universal.dmg"
-            "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
-            "$pub_dir/account-manager-ios-unsigned.ipa"
-            "$pub_dir/account-manager-browser-extension.zip"
-            "$pub_dir/latest.json"
+            "$pub_dir/maam-oss-windows-x64-setup.exe"
+            "$pub_dir/maam-oss-macos-universal.dmg"
+            "$pub_dir/maam-oss-macos-universal.app.tar.gz"
+            "$pub_dir/SHA256SUMS.txt"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "叠号 OSS $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -646,6 +206,6 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
-              --title "叠号 $RELEASE_TAG" \
+              --title "叠号 OSS $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi
