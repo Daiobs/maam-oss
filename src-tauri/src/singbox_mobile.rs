@@ -1,6 +1,6 @@
 use super::{
   apply_probe_route_info, build_manual_proxy_outbound, build_singbox_config_full,
-  collect_active_pool_nodes_for_accounts, resolve_relay_outbound, ChainedAccountSpec,
+  collect_active_pool_nodes_owned, resolve_relay_outbound, ChainedAccountSpec,
   PoolLocalNode, RelayOutboundSpec,
 };
 use crate::storage::{AccountRecord, ProxyPool, RelayProxyConfig, SubscriptionNode};
@@ -321,13 +321,13 @@ pub async fn sync_runtime(
   accounts: &[AccountRecord],
 ) -> Result<(), String> {
   let enable_ipv6 = relay.enable_ipv6;
-  let entries: Vec<_> = pools
+  let owned_pool_nodes: Vec<(&String, Vec<SubscriptionNode>)> = pools
     .iter()
-    .flat_map(|pool| {
-      collect_active_pool_nodes_for_accounts(pool, accounts)
-        .into_iter()
-        .map(|node| (&pool.id, node))
-    })
+    .map(|pool| (&pool.id, collect_active_pool_nodes_owned(pool, accounts)))
+    .collect();
+  let entries: Vec<_> = owned_pool_nodes
+    .iter()
+    .flat_map(|(pool_id, nodes)| nodes.iter().map(move |node| (*pool_id, node)))
     .collect();
   let relay_spec = resolve_relay_outbound(relay, pools);
   let chained_specs: Vec<ChainedAccountSpec> = accounts

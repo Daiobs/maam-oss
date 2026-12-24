@@ -37,6 +37,8 @@ pub struct SponsorItem {
   #[serde(default)]
   pub logo_url: String,
   #[serde(default)]
+  pub logo_dark_url: String,
+  #[serde(default)]
   pub banner_url: String,
   #[serde(default)]
   pub poster_url: String,
@@ -45,7 +47,11 @@ pub struct SponsorItem {
   #[serde(default)]
   pub mobile_banner_url: String,
   #[serde(default)]
+  pub mobile_banner_en_url: String,
+  #[serde(default)]
   pub desktop_banner_url: String,
+  #[serde(default)]
+  pub desktop_banner_en_url: String,
   #[serde(default = "default_banner_tone")]
   pub banner_tone: String,
   #[serde(default)]
@@ -680,11 +686,14 @@ fn sanitize_sponsors(val: &Value, version: i64, updated_at_ms: i64) -> SponsorsP
         .map(|mut it| {
           for u in [
             &mut it.logo_url,
+            &mut it.logo_dark_url,
             &mut it.banner_url,
             &mut it.poster_url,
             &mut it.sidebar_image_url,
             &mut it.mobile_banner_url,
+            &mut it.mobile_banner_en_url,
             &mut it.desktop_banner_url,
+            &mut it.desktop_banner_en_url,
           ] {
             if !u.is_empty() && !is_safe_data_image_url(u) && !is_safe_http_url(u) {
               u.clear();
@@ -900,13 +909,16 @@ pub async fn fetch_sponsors(
   let mut inlined_cache: std::collections::HashMap<String, String> =
     std::collections::HashMap::new();
   for item in &mut payload.items {
-    let slots: [(&mut String, usize); 6] = [
+    let slots: [(&mut String, usize); 9] = [
       (&mut item.logo_url, 512 * 1024),
+      (&mut item.logo_dark_url, 512 * 1024),
       (&mut item.banner_url, 1024 * 1024),
       (&mut item.poster_url, 1024 * 1024),
       (&mut item.sidebar_image_url, 1024 * 1024),
       (&mut item.mobile_banner_url, 1024 * 1024),
+      (&mut item.mobile_banner_en_url, 1024 * 1024),
       (&mut item.desktop_banner_url, 1024 * 1024),
+      (&mut item.desktop_banner_en_url, 1024 * 1024),
     ];
     for (field, max_bytes) in slots {
       if field.is_empty() || is_safe_data_image_url(field) {
@@ -964,9 +976,132 @@ pub async fn invalidate_lottery_cache() {
   }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnouncementItem {
+  #[serde(default)]
+  pub id: String,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub title_en: String,
+  #[serde(default)]
+  pub body: String,
+  #[serde(default)]
+  pub body_en: String,
+  #[serde(default)]
+  pub level: String,
+  #[serde(default)]
+  pub display_mode: String,
+  #[serde(default)]
+  pub action_text: String,
+  #[serde(default)]
+  pub action_text_en: String,
+  #[serde(default)]
+  pub action_url: String,
+  #[serde(default)]
+  pub pinned: bool,
+  #[serde(default)]
+  pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnouncementsPayload {
+  pub version: i64,
+  pub updated_at_ms: i64,
+  pub items: Vec<AnnouncementItem>,
+}
+
+impl AnnouncementsPayload {
+  pub fn empty() -> Self {
+    Self {
+      version: 0,
+      updated_at_ms: 0,
+      items: Vec::new(),
+    }
+  }
+}
+
+struct AnnouncementsCacheEntry {
+  cache_key: String,
+  fetched_at: Instant,
+  payload: AnnouncementsPayload,
+}
+
+static ANNOUNCEMENTS_CACHE: OnceCell<Mutex<Option<AnnouncementsCacheEntry>>> = OnceCell::const_new();
+
+pub async fn fetch_announcements(
+  fallback_url: Option<&str>,
+  client_version: &str,
+  force: bool,
+) -> AnnouncementsPayload {
+  let Some((base_url, _)) = resolve_welfare_base_url(fallback_url) else {
+    return AnnouncementsPayload::empty();
+  };
+  let lang = accept_language_header();
+  let cache_key = format!("{base_url}|{client_version}|{lang}");
+  let cache_lock = ANNOUNCEMENTS_CACHE
+    .get_or_init(|| async { Mutex::new(None) })
+    .await;
+  if !force {
+    let guard = cache_lock.lock().await;
+    if let Some(ref entry) = *guard {
+      if entry.cache_key == cache_key && entry.fetched_at.elapsed() < Duration::from_secs(60) {
+        return entry.payload.clone();
+      }
+    }
+  }
+  let Ok(client) = shared_http_client() else {
+    return AnnouncementsPayload::empty();
+  };
+  let url = format!("{base_url}/v1/announcements/latest");
+  let resp = match client
+    .get(&url)
+    .timeout(Duration::from_secs(6))
+    .header("Accept-Language", lang)
+    .header("X-Client-Version", client_version)
+    .send()
+    .await
+  {
+    Ok(r) if r.status().is_success() => r,
+    _ => return AnnouncementsPayload::empty(),
+  };
+  let Ok(body) = resp.json::<Value>().await else {
+    return AnnouncementsPayload::empty();
+  };
+  let mut items: Vec<AnnouncementItem> = body
+    .get("items")
+    .and_then(|v| serde_json::from_value(v.clone()).ok())
+    .unwrap_or_default();
+  for it in &mut items {
+    if !it.action_url.is_empty() && !is_safe_external_link_url(&it.action_url) {
+      it.action_url.clear();
+    }
+  }
+  let payload = AnnouncementsPayload {
+    version: body.get("version").and_then(|v| v.as_i64()).unwrap_or(0),
+    updated_at_ms: body.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0),
+    items,
+  };
+  *cache_lock.lock().await = Some(AnnouncementsCacheEntry {
+    cache_key,
+    fetched_at: Instant::now(),
+    payload: payload.clone(),
+  });
+  payload
+}
+
+pub async fn invalidate_announcements_cache() {
+  if let Some(lock) = ANNOUNCEMENTS_CACHE.get() {
+    *lock.lock().await = None;
+  }
+}
+
 pub async fn invalidate_all_welfare_caches() {
   invalidate_sponsors_cache().await;
   invalidate_lottery_cache().await;
+  invalidate_announcements_cache().await;
 }
 
 pub async fn fetch_current_lottery(
@@ -1405,11 +1540,14 @@ mod tests {
       id: "ad1".to_string(),
       name: "Test Ad".to_string(),
       logo_url: String::new(),
+      logo_dark_url: String::new(),
       banner_url: String::new(),
       poster_url: String::new(),
       sidebar_image_url: String::new(),
       mobile_banner_url: String::new(),
+      mobile_banner_en_url: String::new(),
       desktop_banner_url: String::new(),
+      desktop_banner_en_url: String::new(),
       banner_tone: default_banner_tone(),
       category: String::new(),
       tagline: String::new(),
@@ -1475,5 +1613,26 @@ mod tests {
       payload: old_entry,
     });
     assert!(!fallback_cached_sponsors(&lock, key, 0).await.enabled);
+  }
+
+  #[test]
+  fn announcement_item_deserializes_and_sanitizes_url() {
+    let raw = serde_json::json!({
+      "id": "ann-1",
+      "title": "维护通知",
+      "level": "warn",
+      "displayMode": "modal",
+      "actionUrl": "javascript:alert(1)",
+      "pinned": true,
+      "updatedAtMs": 1234
+    });
+    let mut item: AnnouncementItem = serde_json::from_value(raw).unwrap();
+    if !item.action_url.is_empty() && !is_safe_external_link_url(&item.action_url) {
+      item.action_url.clear();
+    }
+    assert_eq!(item.id, "ann-1");
+    assert_eq!(item.display_mode, "modal");
+    assert!(item.pinned);
+    assert!(item.action_url.is_empty());
   }
 }

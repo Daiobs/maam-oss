@@ -1949,11 +1949,11 @@ pub fn resolve_relay_outbound(
       });
     }
     if let Some(first_proxy) = pool.proxies.first() {
-      if let Ok(ob) = build_manual_proxy_outbound(first_proxy, "out_relay", None, None) {
+      if let Ok((ob, label)) = parse_manual_relay_outbound(first_proxy, "out_relay") {
         return Some(RelayOutboundSpec {
           outbound: ob,
           bypass_tun: bypass,
-          label: format!("{} / {}", pool.name, first_proxy),
+          label: format!("{} / {}", pool.name, label),
         });
       }
     }
@@ -2224,6 +2224,23 @@ pub fn build_singbox_test_config(
   root
 }
 
+pub fn parse_manual_singbox_node(raw_line: &str) -> Option<SubscriptionNode> {
+  let trimmed = raw_line.trim();
+  let low = trimmed.to_ascii_lowercase();
+  if low.starts_with("http://")
+    || low.starts_with("https://")
+    || low.starts_with("socks://")
+    || low.starts_with("socks5://")
+    || low.starts_with("socks5h://")
+  {
+    return None;
+  }
+  let mut node = parse_uri_line(trimmed)?;
+  node.id = format!("manual:{trimmed}");
+  node.enabled = true;
+  Some(node)
+}
+
 pub fn collect_active_pool_nodes_for_accounts<'a>(
   pool: &'a ProxyPool,
   accounts: &[crate::storage::AccountRecord],
@@ -2253,6 +2270,59 @@ pub fn collect_active_pool_nodes_for_accounts<'a>(
     }
     if node.enabled && !pinned_ids.contains(node.id.as_str()) {
       selected.push(node);
+    }
+  }
+  selected
+}
+
+pub fn collect_active_pool_nodes_owned(
+  pool: &ProxyPool,
+  accounts: &[crate::storage::AccountRecord],
+) -> Vec<SubscriptionNode> {
+  #[cfg(desktop)]
+  const MAX_ACTIVE_NODES_PER_POOL: usize = 64;
+  #[cfg(not(desktop))]
+  const MAX_ACTIVE_NODES_PER_POOL: usize = 24;
+
+  let pinned_ids: std::collections::HashSet<&str> = accounts
+    .iter()
+    .filter(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+    .filter_map(|a| a.proxy_pool_node_id.as_deref())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect();
+
+  let manual_nodes: Vec<SubscriptionNode> = pool
+    .proxies
+    .iter()
+    .filter_map(|p| parse_manual_singbox_node(p))
+    .collect();
+
+  let mut selected: Vec<SubscriptionNode> = Vec::new();
+  for node in &manual_nodes {
+    if pinned_ids.contains(node.id.as_str()) {
+      selected.push(node.clone());
+    }
+  }
+  for node in &pool.subscription_nodes {
+    if node.enabled && pinned_ids.contains(node.id.as_str()) {
+      selected.push(node.clone());
+    }
+  }
+  for node in manual_nodes {
+    if selected.len() >= MAX_ACTIVE_NODES_PER_POOL {
+      break;
+    }
+    if !pinned_ids.contains(node.id.as_str()) {
+      selected.push(node);
+    }
+  }
+  for node in &pool.subscription_nodes {
+    if selected.len() >= MAX_ACTIVE_NODES_PER_POOL {
+      break;
+    }
+    if node.enabled && !pinned_ids.contains(node.id.as_str()) {
+      selected.push(node.clone());
     }
   }
   selected
@@ -2934,10 +3004,20 @@ mod desktop_runtime {
     let _sync_guard = SYNC_LOCK.lock().await;
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
 
+    let owned_pool_nodes: Vec<(String, Vec<SubscriptionNode>, bool)> = pools
+      .iter()
+      .map(|pool| {
+        (
+          pool.id.clone(),
+          collect_active_pool_nodes_owned(pool, accounts),
+          pool.bypass_tun,
+        )
+      })
+      .collect();
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
-    for pool in pools {
-      for node in collect_active_pool_nodes_for_accounts(pool, accounts) {
-        flat_items.push((pool.id.clone(), node, pool.bypass_tun));
+    for (pool_id, nodes, bypass_tun) in &owned_pool_nodes {
+      for node in nodes {
+        flat_items.push((pool_id.clone(), node, *bypass_tun));
       }
     }
 
@@ -4200,6 +4280,7 @@ default            192.168.1.1        UGScIg                en0
       uuid: "u_45".to_string(),
       alias: "A45".to_string(),
       account_email: None,
+      group_name: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: None,
@@ -4221,10 +4302,22 @@ default            192.168.1.1        UGScIg                en0
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
     };
     let picked = super::collect_active_pool_nodes_for_accounts(&pool, &[acc]);
     assert_eq!(picked.len(), 50);
     assert!(picked.iter().any(|n| n.id == "node_45"));
     assert_eq!(picked[0].id, "node_45");
+  }
+
+  #[test]
+  fn parse_manual_singbox_node_uses_manual_id_prefix() {
+    let uri = "vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443?encryption=none&security=tls#US-Test";
+    let node = super::parse_manual_singbox_node(uri).expect("should parse vless uri");
+    assert_eq!(node.id, format!("manual:{uri}"));
+    assert!(node.enabled);
+    assert_eq!(node.protocol, "vless");
+    assert!(super::parse_manual_singbox_node("http://127.0.0.1:7890").is_none());
+    assert!(super::parse_manual_singbox_node("socks5://127.0.0.1:1080").is_none());
   }
 }

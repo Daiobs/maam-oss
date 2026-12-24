@@ -282,6 +282,21 @@ jobs:
               )
           p.write_text(txt, encoding="utf-8")
           PY
+      - name: Patch AndroidManifest soft input mode
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          if "android:windowSoftInputMode" not in txt:
+              txt = re.sub(
+                  r'(<activity\b[^>]*android:name="\.MainActivity")',
+                  r'\1\n            android:windowSoftInputMode="adjustResize"',
+                  txt,
+                  count=1,
+              )
+              p.write_text(txt, encoding="utf-8")
+          PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         env:

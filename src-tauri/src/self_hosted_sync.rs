@@ -579,8 +579,13 @@ pub async fn auth_register_or_login(
 ) -> Result<(String, SelfHostedAuthResult), String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let clean_user = username.trim();
-  if clean_user.len() < 3 || clean_user.len() > 64 {
-    return Err("用户名需为 3~64 个字符".to_string());
+  let max_user_len = if is_register { 64 } else { 128 };
+  if clean_user.len() < 3 || clean_user.len() > max_user_len {
+    return Err(if is_register {
+      "用户名需为 3~64 个字符".to_string()
+    } else {
+      "用户名或邮箱格式不正确".to_string()
+    });
   }
   if password.chars().count() < 6 || password.len() > 256 {
     return Err("登录密码长度需为 6~256 个字符".to_string());
@@ -696,6 +701,133 @@ pub async fn logout(app: &AppHandle, base_url: &str, token: &str) -> Result<(), 
   let headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/auth/logout");
   let _ = cloud_http_request(app, "POST", &url, headers, None, false).await;
+  Ok(())
+}
+
+pub async fn change_password(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  old_password: &str,
+  new_password: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  if new_password.chars().count() < 6 || new_password.len() > 256 {
+    return Err("新密码长度需为 6~256 个字符".to_string());
+  }
+  let mut headers = bearer_headers(token, false)?;
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  let url = format!("{clean_base}/v1/auth/change-password");
+  let body = json!({
+    "oldPassword": old_password,
+    "newPassword": new_password,
+  })
+  .to_string();
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("修改密码失败（HTTP {status}）")));
+  }
+  Ok(())
+}
+
+pub async fn send_password_reset_code(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  turnstile_token: Option<&str>,
+) -> Result<u64, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = email.trim();
+  if clean_email.is_empty() || !clean_email.contains('@') {
+    return Err("请输入有效的邮箱地址".to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
+  let mut body = json!({ "email": clean_email });
+  if let Some(ts) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+    body["turnstileToken"] = Value::String(ts.to_string());
+  }
+  let url = format!("{clean_base}/v1/auth/password-reset/send-code");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body.to_string()), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("发送验证码失败（HTTP {status}）")));
+  }
+  let cooldown = serde_json::from_str::<Value>(&resp_body)
+    .ok()
+    .and_then(|v| v.get("cooldownSecs").and_then(|x| x.as_u64()))
+    .unwrap_or(60);
+  Ok(cooldown)
+}
+
+pub async fn confirm_password_reset(
+  app: &AppHandle,
+  base_url: &str,
+  email: &str,
+  code: &str,
+  new_password: &str,
+) -> Result<String, String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let clean_email = email.trim();
+  let clean_code = code.trim();
+  if clean_email.is_empty() || !clean_email.contains('@') {
+    return Err("请输入有效的邮箱地址".to_string());
+  }
+  if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+    return Err("请输入 6 位数字验证码".to_string());
+  }
+  if new_password.chars().count() < 6 || new_password.len() > 256 {
+    return Err("新密码长度需为 6~256 个字符".to_string());
+  }
+  let mut headers = HashMap::new();
+  headers.insert(
+    "Content-Type".to_string(),
+    "application/json; charset=utf-8".to_string(),
+  );
+  headers.insert("X-App-Version".to_string(), env!("CARGO_PKG_VERSION").to_string());
+  let body = json!({
+    "email": clean_email,
+    "code": clean_code,
+    "newPassword": new_password,
+  })
+  .to_string();
+  let url = format!("{clean_base}/v1/auth/password-reset/confirm");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, Some(body), false).await?;
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("重置密码失败（HTTP {status}）")));
+  }
+  let username = serde_json::from_str::<Value>(&resp_body)
+    .ok()
+    .and_then(|v| v.get("username").and_then(|x| x.as_str()).map(ToString::to_string))
+    .unwrap_or_default();
+  Ok(username)
+}
+
+pub async fn reset_cloud_e2ee(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<(), String> {
+  let clean_base = normalize_self_hosted_url(base_url)?;
+  let headers = bearer_headers(token, false)?;
+  let url = format!("{clean_base}/v1/sync/reset-e2ee");
+  let (status, resp_body) =
+    cloud_http_request(app, "POST", &url, headers, None, false).await?;
+  if status == 401 {
+    return Err("登录状态已失效，请重新登录".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return Err(parse_error_message(&resp_body, format!("重置云端密文失败（HTTP {status}）")));
+  }
   Ok(())
 }
 
@@ -1343,6 +1475,11 @@ impl SelfHostedRealtimeRuntime {
                             mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
                           });
                         }
+                      }
+                      "welfare_refresh" => {
+                        use tauri::Emitter as _;
+                        let reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let _ = app.emit("welfare-refresh", reason);
                       }
                       _ => {}
                     }

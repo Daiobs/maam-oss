@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-build-diagnostic-preview"
+description = "Enables the build_diagnostic_preview command without any pre-configured scope."
+commands.allow = ["build_diagnostic_preview"]
+
+[[permission]]
+identifier = "deny-build-diagnostic-preview"
+description = "Denies the build_diagnostic_preview command without any pre-configured scope."
+commands.deny = ["build_diagnostic_preview"]

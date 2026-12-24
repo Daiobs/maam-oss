@@ -962,6 +962,100 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn brain_dispatch_rounds_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u8>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u8>>> =
+      std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+  }
+
+  pub(super) fn reset_brain_dispatch_session(chat_key: &str) {
+    #[cfg(desktop)]
+    if let Ok(mut g) = Self::brain_dispatch_rounds_map().lock() {
+      g.remove(chat_key);
+    }
+    #[cfg(not(desktop))]
+    let _ = chat_key;
+  }
+
+  pub(super) fn build_context_brain_dispatch_prompt(
+    locked: &InnerState,
+    exclude_target: Option<&AccountKey>,
+  ) -> Option<String> {
+    #[cfg(desktop)]
+    {
+      let mut account_lines: Vec<String> = Vec::new();
+      for a in locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| a.auth_state != crate::storage::AuthState::LoggedOut)
+        .filter(|a| {
+          exclude_target
+            .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
+            .unwrap_or(true)
+        })
+        .take(20)
+      {
+        account_lines.push(format!(
+          "- {} ({}, uuid={})",
+          a.alias,
+          a.provider_id.as_str(),
+          a.uuid
+        ));
+      }
+      for e in locked
+        .store
+        .external_agents
+        .iter()
+        .filter(|e| !crate::storage::is_local_brain_channel_key(&e.account_key()))
+        .take(10)
+      {
+        let ek = e.account_key();
+        account_lines.push(format!(
+          "- {} ({}, uuid={})",
+          e.name,
+          ek.provider_id.as_str(),
+          e.id
+        ));
+      }
+      let group_lines: Vec<String> = locked
+        .store
+        .group_chats
+        .iter()
+        .take(15)
+        .map(|g| format!("- {} (group_id={}, {}人)", g.name, g.id, g.members.len()))
+        .collect();
+      let accounts_block = if account_lines.is_empty() {
+        "（暂无其他可用账号，可先调用 diehao_list_accounts 确认）".to_string()
+      } else {
+        account_lines.join("\n")
+      };
+      let groups_block = if group_lines.is_empty() {
+        "（暂无群聊）".to_string()
+      } else {
+        group_lines.join("\n")
+      };
+      Some(format!(
+        "[内置大脑跨 AI 调度协议]\n\
+        你是「叠号」的内置大脑调度中枢。仅当用户明确要求你指挥/派发/询问其他 AI 或群聊，或查询账号/群聊/任务状态时，在回复中输出 ```brain_dispatch 代码块（单个 JSON 对象或最多 4 项数组）；普通对话请直接回复，不要输出代码块。\n\
+        可用工具：diehao_list_accounts、diehao_ask_account、diehao_start_task、diehao_get_task、diehao_list_groups、diehao_send_group。\n\
+        格式示例：\n\
+        ```brain_dispatch\n\
+        {{\"tool\":\"diehao_ask_account\",\"args\":{{\"alias\":\"目标别名\",\"prompt\":\"任务内容\"}}}}\n\
+        ```\n\
+        严禁递归调用内置大脑自身或当前执行你的账号。\n\
+        当前可用 AI：\n{accounts_block}\n\
+        当前可用群聊：\n{groups_block}"
+      ))
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = (locked, exclude_target);
+      None
+    }
+  }
+
+  #[cfg(desktop)]
   pub(super) fn cache_desktop_outbound_media(
     app_data_dir: &Path,
     abs_path: &str,
@@ -1830,6 +1924,220 @@ impl SessionManager {
       prep.0,
       false,
     );
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn handle_direct_reply_brain_dispatches(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    proxy_url: &Option<Url>,
+    timezone: &Option<String>,
+    orig_content: &str,
+    assistant_msg_id: &str,
+    raw_reply: &str,
+    exclude_target: Option<&AccountKey>,
+  ) -> bool {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, key, proxy_url, timezone, orig_content, assistant_msg_id, raw_reply, exclude_target);
+      false
+    }
+    #[cfg(desktop)]
+    {
+      const MAX_BRAIN_DISPATCH_ROUNDS: u8 = 3;
+      let actions = crate::mcp_bridge::parse_brain_dispatch_blocks(raw_reply);
+      if actions.is_empty() {
+        return false;
+      }
+      let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
+      let cleaned_reply = crate::mcp_bridge::strip_brain_dispatch_blocks_for_display(raw_reply);
+      let exceeded = if let Ok(mut g) = Self::brain_dispatch_rounds_map().lock() {
+        let round = g.entry(chat_key.clone()).or_insert(0);
+        if *round >= MAX_BRAIN_DISPATCH_ROUNDS {
+          true
+        } else {
+          *round += 1;
+          false
+        }
+      } else {
+        false
+      };
+      if exceeded {
+        let msg = if cleaned_reply.is_empty() {
+          "已达到单次对话连续调度上限（3 轮），请确认后再继续。".to_string()
+        } else {
+          format!("{cleaned_reply}\n\n（已达到单次对话连续调度上限 3 轮，请确认后再继续。）")
+        };
+        self
+          .update_direct_reply(
+            app,
+            &key.provider_id,
+            &key.uuid,
+            assistant_msg_id,
+            GroupReplyStatus::Done,
+            Some(msg),
+            Some(None),
+            None,
+            None,
+            Some(None),
+            true,
+          )
+          .await;
+        return true;
+      }
+
+      let progress_text = if cleaned_reply.is_empty() {
+        "正在调度其他 AI / 群聊…".to_string()
+      } else {
+        format!("{cleaned_reply}\n\n正在调度其他 AI / 群聊…")
+      };
+      self
+        .update_direct_reply(
+          app,
+          &key.provider_id,
+          &key.uuid,
+          assistant_msg_id,
+          GroupReplyStatus::Streaming,
+          Some(progress_text),
+          Some(None),
+          None,
+          None,
+          Some(None),
+          false,
+        )
+        .await;
+
+      let mut result_blocks = Vec::with_capacity(actions.len());
+      for (tool_name, args) in &actions {
+        let summary = crate::mcp_bridge::summarize_brain_orchestration_tool(tool_name, args);
+        match crate::mcp_bridge::execute_brain_orchestration_tool(
+          app,
+          self,
+          tool_name,
+          args,
+          exclude_target,
+        )
+        .await {
+          Ok(res) => result_blocks.push(format!("[工具 {tool_name} · {summary}]\n{res}")),
+          Err(err) => result_blocks.push(format!("[工具 {tool_name} 执行失败 · {summary}]\n{err}")),
+        }
+      }
+
+      let final_first_bubble = if cleaned_reply.is_empty() {
+        format!("已执行 {} 项调度指令。", actions.len())
+      } else {
+        cleaned_reply
+      };
+      self
+        .update_direct_reply(
+          app,
+          &key.provider_id,
+          &key.uuid,
+          assistant_msg_id,
+          GroupReplyStatus::Done,
+          Some(final_first_bubble),
+          Some(None),
+          None,
+          None,
+          Some(None),
+          true,
+        )
+        .await;
+
+      let target_name = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .external_agents
+          .iter()
+          .find(|e| e.account_key() == *key)
+          .map(|e| e.name.clone())
+          .unwrap_or_else(|| "内置大脑".to_string())
+      };
+      let prep = {
+        let mut locked = self.inner.lock().await;
+        let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        }) else {
+          return true;
+        };
+        let followup_id = Uuid::new_v4().hyphenated().to_string();
+        let new_msg = GroupChatMessage {
+          id: followup_id.clone(),
+          role: "assistant".to_string(),
+          sender: Some(key.clone()),
+          sender_name: target_name,
+          content: String::new(),
+          created_at_ms: now_ms(),
+          status: GroupReplyStatus::Sending,
+          targets: Vec::new(),
+          error: None,
+          stage_label: Some("已收到调度结果，正在汇总…".to_string()),
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        };
+        let (bound_thread_url, last_remote_event_id, ctx_msgs) =
+          if chat.messages.iter().any(|m| m.id == assistant_msg_id) {
+            let ctx = chat.messages.clone();
+            chat.messages.push(new_msg);
+            (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx)
+          } else if let Some(topic) = chat
+            .archived_topics
+            .iter_mut()
+            .find(|t| t.messages.iter().any(|m| m.id == assistant_msg_id))
+          {
+            let ctx = topic.messages.clone();
+            topic.messages.push(new_msg);
+            (topic.thread_url.clone(), topic.last_remote_event_id.clone(), ctx)
+          } else {
+            let ctx = chat.messages.clone();
+            chat.messages.push(new_msg);
+            (chat.thread_url.clone(), chat.last_remote_event_id.clone(), ctx)
+          };
+        if locked.persist().is_err() {
+          return true;
+        }
+        (
+          followup_id,
+          bound_thread_url,
+          last_remote_event_id,
+          ctx_msgs,
+          Self::snapshot_from_locked(&locked),
+        )
+      };
+
+      self.emit_snapshot(app, &prep.4);
+      let followup_raw = format!(
+        "[内置大脑调度执行结果]\n{}\n\n请基于以上真实调度结果向用户汇总回复。若仍有异步任务需跟进，可再次输出 brain_dispatch；否则直接总结结论，不要再输出 brain_dispatch 代码块。",
+        result_blocks.join("\n\n")
+      );
+      let followup_prompt =
+        Self::build_muse_direct_prompt(&prep.3, &followup_raw).unwrap_or(followup_raw);
+      self.dispatch_direct_turn(
+        app,
+        key.clone(),
+        proxy_url.clone(),
+        timezone.clone(),
+        None,
+        orig_content.to_string(),
+        Vec::new(),
+        prep.1,
+        prep.2,
+        Some(followup_prompt),
+        None,
+        prep.0,
+        false,
+      );
+      true
+    }
   }
 
   #[cfg(desktop)]
@@ -2873,11 +3181,103 @@ impl SessionManager {
     }
   }
 
+  async fn probe_account_session_still_valid(&self, app: &AppHandle, key: &AccountKey) -> bool {
+    if key.provider_id.is_custom() {
+      return false;
+    }
+    let (proxy_url, profile_dir) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return false;
+      };
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return false;
+      };
+      (proxy, locked.app_data_dir.join("profiles").join(&key.uuid))
+    };
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, key)
+      .await
+      .unwrap_or_default();
+    let allow_dot_oauth =
+      key.provider_id.is_dot() && crate::protocol_dot::has_oauth_credentials(&profile_dir);
+    if cookie_header.trim().is_empty() && !allow_dot_oauth {
+      return false;
+    }
+    let probe = async {
+      if key.provider_id.is_muse() {
+        matches!(
+          crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_hark() {
+        matches!(
+          crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_cue() {
+        matches!(
+          crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_xiaodou() {
+        matches!(
+          crate::protocol_xiaodou::fetch_account_status(proxy_url.as_ref(), &cookie_header).await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_dot() {
+        matches!(
+          crate::protocol_dot::resolve_session_info(
+            &profile_dir,
+            proxy_url.as_ref(),
+            &cookie_header,
+          )
+          .await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else if key.provider_id.is_gemini() {
+        matches!(
+          crate::protocol_gemini::resolve_session_info(
+            &profile_dir,
+            &key.uuid,
+            proxy_url.as_ref(),
+            &cookie_header,
+            false,
+          )
+          .await,
+          crate::protocol_client::ProtocolOutcome::Ok(_)
+        )
+      } else {
+        false
+      }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), probe)
+      .await
+      .unwrap_or(false)
+  }
+
   pub async fn clear_account_data(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .clear_account_data_with_options(app, raw_provider, raw_uuid, true)
+      .await
+  }
+
+  pub async fn clear_account_data_with_options(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    force: bool,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -2885,6 +3285,17 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+    if !force && !provider_id.is_custom() && self.probe_account_session_still_valid(app, &key).await
+    {
+      crate::observability::log_account_audit(
+        provider_id.as_str(),
+        &uuid,
+        "clear_session",
+        "blocked_valid",
+        "server_probe_200",
+      );
+      return Err("SESSION_STILL_VALID:检测到该账号当前会话仍然有效（服务端校验通过），已拦截清理操作以免丢失登录态；如确认要切换账号，请点击「仍然强制清理重登」。".to_string());
+    }
     self.invalidate_sync_cookie_cache(&key);
     if provider_id.is_cue() {
       self.stop_cue_realtime_listener(&uuid);
@@ -2985,6 +3396,13 @@ impl SessionManager {
 
     match self.delete_profile_for_key(app, &uuid).await {
       Ok(()) => {
+        crate::observability::log_account_audit(
+          provider_id.as_str(),
+          &uuid,
+          "clear_session",
+          if force { "forced" } else { "ok" },
+          "profile_cleared",
+        );
         let snap = {
           let mut locked = self.inner.lock().await;
           locked.store.pending_cleanup.retain(|k| k != &key);
@@ -3002,6 +3420,27 @@ impl SessionManager {
         Err(err)
       }
     }
+  }
+
+  pub async fn set_user_avatar(
+    &self,
+    app: &AppHandle,
+    avatar_url: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean = crate::storage::sanitize_custom_avatar_url(avatar_url.as_deref())?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let prev = locked.store.settings.user_avatar_url.clone();
+      locked.store.settings.user_avatar_url = clean;
+      if let Err(err) = locked.persist_metadata() {
+        locked.store.settings.user_avatar_url = prev;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -3032,6 +3471,11 @@ impl SessionManager {
     translation_target_lang: Option<String>,
     translation_secondary_lang: Option<String>,
     translation_muse_uuids: Option<Vec<String>>,
+    muse_video_auto_switch_enabled: Option<bool>,
+    muse_video_switch_scope: Option<String>,
+    muse_video_switch_group: Option<String>,
+    muse_video_cooldown_hours: Option<u16>,
+    muse_video_max_switches: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -3172,6 +3616,26 @@ impl SessionManager {
           .map(|s| s.trim().to_ascii_lowercase())
           .filter(|s| !s.is_empty())
           .collect();
+      }
+      if let Some(v) = muse_video_auto_switch_enabled {
+        locked.store.settings.muse_video_auto_switch_enabled = v;
+      }
+      if let Some(sc) = muse_video_switch_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "same_group" | "specific_group" | "all"))
+      {
+        locked.store.settings.muse_video_switch_scope = sc.to_string();
+      }
+      if let Some(raw_group) = muse_video_switch_group {
+        locked.store.settings.muse_video_switch_group =
+          crate::storage::normalize_account_group_name(&raw_group);
+      }
+      if let Some(hours) = muse_video_cooldown_hours {
+        locked.store.settings.muse_video_cooldown_hours = hours.clamp(1, 168);
+      }
+      if let Some(max_sw) = muse_video_max_switches {
+        locked.store.settings.muse_video_max_switches = max_sw.clamp(1, 10);
       }
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.prevent_sleep = next_prevent_sleep;

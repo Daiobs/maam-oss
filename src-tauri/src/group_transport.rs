@@ -41,8 +41,10 @@ pub fn normalize_external_agent_input(
   provider_preset: &str,
   supports_vision: bool,
   enable_computer_use: bool,
+  avatar_url: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
+  let clean_avatar_url = crate::storage::sanitize_custom_avatar_url(avatar_url)?;
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
     Some(raw) => normalize_uuid(raw).ok_or_else(|| "外部成员 ID 格式非法".to_string())?,
     None => Uuid::new_v4().hyphenated().to_string(),
@@ -93,6 +95,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use,
         host_device_id: None,
         host_device_name: None,
+        avatar_url: clean_avatar_url,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -132,6 +135,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use: false,
         host_device_id: None,
         host_device_name: None,
+        avatar_url: clean_avatar_url,
       })
     }
   }
@@ -635,6 +639,12 @@ fn prune_old_screenshots(messages: &mut [Value], keep_latest: usize) {
 }
 
 #[cfg(desktop)]
+pub type ExtraToolExecutor = Box<
+  dyn FnMut(String, Value) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+    + Send,
+>;
+
+#[cfg(desktop)]
 pub async fn execute_openai_computer_use_loop<FP, FA>(
   agent: &ExternalAgentRecord,
   system_prompt: &str,
@@ -643,6 +653,43 @@ pub async fn execute_openai_computer_use_loop<FP, FA>(
   settings: &ComputerUseSettings,
   mcp_servers: &[crate::storage::McpServerConfig],
   include_desktop_tools: bool,
+  on_progress: FP,
+  on_request_approval: FA,
+) -> Result<String, String>
+where
+  FP: FnMut(u8, u8, String, String),
+  FA: FnMut(DirectApprovalRequest) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>,
+{
+  execute_openai_computer_use_loop_with_extra_tools(
+    agent,
+    system_prompt,
+    user_prompt,
+    attachments,
+    settings,
+    mcp_servers,
+    include_desktop_tools,
+    &[],
+    None,
+    None,
+    on_progress,
+    on_request_approval,
+  )
+  .await
+}
+
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_openai_computer_use_loop_with_extra_tools<FP, FA>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  settings: &ComputerUseSettings,
+  mcp_servers: &[crate::storage::McpServerConfig],
+  include_desktop_tools: bool,
+  extra_tool_schemas: &[Value],
+  extra_system_note: Option<&str>,
+  mut on_extra_tool: Option<ExtraToolExecutor>,
   mut on_progress: FP,
   mut on_request_approval: FA,
 ) -> Result<String, String>
@@ -684,11 +731,14 @@ where
     );
   }
   let (mcp_schemas, mcp_bindings, mcp_warnings) = mcp_pool.discover_enabled_tools(mcp_servers).await;
-  let tools = if include_desktop_tools {
+  let mut tools = if include_desktop_tools {
     crate::mcp_bridge::build_openai_tool_schemas_with_mcp(&desktop_tool_schemas(), &mcp_schemas)
   } else {
     mcp_schemas.clone()
   };
+  if !extra_tool_schemas.is_empty() {
+    tools.extend(extra_tool_schemas.iter().cloned());
+  }
 
   let mut mcp_server_summary_map: std::collections::BTreeMap<String, usize> =
     std::collections::BTreeMap::new();
@@ -727,6 +777,11 @@ where
   } else {
     system_prompt.trim()
   };
+  let extra_note_suffix = extra_system_note
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(|s| format!("\n\n{s}"))
+    .unwrap_or_default();
   let full_sys = if include_desktop_tools {
     format!(
       "{base_sys}\n\n当前操作系统：{os_label}。\n\
@@ -737,12 +792,12 @@ where
       4. 查找网页文档、下载链接或搜索信息优先调用 desktop_browser（完全后台不弹窗）；目录浏览与文件读写优先使用 desktop_file，仅在必要时使用与 {os_label} 匹配的 desktop_shell 命令。\n\
       5. 严禁通过截屏、鼠标或键盘去操作「叠号」自身聊天窗口！当用户（包含手机端远程对话）要求把电脑上的本地文件、压缩包或图片发回给用户时，直接调用 desktop_send_file(path=\"...\") 原生工具即可，系统会自动把该文件/图片作为消息附件回传到当前对话（并自动加密同步至手机端）。\n\
       6. 用户在当前聊天消息中发出的指令和附带的 [本地附件文件路径] 均已获得明确授权；不要仅因截图中看到叠号自身窗口而向用户重复确认。仅当要把文件发送到**微信等第三方软件**时，才使用 desktop_clipboard / desktop_open / 快捷键粘贴发送。\n\
-      7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。{mcp_summary_note}"
+      7. 每次仅执行必要动作，完成后直接给出最终结果，不要复述工具调用轨迹。{mcp_summary_note}{extra_note_suffix}"
     )
   } else {
     format!(
-      "{base_sys}\n\n当前操作系统：{os_label}。{mcp_summary_note}\n\
-      每次仅执行必要的 MCP 工具调用，完成后直接给出清晰结果，不要复述多余调用轨迹。"
+      "{base_sys}\n\n当前操作系统：{os_label}。{mcp_summary_note}{extra_note_suffix}\n\
+      每次仅执行必要的工具调用，完成后直接给出清晰结果，不要复述多余调用轨迹。"
     )
   };
 
@@ -953,13 +1008,23 @@ where
         .unwrap_or("{}");
       let args_val: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
 
-      let mcp_binding = mcp_bindings.get(&tool_name).cloned();
-      let risk = if mcp_binding.is_some() {
+      let is_extra_tool = on_extra_tool.is_some()
+        && crate::mcp_bridge::is_brain_orchestration_tool(&tool_name);
+      let mcp_binding = if is_extra_tool {
+        None
+      } else {
+        mcp_bindings.get(&tool_name).cloned()
+      };
+      let risk = if is_extra_tool {
+        DesktopToolRisk::ReadOnly
+      } else if mcp_binding.is_some() {
         DesktopToolRisk::Gui
       } else {
         classify_tool_risk(&tool_name, &args_val)
       };
-      let summary = if let Some(ref b) = mcp_binding {
+      let summary = if is_extra_tool {
+        crate::mcp_bridge::summarize_brain_orchestration_tool(&tool_name, &args_val)
+      } else if let Some(ref b) = mcp_binding {
         format!("MCP 工具 [{}]：{}", b.server.name, b.remote_name)
       } else {
         summarize_tool_call(&tool_name, &args_val)
@@ -1060,21 +1125,23 @@ where
         continue;
       }
 
-      let call_sig = format!("{tool_name}::{args_val}");
-      if last_call_sig.as_deref() == Some(call_sig.as_str()) {
-        repeat_count += 1;
-      } else {
-        last_call_sig = Some(call_sig);
-        repeat_count = 1;
-      }
-      if repeat_count >= 4 {
-        return Ok(format!(
-          "{}\n\n检测到连续 4 次重复调用同一动作（{}），已自动熔断防止死循环，请检查目标窗口状态或给出进一步指示。",
-          trace_log.join("\n"),
-          compact_summary
-        )
-        .trim()
-        .to_string());
+      if tool_name != "diehao_get_task" {
+        let call_sig = format!("{tool_name}::{args_val}");
+        if last_call_sig.as_deref() == Some(call_sig.as_str()) {
+          repeat_count += 1;
+        } else {
+          last_call_sig = Some(call_sig);
+          repeat_count = 1;
+        }
+        if repeat_count >= 4 {
+          return Ok(format!(
+            "{}\n\n检测到连续 4 次重复调用同一动作（{}），已自动熔断防止死循环，请检查目标窗口状态或给出进一步指示。",
+            trace_log.join("\n"),
+            compact_summary
+          )
+          .trim()
+          .to_string());
+        }
       }
 
       let step_lbl = format_step_label(step, current_limit);
@@ -1084,7 +1151,19 @@ where
         compact_summary.clone(),
         format!("{loop_action_prefix}（{step_lbl}）：{compact_summary}"),
       );
-      let exec_res = if let Some(ref b) = mcp_binding {
+      let exec_res = if is_extra_tool {
+        if let Some(ref mut cb) = on_extra_tool {
+          cb(tool_name.clone(), args_val.clone())
+            .await
+            .map(|text| crate::desktop_tools::DesktopToolOutput {
+              text,
+              screenshot_jpeg_b64: None,
+              outbound_file: None,
+            })
+        } else {
+          Err("未挂载内置大脑调度执行器".to_string())
+        }
+      } else if let Some(ref b) = mcp_binding {
         mcp_pool
           .call_tool(b, args_val.clone())
           .await
@@ -1553,6 +1632,7 @@ mod tests {
       false,
       false,
       None,
+      None,
     );
     assert!(bad_url.is_err());
 
@@ -1569,6 +1649,7 @@ mod tests {
       "ollama",
       true,
       true,
+      None,
       None,
     )
     .expect("localhost http should succeed");
@@ -1597,6 +1678,7 @@ mod tests {
       "",
       false,
       false,
+      None,
       None,
     )
     .expect("cli agent should succeed");

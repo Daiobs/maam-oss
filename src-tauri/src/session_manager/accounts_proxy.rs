@@ -83,9 +83,10 @@ impl SessionManager {
     proxy_via_relay: Option<bool>,
     raw_proxy_relay_url: Option<&str>,
     proxy_skip_system_proxy: Option<bool>,
+    raw_group_name: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let (snap_opt, _, _, _) = self
-      .add_account_inner_with_relay(
+      .add_account_core(
         app,
         raw_provider,
         raw_alias,
@@ -97,6 +98,7 @@ impl SessionManager {
         proxy_via_relay,
         raw_proxy_relay_url,
         proxy_skip_system_proxy,
+        raw_group_name,
         true,
       )
       .await?;
@@ -119,7 +121,7 @@ impl SessionManager {
     switch_and_sync: bool,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     self
-      .add_account_inner_with_relay(
+      .add_account_core(
         app,
         raw_provider,
         raw_alias,
@@ -129,6 +131,7 @@ impl SessionManager {
         raw_proxy_pool_id,
         raw_proxy_pool_node_id,
         proxy_via_relay,
+        None,
         None,
         None,
         switch_and_sync,
@@ -150,6 +153,42 @@ impl SessionManager {
     proxy_via_relay: Option<bool>,
     raw_proxy_relay_url: Option<&str>,
     proxy_skip_system_proxy: Option<bool>,
+    switch_and_sync: bool,
+  ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
+    self
+      .add_account_core(
+        app,
+        raw_provider,
+        raw_alias,
+        raw_proxy_url,
+        raw_timezone,
+        raw_cookies,
+        raw_proxy_pool_id,
+        raw_proxy_pool_node_id,
+        proxy_via_relay,
+        raw_proxy_relay_url,
+        proxy_skip_system_proxy,
+        None,
+        switch_and_sync,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn add_account_core(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_alias: &str,
+    raw_proxy_url: Option<&str>,
+    raw_timezone: Option<&str>,
+    raw_cookies: Option<&str>,
+    raw_proxy_pool_id: Option<&str>,
+    raw_proxy_pool_node_id: Option<&str>,
+    proxy_via_relay: Option<bool>,
+    raw_proxy_relay_url: Option<&str>,
+    proxy_skip_system_proxy: Option<bool>,
+    raw_group_name: Option<&str>,
     switch_and_sync: bool,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
@@ -210,6 +249,7 @@ impl SessionManager {
       && !effective_via_relay
       && proxy_skip_system_proxy.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
+    let group_name = raw_group_name.and_then(crate::storage::normalize_account_group_name);
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
@@ -271,6 +311,7 @@ impl SessionManager {
         uuid: uuid.clone(),
         alias,
         account_email: None,
+        group_name,
         created_at_ms: now_ms(),
         auto_alias,
         proxy_url,
@@ -296,6 +337,7 @@ impl SessionManager {
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        video_quota_cooldown_until_ms: None,
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -797,6 +839,7 @@ impl SessionManager {
     proxy_via_relay: Option<bool>,
     raw_proxy_relay_url: Option<&str>,
     proxy_skip_system_proxy: Option<bool>,
+    raw_group_name: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
@@ -804,6 +847,7 @@ impl SessionManager {
     if alias.is_empty()
       && raw_timezone.is_none()
       && raw_proxy_pool_id.is_none()
+      && raw_group_name.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err("账号别名不能为空".to_string());
@@ -897,6 +941,9 @@ impl SessionManager {
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
     }
+    if let Some(raw_group) = raw_group_name {
+      updated.group_name = crate::storage::normalize_account_group_name(raw_group);
+    }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
       || updated.proxy_relay_url != locked.store.accounts[index].proxy_relay_url
@@ -989,6 +1036,7 @@ impl SessionManager {
     bypass_tun: bool,
     dynamic_rotating: bool,
     enable_ipv6: Option<bool>,
+    account_node_assignments: Option<Vec<ProxyPoolAccountAssignment>>,
   ) -> Result<ManagerSnapshot, String> {
     let name = raw_name.trim();
     if name.is_empty() {
@@ -1008,13 +1056,19 @@ impl SessionManager {
       Vec::new()
     };
     #[cfg(mobile)]
-    if has_active_sub {
+    if has_active_sub || proxies.iter().any(|p| crate::singbox_sidecar::parse_manual_singbox_node(p).is_some()) {
       let effective_ipv6 = if let Some(v) = enable_ipv6 {
         v
       } else {
         self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
       };
-      crate::singbox_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
+      let mut all_nodes = sub_nodes.clone();
+      for p in &proxies {
+        if let Some(mn) = crate::singbox_sidecar::parse_manual_singbox_node(p) {
+          all_nodes.push(mn);
+        }
+      }
+      crate::singbox_sidecar::validate_subscription_nodes(&all_nodes, effective_ipv6).await?;
     }
     let timezone = raw_timezone
       .map(platform::parse_account_timezone)
@@ -1024,6 +1078,21 @@ impl SessionManager {
       .iter()
       .map(|k| (k.provider_id.clone(), k.uuid.clone()))
       .collect();
+    let explicit_assignments: Option<HashMap<(ProviderId, String), Option<String>>> =
+      account_node_assignments.map(|list| {
+        list
+          .into_iter()
+          .map(|item| {
+            let clean_node = item
+              .node_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .map(ToString::to_string);
+            ((item.member.provider_id, item.member.uuid), clean_node)
+          })
+          .collect()
+      });
 
     let (resolved_id, prev_pool, prev_account_bindings, prev_enable_ipv6, snap) = {
       let mut locked = self.inner.lock().await;
@@ -1121,7 +1190,21 @@ impl SessionManager {
             }
             changed = true;
             modified_fields = true;
-          } else if let Some(ref pinned_id) = acc.proxy_pool_node_id {
+          }
+          if let Some(ref map) = explicit_assignments {
+            if let Some(desired_raw) = map.get(&key_tuple) {
+              let desired = desired_raw
+                .as_deref()
+                .filter(|nid| node_exists_in_pool(nid))
+                .map(ToString::to_string);
+              if acc.proxy_pool_node_id != desired {
+                acc.proxy_pool_node_id = desired;
+                changed = true;
+                modified_fields = true;
+              }
+            }
+          }
+          if let Some(ref pinned_id) = acc.proxy_pool_node_id {
             if !node_exists_in_pool(pinned_id) {
               acc.proxy_pool_node_id = None;
               changed = true;
@@ -1482,13 +1565,26 @@ impl SessionManager {
     } else {
       self.inner.lock().await.store.settings.relay_proxy.enable_ipv6
     };
-    #[cfg(mobile)]
-    crate::singbox_sidecar::validate_subscription_nodes(&sub_nodes, effective_ipv6).await?;
     let proxies = if has_nonempty_manual {
       Self::expand_proxy_pool_entries(raw_proxies)?
     } else {
       Vec::new()
     };
+    let mut direct_proxies: Vec<String> = Vec::new();
+    let mut singbox_manual_nodes: Vec<SubscriptionNode> = Vec::new();
+    for p in proxies {
+      if let Some(mn) = crate::singbox_sidecar::parse_manual_singbox_node(&p) {
+        singbox_manual_nodes.push(mn);
+      } else {
+        direct_proxies.push(p);
+      }
+    }
+    #[cfg(mobile)]
+    {
+      let mut all_nodes = sub_nodes.clone();
+      all_nodes.extend(singbox_manual_nodes.clone());
+      crate::singbox_sidecar::validate_subscription_nodes(&all_nodes, effective_ipv6).await?;
+    }
     let trimmed_provider = raw_provider.trim();
     let (pid_str, target_url): (String, Option<String>) =
       if trimmed_provider.is_empty() || trimmed_provider.eq_ignore_ascii_case("generic") {
@@ -1502,8 +1598,8 @@ impl SessionManager {
         (provider_id.as_str().to_string(), entry_url)
       };
     let sem = Arc::new(tokio::sync::Semaphore::new(12));
-    let mut tasks = Vec::with_capacity(proxies.len());
-    for proxy in proxies {
+    let mut tasks = Vec::with_capacity(direct_proxies.len());
+    for proxy in direct_proxies {
       let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
       let permit_sem = Arc::clone(&sem);
       let target_owned = target_url.clone();
@@ -1534,26 +1630,30 @@ impl SessionManager {
       }
     }
 
-    if has_active_sub {
+    if has_active_sub || !singbox_manual_nodes.is_empty() {
+      let mut temp_nodes = sub_nodes;
+      temp_nodes.extend(singbox_manual_nodes);
       let sub_res = crate::singbox_sidecar::test_subscription_nodes_temp(
         app,
-        &sub_nodes,
+        &temp_nodes,
         bypass_tun,
         effective_ipv6,
         target_url.as_deref(),
       )
       .await?;
       for (node_id, label, outcome) in sub_res {
+        let is_manual = node_id.starts_with("manual:");
+        let out_node_id = if is_manual { None } else { Some(node_id) };
         match outcome {
           Ok((ms, msg)) => results.push(ProxyPoolNodeTestResult {
-            node_id: Some(node_id),
+            node_id: out_node_id,
             proxy: label,
             ok: true,
             latency_ms: ms,
             message: msg,
           }),
           Err(err) => results.push(ProxyPoolNodeTestResult {
-            node_id: Some(node_id),
+            node_id: out_node_id,
             proxy: label,
             ok: false,
             latency_ms: 0,
@@ -1596,6 +1696,9 @@ impl SessionManager {
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
         if let Some(pool) = pools.iter().find(|p| p.id == pid) {
           for p in &pool.proxies {
+            if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+              continue;
+            }
             unique_proxies.insert(platform::resolve_proxy_url_template_with_session(
               p,
               acc.provider_id.as_str(),
@@ -1683,7 +1786,11 @@ impl SessionManager {
             .filter(|id| !id.is_empty())
           {
             let (matched_name, proxy_key) = if let Some(manual_raw) = node_id.strip_prefix("manual:") {
-              if pool.proxies.iter().any(|p| p == manual_raw) {
+              if let Some(sb_manual) = sb_nodes.iter().find(|n| n.node_id == node_id) {
+                (Some(sb_manual.name.clone()), Some(sb_manual.url.to_string()))
+              } else if pool.proxies.iter().any(|p| p == manual_raw)
+                && crate::singbox_sidecar::parse_manual_singbox_node(manual_raw).is_none()
+              {
                 let resolved = platform::resolve_proxy_url_template_with_session(
                   manual_raw,
                   acc.provider_id.as_str(),
@@ -1721,9 +1828,13 @@ impl SessionManager {
           }
           let mut best_ms: Option<u64> = None;
           let mut ok_count = 0usize;
-          let mut total_nodes = pool.proxies.len();
+          let mut total_nodes = 0usize;
           let mut first_err = None;
           for p in &pool.proxies {
+            if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+              continue;
+            }
+            total_nodes += 1;
             let resolved_p = platform::resolve_proxy_url_template_with_session(
               p,
               acc.provider_id.as_str(),
@@ -1748,6 +1859,9 @@ impl SessionManager {
           let mut ordered_ids: Vec<String> =
             Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
           for p in &pool.proxies {
+            if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+              continue;
+            }
             ordered_ids.push(format!("manual:{p}"));
             ordered_names.push(p.clone());
           }
@@ -2580,6 +2694,14 @@ impl SessionManager {
       )
       .await?;
     crate::observability::record_feature("account.import_cookie");
+    let key_names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).take(20).collect();
+    crate::observability::log_account_audit(
+      provider_id.as_str(),
+      &uuid,
+      "import_cookie",
+      "ok",
+      &format!("count={} keys={}", specs.len(), key_names.join(",")),
+    );
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
     if provider_id.is_muse() {
       crate::protocol_muse::invalidate_account_caches(&uuid);
@@ -2726,6 +2848,267 @@ impl SessionManager {
       let _ = (win_cold_summary, cookie_hint);
       Err("当前平台不支持导入 Cookie".to_string())
     }
+  }
+
+  pub(crate) fn remove_accounts_from_store(
+    store: &mut crate::storage::AccountsStoreFile,
+    key_set: &HashSet<AccountKey>,
+  ) -> Vec<AccountRecord> {
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(store.accounts.len());
+    for acc in store.accounts.drain(..) {
+      let key = AccountKey {
+        provider_id: acc.provider_id.clone(),
+        uuid: acc.uuid.clone(),
+      };
+      if key_set.contains(&key) {
+        removed.push(acc);
+      } else {
+        kept.push(acc);
+      }
+    }
+    store.accounts = kept;
+    if removed.is_empty() {
+      return removed;
+    }
+    let removed_keys: HashSet<AccountKey> = removed
+      .iter()
+      .map(|a| AccountKey {
+        provider_id: a.provider_id.clone(),
+        uuid: a.uuid.clone(),
+      })
+      .collect();
+    store.cue_direct_chats.retain(|chat| {
+      let pid = chat.provider_id.clone().unwrap_or_else(ProviderId::cue);
+      !removed_keys.contains(&AccountKey {
+        provider_id: pid,
+        uuid: chat.account_uuid.clone(),
+      })
+    });
+    for group in &mut store.group_chats {
+      group
+        .members
+        .retain(|m| !removed_keys.contains(&base_account_key(m)));
+      group
+        .member_roles
+        .retain(|mr| !removed_keys.contains(&base_account_key(&mr.member)));
+      group
+        .thread_bindings
+        .retain(|tb| !removed_keys.contains(&base_account_key(&tb.member)));
+      if group
+        .commander
+        .as_ref()
+        .is_some_and(|c| removed_keys.contains(&base_account_key(c)))
+      {
+        group.commander = group.members.first().cloned();
+      }
+    }
+    if store
+      .last_committed
+      .as_ref()
+      .is_some_and(|k| removed_keys.contains(k))
+    {
+      store.last_committed = None;
+    }
+    for key in removed_keys {
+      if !store.pending_cleanup.contains(&key) {
+        store.pending_cleanup.push(key);
+      }
+    }
+    removed
+  }
+
+  pub async fn batch_remove_accounts(
+    &self,
+    app: &AppHandle,
+    account_keys: &[AccountKey],
+  ) -> Result<ManagerSnapshot, String> {
+    if account_keys.is_empty() {
+      return Err("请至少选择一个账号".to_string());
+    }
+    let mut normalized_keys = Vec::new();
+    let mut key_set = HashSet::new();
+    for k in account_keys {
+      let Some(uuid) = normalize_uuid(&k.uuid) else {
+        continue;
+      };
+      let norm = AccountKey {
+        provider_id: k.provider_id.clone(),
+        uuid,
+      };
+      if key_set.insert(norm.clone()) {
+        normalized_keys.push(norm);
+      }
+    }
+    if key_set.is_empty() {
+      return Err("未找到有效账号".to_string());
+    }
+
+    for key in &normalized_keys {
+      self.invalidate_sync_cookie_cache(key);
+      if key.provider_id.is_cue() {
+        self.stop_cue_realtime_listener(&key.uuid);
+        self.clear_pending_cue_login(&key.uuid);
+      }
+      if key.provider_id.is_hark() {
+        self.clear_pending_hark_login(&key.uuid);
+      }
+      if key.provider_id.is_dot() {
+        self.cancel_pending_dot_oauth_for_uuid(&key.uuid);
+        self.cancel_dot_watchers_for_account(&key.uuid);
+      }
+      self.invalidate_windows_protocol_cookie_cache(key);
+      Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
+    }
+
+    let (removed_keys, any_via_relay, closed_desktop_view, dot_profile_dirs, all_profile_dirs) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
+      }
+      let previous = locked.store.clone();
+      let removed = Self::remove_accounts_from_store(&mut locked.store, &key_set);
+      if removed.is_empty() {
+        return Err("未找到匹配的账号记录".to_string());
+      }
+      if let Err(error) = locked.persist_metadata() {
+        locked.store = previous;
+        return Err(error);
+      }
+      drop(previous);
+      self.mark_store_dirty();
+
+      let removed_keys: Vec<AccountKey> = removed
+        .iter()
+        .map(|a| AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        })
+        .collect();
+      let removed_set: HashSet<AccountKey> = removed_keys.iter().cloned().collect();
+      let any_via_relay = removed.iter().any(|a| a.proxy_via_relay);
+
+      #[cfg(desktop)]
+      locked
+        .group_context_synced
+        .retain(|(_, k), _| !removed_set.contains(&base_account_key(k)));
+      locked
+        .group_member_context_ids
+        .retain(|(_, k), _| !removed_set.contains(&base_account_key(k)));
+      locked
+        .last_active_per_provider
+        .retain(|_, v| !removed_set.contains(v));
+      locked
+        .account_page_errors
+        .retain(|k, _| !removed_set.contains(k));
+      locked
+        .cookie_identity_hints
+        .retain(|k, _| !removed_set.contains(k));
+
+      for key in &removed_keys {
+        if locked.cue_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+          locked.cue_browser_waiting_uuid = None;
+        }
+        if locked.hark_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+          locked.hark_browser_waiting_uuid = None;
+        }
+        if locked.dot_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
+          locked.dot_browser_waiting_uuid = None;
+          locked.dot_oauth_authorize_url = None;
+        }
+        if key.provider_id.is_gemini()
+          && locked.gemini_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str())
+        {
+          self.cancel_pending_gemini_browser_login_for_uuid(&key.uuid);
+          locked.gemini_browser_waiting_uuid = None;
+        }
+      }
+
+      let active_matches = locked
+        .active_slot
+        .as_ref()
+        .is_some_and(|s| removed_set.contains(&s.account_key));
+      if active_matches {
+        let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hide_foreground_slot(app, next_seq, &mut locked).await;
+      }
+
+      #[cfg(desktop)]
+      let closed_desktop_view = {
+        locked.prewarm_failed.retain(|k| !removed_set.contains(k));
+        locked
+          .cookie_checked_at
+          .retain(|k, _| !removed_set.contains(k));
+        let mut closed = false;
+        for key in &removed_keys {
+          if let Some(warm_entry) = locked.warm_pool.remove(key) {
+            Self::close_warm_entry(app, warm_entry);
+            closed = true;
+          }
+        }
+        if closed {
+          Self::apply_desktop_layout_locked(app, &locked);
+        }
+        closed
+      };
+      #[cfg(not(desktop))]
+      let closed_desktop_view = false;
+
+      let dot_profile_dirs: Vec<PathBuf> = removed_keys
+        .iter()
+        .filter(|k| k.provider_id.is_dot())
+        .map(|k| locked.app_data_dir.join("profiles").join(&k.uuid))
+        .collect();
+      let all_profile_dirs: Vec<PathBuf> = removed_keys
+        .iter()
+        .map(|k| locked.app_data_dir.join("profiles").join(&k.uuid))
+        .collect();
+      (
+        removed_keys,
+        any_via_relay,
+        closed_desktop_view,
+        dot_profile_dirs,
+        all_profile_dirs,
+      )
+    };
+
+    for pdir in &all_profile_dirs {
+      Self::clear_deferred_windows_cookies(pdir);
+    }
+    for pdir in &dot_profile_dirs {
+      crate::protocol_dot::clear_oauth_credentials(pdir);
+    }
+
+    if closed_desktop_view {
+      tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    let mut deleted_keys = HashSet::new();
+    for key in &removed_keys {
+      if self.delete_profile_for_key(app, &key.uuid).await.is_ok() {
+        deleted_keys.insert(key.clone());
+      }
+    }
+    if !deleted_keys.is_empty() {
+      let mut locked = self.inner.lock().await;
+      locked.store.pending_cleanup.retain(|k| !deleted_keys.contains(k));
+      locked.persist_or_notify(MessageWrites::Unchanged);
+    }
+
+    if any_via_relay {
+      let _ = self.sync_singbox_runtime(app).await;
+    }
+    crate::observability::log_account_audit(
+      "batch",
+      removed_keys
+        .first()
+        .map(|k| k.uuid.as_str())
+        .unwrap_or("batch"),
+      "batch_remove",
+      "ok",
+      &format!("count={}", removed_keys.len()),
+    );
+    Ok(self.get_snapshot().await)
   }
 
   pub async fn remove_account(
@@ -3033,5 +3416,275 @@ impl SessionManager {
     }
     self.mark_store_dirty();
     Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn batch_set_account_group(
+    &self,
+    account_keys: &[AccountKey],
+    raw_group_name: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    if account_keys.is_empty() {
+      return Err("请至少选择一个账号".to_string());
+    }
+    let next_group = raw_group_name.and_then(crate::storage::normalize_account_group_name);
+    let key_set: HashSet<(ProviderId, String)> = account_keys
+      .iter()
+      .filter_map(|k| normalize_uuid(&k.uuid).map(|u| (k.provider_id.clone(), u)))
+      .collect();
+    if key_set.is_empty() {
+      return Err("未找到有效账号".to_string());
+    }
+    let mut locked = self.inner.lock().await;
+    if !locked.conflicts.is_empty() {
+      return Err("请先处理 UUID 归属冲突后再调整分组".to_string());
+    }
+    let previous = locked.store.accounts.clone();
+    let mut changed = false;
+    let mut matched = 0usize;
+    for acc in &mut locked.store.accounts {
+      if key_set.contains(&(acc.provider_id.clone(), acc.uuid.clone())) {
+        matched += 1;
+        if acc.group_name != next_group {
+          acc.group_name = next_group.clone();
+          changed = true;
+        }
+      }
+    }
+    if matched == 0 {
+      return Err("未找到匹配的账号记录".to_string());
+    }
+    if !changed {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.accounts = previous;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn rename_account_group(
+    &self,
+    old_name: &str,
+    new_name: Option<&str>,
+    raw_provider: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let target_old = crate::storage::normalize_account_group_name(old_name)
+      .ok_or_else(|| "原分组名称不能为空".to_string())?;
+    let next_group = new_name.and_then(crate::storage::normalize_account_group_name);
+    let provider_filter = match raw_provider.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(raw) => Some(ProviderId::parse(raw).ok_or_else(|| "无效的服务标识".to_string())?),
+      None => None,
+    };
+    let mut locked = self.inner.lock().await;
+    if !locked.conflicts.is_empty() {
+      return Err("请先处理 UUID 归属冲突后再管理分组".to_string());
+    }
+    let previous = locked.store.accounts.clone();
+    let prev_switch_group = locked.store.settings.muse_video_switch_group.clone();
+    let prev_switch_scope = locked.store.settings.muse_video_switch_scope.clone();
+    let mut changed = false;
+    let mut matched = 0usize;
+    for acc in &mut locked.store.accounts {
+      if let Some(ref pid) = provider_filter {
+        if &acc.provider_id != pid {
+          continue;
+        }
+      }
+      if acc.group_name.as_deref() == Some(target_old.as_str()) {
+        matched += 1;
+        if acc.group_name != next_group {
+          acc.group_name = next_group.clone();
+          changed = true;
+        }
+      }
+    }
+    if matched == 0 {
+      return Err("未找到匹配的分组".to_string());
+    }
+    let old_matches_setting = locked
+      .store
+      .settings
+      .muse_video_switch_group
+      .as_deref()
+      .and_then(crate::storage::normalize_account_group_name)
+      .as_deref()
+      == Some(target_old.as_str());
+    if old_matches_setting {
+      locked.store.settings.muse_video_switch_group = next_group.clone();
+      if next_group.is_none() && locked.store.settings.muse_video_switch_scope == "specific_group" {
+        locked.store.settings.muse_video_switch_scope = "same_group".to_string();
+      }
+      changed = true;
+    }
+    if !changed {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    if let Err(err) = locked.persist_metadata() {
+      locked.store.accounts = previous;
+      locked.store.settings.muse_video_switch_group = prev_switch_group;
+      locked.store.settings.muse_video_switch_scope = prev_switch_scope;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn mark_muse_video_quota_cooldown(&self, app: &AppHandle, uuid: &str) -> u64 {
+    let target_uuid = normalize_uuid(uuid).unwrap_or_else(|| uuid.trim().to_ascii_lowercase());
+    let now = now_ms();
+    let (until_ms, snap_opt) = {
+      let mut locked = self.inner.lock().await;
+      let hours = locked.store.settings.muse_video_cooldown_hours.clamp(1, 168) as u64;
+      let until = now.saturating_add(hours * 3_600_000);
+      let mut changed = false;
+      for acc in &mut locked.store.accounts {
+        if acc.provider_id.is_muse() && acc.uuid == target_uuid {
+          if acc.video_quota_cooldown_until_ms.unwrap_or(0) < until {
+            acc.video_quota_cooldown_until_ms = Some(until);
+            changed = true;
+          }
+          break;
+        }
+      }
+      if changed {
+        let _ = locked.persist_metadata();
+        self.mark_store_dirty();
+        (until, Some(Self::snapshot_from_locked(&locked)))
+      } else {
+        (until, None)
+      }
+    };
+    if let Some(snap) = snap_opt {
+      let _ = app.emit("manager-state", snap);
+    }
+    until_ms
+  }
+
+  pub async fn clear_account_video_cooldown(
+    &self,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    uuid: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let target_uuid = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| &a.provider_id == provider_id && a.uuid == target_uuid)
+      else {
+        return Err("未找到对应账号".to_string());
+      };
+      if acc.video_quota_cooldown_until_ms.is_some() {
+        acc.video_quota_cooldown_until_ms = None;
+        locked.persist_metadata()?;
+        self.mark_store_dirty();
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    let _ = app.emit("manager-state", snap.clone());
+    Ok(snap)
+  }
+
+  pub async fn is_account_video_cooled(&self, provider_id: &ProviderId, uuid: &str) -> bool {
+    let Some(target_uuid) = normalize_uuid(uuid) else {
+      return false;
+    };
+    let now = now_ms();
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| &a.provider_id == provider_id && a.uuid == target_uuid)
+      .and_then(|a| a.video_quota_cooldown_until_ms)
+      .is_some_and(|until| until > now)
+  }
+
+  pub async fn muse_video_switch_config(&self) -> (bool, u8) {
+    let locked = self.inner.lock().await;
+    (
+      locked.store.settings.muse_video_auto_switch_enabled,
+      locked.store.settings.muse_video_max_switches.clamp(1, 10),
+    )
+  }
+
+  pub async fn pick_next_muse_video_fallback(
+    &self,
+    origin_uuid: &str,
+    excluded_uuids: &HashSet<String>,
+    require_setting_enabled: bool,
+  ) -> Option<(AccountKey, String)> {
+    let norm_origin = normalize_uuid(origin_uuid).unwrap_or_else(|| origin_uuid.trim().to_ascii_lowercase());
+    let now = now_ms();
+    let locked = self.inner.lock().await;
+    let s = &locked.store.settings;
+    if require_setting_enabled && !s.muse_video_auto_switch_enabled {
+      return None;
+    }
+    let origin_group = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id.is_muse() && a.uuid == norm_origin)
+      .and_then(|a| a.group_name.as_deref())
+      .and_then(crate::storage::normalize_account_group_name);
+    let specific_group = s
+      .muse_video_switch_group
+      .as_deref()
+      .and_then(crate::storage::normalize_account_group_name);
+    let scope = s.muse_video_switch_scope.trim();
+
+    let mut candidates: Vec<&AccountRecord> = locked
+      .store
+      .accounts
+      .iter()
+      .filter(|acc| {
+        if !acc.provider_id.is_muse()
+          || acc.auth_state != AuthState::Authenticated
+          || excluded_uuids.contains(&acc.uuid)
+        {
+          return false;
+        }
+        if acc.video_quota_cooldown_until_ms.is_some_and(|u| u > now) {
+          return false;
+        }
+        let acc_group = acc
+          .group_name
+          .as_deref()
+          .and_then(crate::storage::normalize_account_group_name);
+        match scope {
+          "all" => true,
+          "specific_group" => {
+            if let Some(ref target) = specific_group {
+              acc_group.as_deref() == Some(target.as_str())
+            } else {
+              acc_group == origin_group
+            }
+          }
+          _ => acc_group == origin_group,
+        }
+      })
+      .collect();
+
+    candidates.sort_by(|a, b| {
+      b.quota_percent
+        .unwrap_or(50)
+        .cmp(&a.quota_percent.unwrap_or(50))
+        .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+    });
+    candidates.first().map(|acc| {
+      (
+        AccountKey {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+        },
+        acc.alias.clone(),
+      )
+    })
   }
 }

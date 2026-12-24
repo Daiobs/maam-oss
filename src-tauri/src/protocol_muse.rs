@@ -5254,6 +5254,23 @@ async fn try_recover_muse_reply_from_history(
       let recovered = extract_muse_reply_text_from_entries(&entries);
       let rec_trim = recovered.trim();
       let cur_trim = state.reply_text.trim();
+      let has_completed_assistant = entries.iter().any(|ev| {
+        if history_entry_role(ev) != "assistant" {
+          return false;
+        }
+        let payload = ev.get("payload").unwrap_or(ev);
+        let status_low = payload
+          .get("status")
+          .or_else(|| ev.get("status"))
+          .and_then(|v| v.as_str())
+          .map(|s| s.trim().to_ascii_lowercase())
+          .unwrap_or_default();
+        !status_low.is_empty()
+          && !matches!(
+            status_low.as_str(),
+            "streaming" | "pending" | "in_progress" | "running" | "generating"
+          )
+      });
       if !rec_trim.is_empty()
         && (cur_trim.is_empty()
           || (rec_trim.chars().count() > cur_trim.chars().count()
@@ -5265,6 +5282,18 @@ async fn try_recover_muse_reply_from_history(
         recovered_any = true;
         eprintln!(
           "[muse-stream] recovered reply from /chat/history len={}",
+          state.reply_text.len()
+        );
+      } else if !state.saw_message_done
+        && !cur_trim.is_empty()
+        && rec_trim == cur_trim
+        && has_completed_assistant
+      {
+        state.saw_message_done = true;
+        state.last_meaningful_event_at = Instant::now();
+        recovered_any = true;
+        eprintln!(
+          "[muse-stream] confirmed completion from /chat/history len={}",
           state.reply_text.len()
         );
       }
@@ -5462,6 +5491,25 @@ struct MuseStreamState {
   baseline_history_seq: Option<i64>,
   saw_unmatched_approval_signal: bool,
   post_deny_resume: bool,
+  completed_msg_ids: HashSet<String>,
+  completed_bubble_texts: HashSet<String>,
+  cur_bubble_start_offset: usize,
+  cur_bubble_text: String,
+}
+
+fn is_explicit_muse_approval_event(ev_low: &str) -> bool {
+  if ev_low.ends_with(".status") || ev_low.ends_with(".list") {
+    return false;
+  }
+  ev_low.starts_with("approval.")
+    || ev_low.starts_with("permission.")
+    || ev_low.contains("approval_request")
+    || ev_low.contains("approval.request")
+    || ev_low.contains("permission_request")
+    || ev_low.contains("permission.request")
+    || ev_low.contains("egress.request")
+    || ev_low.contains("egress_approval")
+    || ev_low.contains("requires_action")
 }
 
 fn muse_state_has_output(state: &MuseStreamState) -> bool {
@@ -5585,6 +5633,45 @@ pub(crate) fn muse_text_mentions_media_kind(text: &str) -> Option<&'static str> 
   None
 }
 
+fn muse_text_looks_like_group_dispatch(text: &str) -> bool {
+  let bytes = text.as_bytes();
+  for (i, ch) in text.char_indices() {
+    if ch != '@' {
+      continue;
+    }
+    if i > 0 {
+      let prev = text[..i].chars().next_back();
+      if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+        continue;
+      }
+    }
+    let rest = &text[i + 1..];
+    if rest.is_empty() {
+      continue;
+    }
+    let first = rest.chars().next();
+    if first.is_none_or(|c| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | '。' | ';' | '；')) {
+      continue;
+    }
+    let mut name_end = 0usize;
+    let mut found_sep = false;
+    for (offset, c) in rest.char_indices() {
+      if c == ':' || c == '：' {
+        found_sep = offset > 0;
+        name_end = offset;
+        break;
+      }
+      if c.is_whitespace() || matches!(c, '\n' | '\r' | '。' | '！' | '？' | '!' | '?') || offset >= 48 {
+        break;
+      }
+    }
+    if found_sep && name_end > 0 && name_end <= bytes.len() {
+      return true;
+    }
+  }
+  false
+}
+
 fn muse_inferred_async_media_kind(state: &MuseStreamState) -> Option<&'static str> {
   if state.expected_media_kind.is_some() {
     return None;
@@ -5599,14 +5686,22 @@ fn muse_inferred_async_media_kind(state: &MuseStreamState) -> Option<&'static st
   {
     return None;
   }
-  if muse_text_looks_like_refusal_or_error(text) || muse_text_asks_user_choice(text) {
+  if muse_text_looks_like_refusal_or_error(text)
+    || muse_text_asks_user_choice(text)
+    || muse_text_looks_like_group_dispatch(text)
+  {
     return None;
   }
   if !muse_text_promises_async_media(text) {
     return None;
   }
-  muse_text_mentions_media_kind(text)
-    .or_else(|| muse_text_mentions_media_kind(&state.prompt_hint))
+  muse_text_mentions_media_kind(text).or_else(|| {
+    if text.chars().count() <= 160 {
+      muse_text_mentions_media_kind(&state.prompt_hint)
+    } else {
+      None
+    }
+  })
 }
 
 fn muse_effective_expected_media_kind(state: &MuseStreamState) -> Option<&str> {
@@ -5642,9 +5737,67 @@ fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
 
+pub fn detect_muse_video_quota_exhausted(text: &str) -> bool {
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  if trimmed.contains("你已达到每周视频生成数量上限")
+    || trimmed.contains("立即升级即可创建更多视频")
+    || trimmed.contains("视频生成数量上限")
+    || trimmed.contains("视频生成上限")
+    || (trimmed.contains("每周") && trimmed.contains("视频") && trimmed.contains("上限"))
+    || (trimmed.contains("视频")
+      && (trimmed.contains("达到上限")
+        || trimmed.contains("已达上限")
+        || trimmed.contains("额度已用尽")
+        || trimmed.contains("额度已用完")
+        || trimmed.contains("额度不足")
+        || trimmed.contains("次数已用完")
+        || trimmed.contains("次数上限")
+        || trimmed.contains("数量上限")))
+  {
+    return true;
+  }
+  low.contains("weekly video generation limit")
+    || low.contains("daily video generation limit")
+    || low.contains("reached your weekly video")
+    || low.contains("reached your daily video")
+    || low.contains("video generation limit")
+    || (low.contains("video")
+      && low.contains("limit")
+      && (low.contains("reached")
+        || low.contains("exceeded")
+        || low.contains("upgrade")
+        || low.contains("exhausted")))
+}
+
 pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {
   let lower = text.trim().to_ascii_lowercase();
   if lower.is_empty() {
+    return false;
+  }
+  const NEGATION_HINTS: &[&str] = &[
+    "不要生成",
+    "不要再生成",
+    "别生成",
+    "别再生成",
+    "不再生成",
+    "停止生成",
+    "取消生成",
+    "暂停生成",
+    "先停",
+    "喊停",
+    "先别生成",
+    "先别做",
+    "先别出",
+    "stop generating",
+    "don't generate",
+    "do not generate",
+    "cancel generation",
+  ];
+  if NEGATION_HINTS.iter().any(|kw| lower.contains(kw)) {
     return false;
   }
   const KEYWORDS: &[&str] = &[
@@ -5758,7 +5911,10 @@ fn append_muse_bubble_text(
   state.reply_text.push_str(clean);
   if let Some(mid) = msg_id {
     state.appended_msg_ids.insert(mid.to_string());
+    state.completed_msg_ids.insert(mid.to_string());
   }
+  state.completed_bubble_texts.insert(clean.to_string());
+  state.saw_unmatched_approval_signal = false;
   state.last_text_at = Instant::now();
   if let Some(ref tx) = progress_tx {
     let _ = tx.send(state.reply_text.clone());
@@ -6027,6 +6183,8 @@ async fn process_muse_event_line(
     "delta.message_start" => {
       if !is_subagent {
         state.cur_msg_has_text = false;
+        state.cur_bubble_start_offset = state.reply_text.len();
+        state.cur_bubble_text.clear();
         if state.saw_message_done {
           state.active_subagent_count = 0;
           if is_muse_waiting_activity(&state.last_activity_code) {
@@ -6042,27 +6200,60 @@ async fn process_muse_event_line(
         state.settle_deadline = None;
         return None;
       }
+      if let Some(mid) = muse_event_message_id(&ev, payload) {
+        if state.completed_msg_ids.contains(mid) {
+          return None;
+        }
+      }
       if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
-        if !t.is_empty() && state.saw_message_done {
+        if t.is_empty() {
+          return None;
+        }
+        if !state.cur_msg_has_text {
+          state.cur_bubble_start_offset = state.reply_text.len();
+          state.cur_bubble_text.clear();
+          if !t.trim().is_empty() && state.completed_bubble_texts.contains(t.trim()) {
+            if let Some(mid) = muse_event_message_id(&ev, payload) {
+              state.completed_msg_ids.insert(mid.to_string());
+            }
+            return None;
+          }
+        }
+        let chunk: &str = if state.cur_bubble_text.chars().count() >= 4 {
+          if t == state.cur_bubble_text {
+            return None;
+          }
+          if let Some(suffix) = t.strip_prefix(&state.cur_bubble_text) {
+            if suffix.is_empty() {
+              return None;
+            }
+            suffix
+          } else {
+            t
+          }
+        } else {
+          t
+        };
+        if state.saw_message_done {
           state.active_subagent_count = 0;
           if is_muse_waiting_activity(&state.last_activity_code) {
             state.last_activity_code = "responding".to_string();
           }
         }
-        if state.need_paragraph_sep && !state.reply_text.trim().is_empty() && !t.is_empty() {
-          if !state.reply_text.ends_with('\n') && !t.starts_with('\n') {
+        if state.need_paragraph_sep && !state.reply_text.trim().is_empty() {
+          if !state.reply_text.ends_with('\n') && !chunk.starts_with('\n') {
             state.reply_text.push_str("\n\n");
-          } else if !state.reply_text.ends_with("\n\n") && !t.starts_with('\n') {
+          } else if !state.reply_text.ends_with("\n\n") && !chunk.starts_with('\n') {
             state.reply_text.push('\n');
           }
           state.need_paragraph_sep = false;
         }
-        state.reply_text.push_str(t);
-        if !t.is_empty() {
-          state.cur_msg_has_text = true;
-          if let Some(mid) = muse_event_message_id(&ev, payload) {
-            state.appended_msg_ids.insert(mid.to_string());
-          }
+        state.reply_text.push_str(chunk);
+        state.cur_bubble_text.push_str(chunk);
+        state.cur_msg_has_text = true;
+        state.saw_unmatched_approval_signal = false;
+        if let Some(mid) = muse_event_message_id(&ev, payload) {
+          state.appended_msg_ids.insert(mid.to_string());
         }
         state.settle_deadline = None;
         state.last_text_at = Instant::now();
@@ -6186,6 +6377,9 @@ async fn process_muse_event_line(
         }
       }
       if is_muse_active_activity(&code) || state.active_subagent_count > 0 {
+        if is_muse_active_activity(&code) {
+          state.saw_unmatched_approval_signal = false;
+        }
         state.settle_deadline = None;
         return None;
       }
@@ -6373,20 +6567,41 @@ async fn process_muse_event_line(
       }
       let msg_id_owned = muse_event_message_id(&ev, payload).map(ToString::to_string);
       let mut appended = false;
-      if !state.cur_msg_has_text && !msg_text.trim().is_empty() && msg_text.trim() != state.reply_text.trim() {
-        if !state.reply_text.trim().is_empty() {
-          state.reply_text.push_str("\n\n");
+      let mut rolled_back_dup = false;
+      if state.cur_msg_has_text {
+        let bubble_trimmed = state.cur_bubble_text.trim().to_string();
+        if !bubble_trimmed.is_empty() && state.completed_bubble_texts.contains(&bubble_trimmed) {
+          state.reply_text.truncate(state.cur_bubble_start_offset);
+          rolled_back_dup = true;
+        } else if !bubble_trimmed.is_empty() {
+          state.completed_bubble_texts.insert(bubble_trimmed);
+          state.saw_unmatched_approval_signal = false;
         }
-        state.reply_text.push_str(&msg_text);
         if let Some(ref mid) = msg_id_owned {
           state.appended_msg_ids.insert(mid.clone());
+          state.completed_msg_ids.insert(mid.clone());
         }
-        appended = true;
-      } else if state.cur_msg_has_text {
+      } else {
+        let trimmed_msg = msg_text.trim();
+        if !trimmed_msg.is_empty()
+          && trimmed_msg != state.reply_text.trim()
+          && !state.completed_bubble_texts.contains(trimmed_msg)
+        {
+          if !state.reply_text.trim().is_empty() {
+            state.reply_text.push_str("\n\n");
+          }
+          state.reply_text.push_str(&msg_text);
+          state.completed_bubble_texts.insert(trimmed_msg.to_string());
+          state.saw_unmatched_approval_signal = false;
+          appended = true;
+        }
         if let Some(ref mid) = msg_id_owned {
           state.appended_msg_ids.insert(mid.clone());
+          state.completed_msg_ids.insert(mid.clone());
         }
       }
+      state.cur_bubble_text.clear();
+      state.cur_bubble_start_offset = state.reply_text.len();
       if !extra_links.is_empty() {
         if !state.reply_text.trim().is_empty() {
           state.reply_text.push_str("\n\n");
@@ -6394,7 +6609,7 @@ async fn process_muse_event_line(
         state.reply_text.push_str(&extra_links.join("\n"));
         appended = true;
       }
-      if appended {
+      if appended || rolled_back_dup {
         state.last_text_at = Instant::now();
         if let Some(ref tx) = progress_tx {
           let _ = tx.send(state.reply_text.clone());
@@ -6654,13 +6869,7 @@ async fn process_muse_event_line(
         && is_muse_terminal_approval_status(&payload_status);
       if !is_terminal_approval_ev
         && !payload_is_terminal
-        && (ev_low.contains("permission")
-          || ev_low.contains("approval")
-          || ev_low.contains("confirm")
-          || ev_low.contains("consent")
-          || ev_low.contains("authorize")
-          || ev_low.contains("egress")
-          || ev_low.contains("requires_action")
+        && (is_explicit_muse_approval_event(&ev_low)
           || payload_hint.is_some()
           || embedded_ap.is_some())
       {
@@ -6784,6 +6993,8 @@ async fn stream_muse_reply(
     sent_node_id,
     None,
     None,
+    None,
+    None,
     progress_tx,
     ignored_approval_ids,
     chat_stream_id,
@@ -6800,6 +7011,8 @@ async fn stream_muse_reply_with_session(
   sent_node_id: String,
   session_id: Option<String>,
   prompt_hint: Option<&str>,
+  baseline_history_seq: Option<i64>,
+  pre_send_approval_ids: Option<HashSet<String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
@@ -6818,9 +7031,10 @@ async fn stream_muse_reply_with_session(
     540,
     false,
     None,
-    None,
+    baseline_history_seq,
     false,
     prompt_hint,
+    pre_send_approval_ids,
   ))
   .await
   .0
@@ -6857,6 +7071,7 @@ async fn stream_muse_reply_core(
     None,
     false,
     None,
+    None,
   ))
   .await
 }
@@ -6878,6 +7093,7 @@ async fn stream_muse_reply_core_ext(
   baseline_history_seq: Option<i64>,
   post_deny_resume: bool,
   prompt_hint: Option<&str>,
+  pre_send_approval_ids: Option<HashSet<String>>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(hard_timeout_secs.max(60));
@@ -6887,25 +7103,25 @@ async fn stream_muse_reply_core_ext(
   let mut last_reply_hist_poll_at = Instant::now();
   let mut fatal_reconnects = 0u32;
   let mut auto_rounds = 0usize;
-  let baseline_other_approval_ids: HashSet<String> =
-    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+  let baseline_other_approval_ids: HashSet<String> = match pre_send_approval_ids {
+    Some(ids) => ids,
+    None => {
+      let sid_opt = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
       conn
         .fetch_all_pending_approvals()
         .await
         .into_iter()
-        .filter(|req| {
-          req
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .is_some_and(|c| c != sid)
+        .filter(|req| match sid_opt {
+          Some(sid) => {
+            let conv = req.conversation_id.as_deref().map(str::trim).unwrap_or("");
+            conv.is_empty() || conv != sid
+          }
+          None => !ignored_approval_ids.contains(&req.approval_id),
         })
         .map(|req| req.approval_id)
         .collect()
-    } else {
-      HashSet::new()
-    };
+    }
+  };
   let mut state = MuseStreamState {
     reply_text: String::new(),
     media: MuseTempMediaVec::new(),
@@ -6944,6 +7160,10 @@ async fn stream_muse_reply_core_ext(
     baseline_history_seq,
     saw_unmatched_approval_signal: false,
     post_deny_resume,
+    completed_msg_ids: HashSet::new(),
+    completed_bubble_texts: HashSet::new(),
+    cur_bubble_start_offset: 0,
+    cur_bubble_text: String::new(),
   };
   let mut chat_stream_err_status: Option<u64> = None;
   let mut chat_stream_err_body: Vec<u8> = Vec::new();
@@ -7080,7 +7300,7 @@ async fn stream_muse_reply_core_ext(
     if (!state.sent_node_id.trim().is_empty()
       || state.baseline_history_seq.is_some()
       || !state.seen_message_ids.is_empty())
-      && (!muse_state_has_output(&state) || fatal_reconnects > 0)
+      && (!muse_state_has_output(&state) || !state.saw_message_done || fatal_reconnects > 0)
       && started_at.elapsed() >= Duration::from_secs(12)
       && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(8)
       && last_reply_hist_poll_at.elapsed()
@@ -7183,11 +7403,7 @@ async fn stream_muse_reply_core_ext(
             };
             quiet_elapsed >= Duration::from_secs(wait_secs)
           } else if state.expected_media_kind.is_none() {
-            let wait_secs = if effective_kind == Some("video") {
-              420
-            } else {
-              150
-            };
+            let wait_secs = if state.chat_stream_ended { 15 } else { 30 };
             quiet_elapsed >= Duration::from_secs(wait_secs)
           } else {
             false
@@ -7203,6 +7419,7 @@ async fn stream_muse_reply_core_ext(
         if state.saw_unmatched_approval_signal
           && !muse_state_has_output(&state)
           && no_active_wait
+          && !is_muse_active_activity(&state.last_activity_code)
           && quiet_elapsed >= Duration::from_secs(20)
         {
           if let Some(approval) = fetch_matching_pending_approval_with_retry(
@@ -8279,18 +8496,47 @@ pub async fn send_group_session_stream_reply(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_group_session_stream_reply_with_thread(
+    account_uuid,
+    group_title,
+    bound_thread_url,
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+  )
+  .await
+  .0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_group_session_stream_reply_with_thread(
+  account_uuid: &str,
+  group_title: &str,
+  bound_thread_url: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> (ProtocolOutcome<ProtocolReply>, Option<String>) {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+    return (ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string()), None);
   }
   let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
-    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    Err(e) => return (ProtocolOutcome::FallbackWebView(e), None),
   };
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
-    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsAuth(m) => return (ProtocolOutcome::NeedsAuth(m), None),
+    ProtocolOutcome::FallbackWebView(m) => return (ProtocolOutcome::FallbackWebView(m), None),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
@@ -8316,7 +8562,10 @@ pub async fn send_group_session_stream_reply(
           conn = fresh_conn;
         }
       }
-      other => return attach_muse_thread_url(other, &bound_sid),
+      other => {
+        let turl = Some(format_muse_session_thread_url(&bound_sid));
+        return (attach_muse_thread_url(other, &bound_sid), turl);
+      }
     }
   }
 
@@ -8331,8 +8580,9 @@ pub async fn send_group_session_stream_reply(
     }
     let sid = match ensure_side_chat_session(&mut conn, account_uuid, clean_title).await {
       Ok(s) => s,
-      Err(err) => return ProtocolOutcome::FallbackWebView(err),
+      Err(err) => return (ProtocolOutcome::FallbackWebView(err), None),
     };
+    let turl = Some(format_muse_session_thread_url(&sid));
     let res = Box::pin(send_on_connected_muse(
       &mut conn,
       proxy_url,
@@ -8357,10 +8607,10 @@ pub async fn send_group_session_stream_reply(
         }
         continue;
       }
-      other => return attach_muse_thread_url(other, &sid),
+      other => return (attach_muse_thread_url(other, &sid), turl),
     }
   }
-  ProtocolOutcome::FallbackWebView("Muse 群聊专属会话重建失败".to_string())
+  (ProtocolOutcome::FallbackWebView("Muse 群聊专属会话重建失败".to_string()), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8494,6 +8744,8 @@ async fn send_on_connected_muse(
   let mut last_node_id = String::new();
   let mut last_stream_sid = 0u64;
   let mut stream_sent = false;
+  let mut baseline_history_seq: Option<i64> = None;
+  let mut pre_send_approval_ids: Option<HashSet<String>> = None;
 
   for send_attempt in 0..2 {
     if send_attempt > 0 {
@@ -8553,6 +8805,23 @@ async fn send_on_connected_muse(
       items.push(serde_json::json!({ "type": "text", "text": effective_prompt }));
     }
 
+    let base_hist_path = muse_history_path_with_limit(clean_sid, 1);
+    baseline_history_seq = match conn
+      .unary_json(SERVICE_DAEMON, "GET", &base_hist_path, &[], Duration::from_secs(4))
+      .await
+    {
+      Ok((st, val)) if (200..300).contains(&st) => muse_history_latest_meta(&val).0,
+      _ => None,
+    };
+    pre_send_approval_ids = Some(
+      conn
+        .fetch_all_pending_approvals()
+        .await
+        .into_iter()
+        .map(|r| r.approval_id)
+        .collect(),
+    );
+
     let node_id = Uuid::new_v4().hyphenated().to_string();
     let mut chat_json = serde_json::json!({
       "items": items,
@@ -8611,6 +8880,8 @@ async fn send_on_connected_muse(
     last_node_id,
     clean_sid.map(ToString::to_string),
     Some(prompt),
+    baseline_history_seq,
+    pre_send_approval_ids,
     progress_tx,
     HashSet::new(),
     Some(last_stream_sid),
@@ -8751,6 +9022,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     baseline_seq,
     is_muse_negative_decision(decision),
     None,
+    None,
   ))
   .await
   .0;
@@ -8857,6 +9129,10 @@ pub async fn sync_session_reply_or_approval(
     baseline_history_seq: None,
     saw_unmatched_approval_signal: false,
     post_deny_resume: false,
+    completed_msg_ids: HashSet::new(),
+    completed_bubble_texts: HashSet::new(),
+    cur_bubble_start_offset: 0,
+    cur_bubble_text: String::new(),
   };
   collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
   for entry in &turn_entries {
@@ -8904,7 +9180,7 @@ fn muse_history_latest_seqs(hist_val: &Value) -> (i64, i64) {
 pub(crate) async fn run_muse_session_followup_watcher(
   proxy_url: Option<url::Url>,
   cookie_header: String,
-  session_id: String,
+  session_id: Option<String>,
   initial_reply_text: String,
   initial_media_count: usize,
   ignored_approval_ids: HashSet<String>,
@@ -8912,15 +9188,18 @@ pub(crate) async fn run_muse_session_followup_watcher(
   mut cancel_rx: tokio::sync::watch::Receiver<bool>,
   tx: tokio::sync::mpsc::UnboundedSender<MuseFollowupEvent>,
 ) {
-  let clean_sid = session_id.trim();
-  if cookie_header.trim().is_empty() || clean_sid.is_empty() {
+  let clean_sid = session_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  if cookie_header.trim().is_empty() {
     return;
   }
   let Ok(client) = build_protocol_http_client(proxy_url.as_ref(), 25) else {
     return;
   };
   let mut conn: Option<MuseNoiseConn> = None;
-  let hist_path = muse_history_path_with_limit(Some(clean_sid), 40);
+  let hist_path = muse_history_path_with_limit(clean_sid, 40);
   let mut baseline_max_seq = 0i64;
   let mut baseline_user_seq = 0i64;
   let mut baseline_initialized = false;
@@ -8989,15 +9268,17 @@ pub(crate) async fn run_muse_session_followup_watcher(
     {
       let empty = HashSet::new();
       if let Some(mut approval) =
-        fetch_matching_pending_approval(c, &seen_approval_ids, &empty, Some(clean_sid)).await
+        fetch_matching_pending_approval(c, &seen_approval_ids, &empty, clean_sid).await
       {
-        if approval
-          .conversation_id
-          .as_deref()
-          .map(str::trim)
-          .is_none_or(|s| s.is_empty())
-        {
-          approval.conversation_id = Some(clean_sid.to_string());
+        if let Some(sid) = clean_sid {
+          if approval
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty())
+          {
+            approval.conversation_id = Some(sid.to_string());
+          }
         }
         seen_approval_ids.insert(approval.approval_id.clone());
         let _ = tx.send(MuseFollowupEvent::NeedsApproval { approval });
@@ -9032,7 +9313,7 @@ pub(crate) async fn run_muse_session_followup_watcher(
       studio_no_thumb: false,
       expected_media_kind: None,
       sent_node_id: String::new(),
-      session_id: Some(clean_sid.to_string()),
+      session_id: clean_sid.map(ToString::to_string),
       origin_id: None,
       execution_id: None,
       ignored_execution_ids: HashSet::new(),
@@ -9057,6 +9338,10 @@ pub(crate) async fn run_muse_session_followup_watcher(
       baseline_history_seq: None,
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
+      completed_msg_ids: HashSet::new(),
+      completed_bubble_texts: HashSet::new(),
+      cur_bubble_start_offset: 0,
+      cur_bubble_text: String::new(),
     };
     collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
     for entry in &turn_entries {
@@ -11059,6 +11344,10 @@ mod tests {
       baseline_history_seq: None,
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
+      completed_msg_ids: HashSet::new(),
+      completed_bubble_texts: HashSet::new(),
+      cur_bubble_start_offset: 0,
+      cur_bubble_text: String::new(),
     };
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
@@ -11157,6 +11446,10 @@ mod tests {
       baseline_history_seq: None,
       saw_unmatched_approval_signal: false,
       post_deny_resume: false,
+      completed_msg_ids: HashSet::new(),
+      completed_bubble_texts: HashSet::new(),
+      cur_bubble_start_offset: 0,
+      cur_bubble_text: String::new(),
     };
 
     // Simulate new root bubble start clearing stale subagent wait state
@@ -11473,5 +11766,173 @@ mod tests {
       Some("<!doctype html><html><body>ok</body></html>")
     );
     assert!(lookup_muse_space_preview_html("missing-token").is_none());
+  }
+
+  fn dummy_stream_state(reply_text: &str, prompt_hint: &str) -> MuseStreamState {
+    MuseStreamState {
+      reply_text: reply_text.to_string(),
+      media: MuseTempMediaVec::new(),
+      seen_media_keys: HashSet::new(),
+      captured_candidates: Vec::new(),
+      widgets: HashMap::new(),
+      prompt_hint: prompt_hint.to_string(),
+      studio_no_thumb: false,
+      expected_media_kind: None,
+      sent_node_id: String::new(),
+      session_id: None,
+      origin_id: None,
+      execution_id: None,
+      ignored_execution_ids: HashSet::new(),
+      seen_message_ids: HashSet::new(),
+      root_agent_id: None,
+      active_subagent_count: 0,
+      appended_msg_ids: HashSet::new(),
+      last_emit_at: Instant::now(),
+      last_emit_len: 0,
+      last_text_at: Instant::now(),
+      cur_msg_has_text: false,
+      need_paragraph_sep: false,
+      saw_message_done: true,
+      last_activity_code: String::new(),
+      chat_stream_ended: true,
+      last_meaningful_event_at: Instant::now(),
+      settle_deadline: None,
+      root_completed_bubbles: 1,
+      last_status_sig: None,
+      had_progress_event: false,
+      baseline_other_approval_ids: HashSet::new(),
+      baseline_history_seq: None,
+      saw_unmatched_approval_signal: false,
+      post_deny_resume: false,
+      completed_msg_ids: HashSet::new(),
+      completed_bubble_texts: HashSet::new(),
+      cur_bubble_start_offset: 0,
+      cur_bubble_text: String::new(),
+    }
+  }
+
+  #[test]
+  fn async_media_promise_excludes_stop_and_negation() {
+    let stop_msg = "先停：没确认卡的别点了，正在生成的我喊停，不再浪费。\n@小E：停，当前生成先停，不要再生成，等秘书带完整背景和截图说明重新派。";
+    assert!(!muse_text_promises_async_media(stop_msg));
+    assert!(muse_text_promises_async_media("好的，这就去生成视频，生成好发给你"));
+  }
+
+  #[test]
+  fn inferred_async_media_ignores_dispatch_and_long_prompt_hint() {
+    let dispatch = "我先把任务重新拆解一下，马上开始生成最终排期表。\n@小E：请根据新素材重做封面。";
+    let st_dispatch = dummy_stream_state(dispatch, "帮我生成一段宣传视频");
+    assert!(muse_text_looks_like_group_dispatch(dispatch));
+    assert_eq!(muse_inferred_async_media_kind(&st_dispatch), None);
+
+    let long_reply = format!("{}。", "正在生成说明文档并整理详细方案与验收标准".repeat(8));
+    assert!(long_reply.chars().count() > 160);
+    let st_long = dummy_stream_state(&long_reply, "帮我生成一段宣传视频");
+    assert_eq!(muse_inferred_async_media_kind(&st_long), None);
+
+    let short_reply = "好的，正在生成";
+    let st_short = dummy_stream_state(short_reply, "帮我生成一段宣传视频");
+    assert_eq!(muse_inferred_async_media_kind(&st_short), Some("video"));
+
+    assert!(!muse_text_looks_like_group_dispatch("联系邮箱 foo@example.com: 说明"));
+  }
+
+  #[test]
+  fn muse_video_quota_exhausted_detection() {
+    assert!(detect_muse_video_quota_exhausted(
+      "你已达到每周视频生成数量上限。立即升级即可创建更多视频。"
+    ));
+    assert!(detect_muse_video_quota_exhausted(
+      "You've reached your weekly video generation limit. Upgrade to create more videos."
+    ));
+    assert!(detect_muse_video_quota_exhausted("本月视频额度已用完，请升级套餐"));
+    assert!(!detect_muse_video_quota_exhausted(
+      "生成好了，5 秒、16:9，一只橘猫在夕阳下的海滩奔跑。"
+    ));
+    assert!(!detect_muse_video_quota_exhausted("好的，正在生成这段视频，请稍候。"));
+  }
+
+  #[test]
+  fn approval_event_matching_excludes_broad_confirm_and_status_events() {
+    assert!(!is_explicit_muse_approval_event("turn.confirmed"));
+    assert!(!is_explicit_muse_approval_event("message.confirm"));
+    assert!(!is_explicit_muse_approval_event("user.consent_updated"));
+    assert!(!is_explicit_muse_approval_event("auth.authorize_ok"));
+    assert!(!is_explicit_muse_approval_event("approval.status"));
+    assert!(!is_explicit_muse_approval_event("approval.list"));
+    assert!(is_explicit_muse_approval_event("approval.requested"));
+    assert!(is_explicit_muse_approval_event("permission.request"));
+    assert!(is_explicit_muse_approval_event("sentinel.approval_request"));
+    assert!(is_explicit_muse_approval_event("egress.request"));
+    assert!(is_explicit_muse_approval_event("turn.requires_action"));
+  }
+
+  #[test]
+  fn delta_text_dedup_prevents_replay_and_duplicate_bubbles() {
+    let mut state = dummy_stream_state("", "");
+    state.reply_text.clear();
+    state.cur_msg_has_text = false;
+    state.saw_message_done = false;
+    state.completed_msg_ids.clear();
+    state.completed_bubble_texts.clear();
+    state.cur_bubble_start_offset = 0;
+    state.cur_bubble_text.clear();
+    state.saw_unmatched_approval_signal = true;
+
+    let apply_append = |st: &mut MuseStreamState, mid: Option<&str>, t: &str| {
+      if let Some(id) = mid {
+        if st.completed_msg_ids.contains(id) {
+          return;
+        }
+      }
+      if t.is_empty() {
+        return;
+      }
+      if !st.cur_msg_has_text {
+        st.cur_bubble_start_offset = st.reply_text.len();
+        st.cur_bubble_text.clear();
+        if !t.trim().is_empty() && st.completed_bubble_texts.contains(t.trim()) {
+          if let Some(id) = mid {
+            st.completed_msg_ids.insert(id.to_string());
+          }
+          return;
+        }
+      }
+      let chunk = if !st.cur_bubble_text.is_empty() && t.chars().count() >= 4 {
+        if t == st.cur_bubble_text {
+          return;
+        }
+        if let Some(suffix) = t.strip_prefix(&st.cur_bubble_text) {
+          if suffix.is_empty() {
+            return;
+          }
+          suffix
+        } else {
+          t
+        }
+      } else {
+        t
+      };
+      st.reply_text.push_str(chunk);
+      st.cur_bubble_text.push_str(chunk);
+      st.cur_msg_has_text = true;
+      st.saw_unmatched_approval_signal = false;
+    };
+
+    apply_append(&mut state, Some("b1"), "你好，我是 Muse。");
+    assert!(!state.saw_unmatched_approval_signal);
+    apply_append(&mut state, Some("b1"), "你好，我是 Muse。");
+    apply_append(&mut state, Some("b1"), "你好，我是 Muse。有什么可以帮您？");
+    assert_eq!(state.reply_text, "你好，我是 Muse。有什么可以帮您？");
+
+    state.completed_bubble_texts.insert(state.cur_bubble_text.trim().to_string());
+    state.completed_msg_ids.insert("b1".to_string());
+    state.cur_msg_has_text = false;
+    state.cur_bubble_text.clear();
+    state.cur_bubble_start_offset = state.reply_text.len();
+
+    apply_append(&mut state, Some("b1"), "你好，我是 Muse。有什么可以帮您？");
+    apply_append(&mut state, Some("b2"), "你好，我是 Muse。有什么可以帮您？");
+    assert_eq!(state.reply_text, "你好，我是 Muse。有什么可以帮您？");
   }
 }

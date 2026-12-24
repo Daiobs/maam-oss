@@ -1346,6 +1346,17 @@ async fn execute_diehao_mcp_tool(
   tool_name: &str,
   args: &Value,
 ) -> Result<Value, String> {
+  execute_diehao_mcp_tool_with_exclude(app, mgr, tasks, tool_name, args, None).await
+}
+
+async fn execute_diehao_mcp_tool_with_exclude(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  tasks: &LocalMcpTaskMap,
+  tool_name: &str,
+  args: &Value,
+  exclude_key: Option<&crate::storage::AccountKey>,
+) -> Result<Value, String> {
   match tool_name {
     "diehao_list_accounts" => {
       let snap = mgr.get_snapshot().await;
@@ -1358,9 +1369,14 @@ async fn execute_diehao_mcp_tool(
         .get("only_online")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let items: Vec<Value> = snap
+      let mut items: Vec<Value> = snap
         .accounts
         .iter()
+        .filter(|a| {
+          exclude_key
+            .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
+            .unwrap_or(true)
+        })
         .filter(|a| {
           provider_filter
             .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
@@ -1377,6 +1393,47 @@ async fn execute_diehao_mcp_tool(
           sanitize_account_for_mcp(a, pname)
         })
         .collect();
+      let include_ext = provider_filter
+        .map(|p| {
+          p.eq_ignore_ascii_case("api")
+            || p.eq_ignore_ascii_case("cli")
+            || p.eq_ignore_ascii_case("external")
+        })
+        .unwrap_or(true);
+      if include_ext {
+        for ext in &snap.external_agents {
+          let ext_key = ext.account_key();
+          if crate::storage::is_local_brain_channel_key(&ext_key) {
+            continue;
+          }
+          if exclude_key.is_some_and(|ex| *ex == ext_key) {
+            continue;
+          }
+          let pid = ext_key.provider_id.as_str();
+          if let Some(pf) = provider_filter {
+            if !pf.eq_ignore_ascii_case("external") && !pid.eq_ignore_ascii_case(pf) {
+              continue;
+            }
+          }
+          let pname = if ext.kind == crate::storage::ExternalAgentKind::OpenaiApi {
+            "API"
+          } else {
+            "CLI"
+          };
+          items.push(json!({
+            "provider_id": pid,
+            "provider_name": pname,
+            "account_uuid": ext.id,
+            "alias": ext.name,
+            "auth_state": "logged_in",
+            "quota_summary": "",
+            "quota_percent": Value::Null,
+            "quota_detail": Value::Null,
+            "supports_direct_chat": true,
+            "capabilities": vec!["text", "attachment"],
+          }));
+        }
+      }
       Ok(json!({ "count": items.len(), "accounts": items }))
     }
     "diehao_ask_account" | "diehao_start_task" => {
@@ -1387,15 +1444,36 @@ async fn execute_diehao_mcp_tool(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
       let snap_before = mgr.get_snapshot().await;
-      let acc = resolve_target_account(
-        &snap_before.accounts,
-        args.get("account_uuid").and_then(|v| v.as_str()),
-        args.get("alias").and_then(|v| v.as_str()),
-        args.get("provider_id").and_then(|v| v.as_str()),
-      )?
-      .clone();
+      let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+      let alias_arg = args.get("alias").and_then(|v| v.as_str());
+      let pid_arg = args.get("provider_id").and_then(|v| v.as_str());
+      if uid_arg
+        .map(str::trim)
+        .is_some_and(|u| u == crate::storage::local_brain_channel_uuid())
+      {
+        return Err("不能递归调用内置大脑自身".to_string());
+      }
+      let (pid, target_uuid, target_alias) =
+        if let Some(ext) =
+          resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg)
+        {
+          let ek = ext.account_key();
+          (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
+        } else {
+          let acc = resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg)?;
+          let ak = crate::storage::AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          };
+          if crate::storage::is_local_brain_channel_key(&ak) {
+            return Err("不能递归调用内置大脑自身".to_string());
+          }
+          (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
+        };
+      if exclude_key.is_some_and(|ex| ex.provider_id.as_str() == pid && ex.uuid == target_uuid) {
+        return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
+      }
       let attachments = load_local_attachments_for_mcp(args)?;
-      let pid = acc.provider_id.as_str().to_string();
       let prev_ids: std::collections::HashSet<String> = snap_before
         .cue_direct_chats
         .iter()
@@ -1405,12 +1483,11 @@ async fn execute_diehao_mcp_tool(
             .map(|p| p.as_str())
             .unwrap_or("cue")
             == pid
-            && c.account_uuid == acc.uuid
+            && c.account_uuid == target_uuid
         })
         .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
         .unwrap_or_default();
-      let snap_after = mgr
-        .send_direct_message(app, &pid, &acc.uuid, prompt, attachments)
+      let snap_after = Box::pin(mgr.send_direct_message(app, &pid, &target_uuid, prompt, attachments))
         .await?;
       let assistant_msg_id = snap_after
         .cue_direct_chats
@@ -1421,7 +1498,7 @@ async fn execute_diehao_mcp_tool(
             .map(|p| p.as_str())
             .unwrap_or("cue")
             == pid
-            && c.account_uuid == acc.uuid
+            && c.account_uuid == target_uuid
         })
         .and_then(|c| {
           c.messages
@@ -1437,8 +1514,8 @@ async fn execute_diehao_mcp_tool(
         task_id: task_id.clone(),
         kind: "direct".to_string(),
         provider_id: pid,
-        account_uuid: acc.uuid.clone(),
-        account_alias: acc.alias.clone(),
+        account_uuid: target_uuid,
+        account_alias: target_alias,
         group_id: String::new(),
         user_msg_id: String::new(),
         assistant_msg_id,
@@ -1504,6 +1581,13 @@ async fn execute_diehao_mcp_tool(
                 .iter()
                 .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
                 .map(|a| a.alias.clone())
+                .or_else(|| {
+                  snap
+                    .external_agents
+                    .iter()
+                    .find(|e| e.account_key() == *mk)
+                    .map(|e| e.name.clone())
+                })
                 .unwrap_or_else(|| mk.uuid.clone());
               json!({
                 "provider_id": mk.provider_id.as_str(),
@@ -1694,6 +1778,285 @@ async fn execute_diehao_mcp_tool(
     }
     other => Err(format!("未知的叠号 MCP 工具: {other}")),
   }
+}
+
+fn resolve_external_target_account<'a>(
+  externals: &'a [crate::storage::ExternalAgentRecord],
+  account_uuid: Option<&str>,
+  alias: Option<&str>,
+  provider_id: Option<&str>,
+) -> Option<&'a crate::storage::ExternalAgentRecord> {
+  let pf = provider_id.map(str::trim).filter(|s| !s.is_empty());
+  let matches_pf = |ext: &crate::storage::ExternalAgentRecord| -> bool {
+    match pf {
+      None => true,
+      Some(p) => {
+        p.eq_ignore_ascii_case("external")
+          || ext.account_key().provider_id.as_str().eq_ignore_ascii_case(p)
+      }
+    }
+  };
+  let eligible = |ext: &&crate::storage::ExternalAgentRecord| -> bool {
+    !crate::storage::is_local_brain_channel_key(&ext.account_key()) && matches_pf(ext)
+  };
+  if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+    return externals
+      .iter()
+      .filter(eligible)
+      .find(|e| e.id == uid);
+  }
+  if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+    let lower = name.to_lowercase();
+    return externals
+      .iter()
+      .filter(eligible)
+      .find(|e| e.name.to_lowercase() == lower)
+      .or_else(|| {
+        externals
+          .iter()
+          .filter(eligible)
+          .find(|e| e.name.to_lowercase().contains(&lower))
+      });
+  }
+  if let Some(p) = pf {
+    if p.eq_ignore_ascii_case("api")
+      || p.eq_ignore_ascii_case("cli")
+      || p.eq_ignore_ascii_case("external")
+    {
+      return externals.iter().filter(eligible).next();
+    }
+  }
+  None
+}
+
+fn shared_brain_task_map() -> &'static LocalMcpTaskMap {
+  static MAP: std::sync::OnceLock<LocalMcpTaskMap> = std::sync::OnceLock::new();
+  MAP.get_or_init(|| Arc::new(tokio::sync::Mutex::new(HashMap::new())))
+}
+
+pub fn is_brain_orchestration_tool(name: &str) -> bool {
+  matches!(
+    name,
+    "diehao_list_accounts"
+      | "diehao_ask_account"
+      | "diehao_start_task"
+      | "diehao_get_task"
+      | "diehao_list_groups"
+      | "diehao_send_group"
+  )
+}
+
+pub fn brain_orchestration_tool_schemas() -> Vec<Value> {
+  diehao_tools_to_mcp_list()
+    .into_iter()
+    .filter_map(|item| {
+      let name = item.get("name")?.as_str()?;
+      if !is_brain_orchestration_tool(name) {
+        return None;
+      }
+      let description = item
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      let params = sanitize_mcp_input_schema(
+        item.get("inputSchema").cloned().unwrap_or(Value::Null),
+      );
+      Some(json!({
+        "type": "function",
+        "function": {
+          "name": name,
+          "description": description,
+          "parameters": params,
+        }
+      }))
+    })
+    .collect()
+}
+
+pub fn summarize_brain_orchestration_tool(name: &str, args: &Value) -> String {
+  let clip = |s: &str, n: usize| -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > n {
+      format!("{}…", flat.chars().take(n).collect::<String>())
+    } else {
+      flat
+    }
+  };
+  let target_hint = || {
+    args
+      .get("alias")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.trim().is_empty())
+      .or_else(|| {
+        args
+          .get("provider_id")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+      })
+      .or_else(|| {
+        args
+          .get("account_uuid")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.trim().is_empty())
+      })
+      .unwrap_or("自动优选账号")
+  };
+  match name {
+    "diehao_list_accounts" => "查看可用 AI 账号列表".to_string(),
+    "diehao_ask_account" => {
+      let p = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+      format!("调用「{}」：{}", target_hint(), clip(p, 40))
+    }
+    "diehao_start_task" => {
+      let p = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+      format!("异步派发给「{}」：{}", target_hint(), clip(p, 40))
+    }
+    "diehao_get_task" => {
+      let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+      format!("查询任务进度：{}", clip(tid, 24))
+    }
+    "diehao_list_groups" => "查看群聊列表".to_string(),
+    "diehao_send_group" => {
+      let g = args
+        .get("group_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| args.get("group_id").and_then(|v| v.as_str()))
+        .unwrap_or("群聊");
+      let c = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+      format!("向群聊「{}」发送：{}", clip(g, 20), clip(c, 36))
+    }
+    _ => format!("调度工具：{name}"),
+  }
+}
+
+pub async fn execute_brain_orchestration_tool(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  tool_name: &str,
+  args: &Value,
+  exclude_key: Option<&crate::storage::AccountKey>,
+) -> Result<String, String> {
+  if !is_brain_orchestration_tool(tool_name) {
+    return Err(format!("不允许的内置大脑调度工具: {tool_name}"));
+  }
+  let val = execute_diehao_mcp_tool_with_exclude(
+    app,
+    mgr,
+    shared_brain_task_map(),
+    tool_name,
+    args,
+    exclude_key,
+  )
+  .await?;
+  let text = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+  if text.chars().count() > 24_000 {
+    let clipped: String = text.chars().take(24_000).collect();
+    Ok(format!("{clipped}\n...(内容过长已截断)"))
+  } else {
+    Ok(text)
+  }
+}
+
+fn push_brain_dispatch_value(val: &Value, out: &mut Vec<(String, Value)>) {
+  if out.len() >= 4 {
+    return;
+  }
+  let Some(obj) = val.as_object() else {
+    return;
+  };
+  let name = obj
+    .get("tool")
+    .or_else(|| obj.get("name"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .unwrap_or("");
+  if !is_brain_orchestration_tool(name) {
+    return;
+  }
+  let args = obj
+    .get("args")
+    .or_else(|| obj.get("arguments"))
+    .cloned()
+    .filter(|v| v.is_object())
+    .unwrap_or_else(|| json!({}));
+  out.push((name.to_string(), args));
+}
+
+pub fn parse_brain_dispatch_blocks(text: &str) -> Vec<(String, Value)> {
+  let mut out = Vec::new();
+  let mut in_block = false;
+  let mut buf = String::new();
+  for line in text.lines() {
+    let trimmed = line.trim();
+    if !in_block {
+      if let Some(rest) = trimmed.strip_prefix("```") {
+        if rest.trim().eq_ignore_ascii_case("brain_dispatch") {
+          in_block = true;
+          buf.clear();
+        }
+      }
+      continue;
+    }
+    if trimmed.starts_with("```") {
+      in_block = false;
+      if let Ok(parsed) = serde_json::from_str::<Value>(buf.trim()) {
+        if let Some(arr) = parsed.as_array() {
+          for item in arr {
+            push_brain_dispatch_value(item, &mut out);
+            if out.len() >= 4 {
+              return out;
+            }
+          }
+        } else {
+          push_brain_dispatch_value(&parsed, &mut out);
+        }
+      }
+      buf.clear();
+      if out.len() >= 4 {
+        return out;
+      }
+      continue;
+    }
+    buf.push_str(line);
+    buf.push('\n');
+  }
+  out
+}
+
+pub fn strip_brain_dispatch_blocks_for_display(text: &str) -> String {
+  let mut kept: Vec<&str> = Vec::new();
+  let mut in_block = false;
+  for line in text.lines() {
+    let trimmed = line.trim();
+    if !in_block {
+      if let Some(rest) = trimmed.strip_prefix("```") {
+        if rest.trim().eq_ignore_ascii_case("brain_dispatch") {
+          in_block = true;
+          continue;
+        }
+      }
+      kept.push(line);
+    } else if trimmed.starts_with("```") {
+      in_block = false;
+    }
+  }
+  let joined = kept.join("\n");
+  let mut collapsed = String::with_capacity(joined.len());
+  let mut blank_run = 0u32;
+  for line in joined.lines() {
+    if line.trim().is_empty() {
+      blank_run += 1;
+      if blank_run <= 1 {
+        collapsed.push('\n');
+      }
+    } else {
+      blank_run = 0;
+      collapsed.push_str(line);
+      collapsed.push('\n');
+    }
+  }
+  collapsed.trim().to_string()
 }
 
 pub struct LocalMcpServerRuntime {
@@ -2180,6 +2543,7 @@ mod tests {
       uuid: "u-123".to_string(),
       alias: "测试号".to_string(),
       account_email: None,
+      group_name: None,
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),
@@ -2201,6 +2565,7 @@ mod tests {
       lightweight_chat: false,
       cue_agents: vec![],
       active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
     };
     let clean = sanitize_account_for_mcp(&acc, "Muse");
     let raw = clean.to_string().to_lowercase();
@@ -2273,5 +2638,62 @@ done
     let second = pool.call_tool(binding, json!({})).await.expect("call 2");
     assert_eq!(first, "count=1");
     assert_eq!(second, "count=2");
+  }
+
+  #[test]
+  fn brain_orchestration_schemas_cover_whitelisted_tools() {
+    let schemas = brain_orchestration_tool_schemas();
+    let names: Vec<&str> = schemas
+      .iter()
+      .filter_map(|v| v["function"]["name"].as_str())
+      .collect();
+    assert_eq!(names.len(), 6);
+    for expected in [
+      "diehao_list_accounts",
+      "diehao_ask_account",
+      "diehao_start_task",
+      "diehao_get_task",
+      "diehao_list_groups",
+      "diehao_send_group",
+    ] {
+      assert!(names.contains(&expected), "missing {expected}");
+    }
+    for item in &schemas {
+      assert_eq!(item["type"], "function");
+      assert!(item["function"]["parameters"].is_object());
+    }
+  }
+
+  #[test]
+  fn parse_and_strip_brain_dispatch_blocks_filters_and_caps() {
+    let sample = r#"我先查一下账号再派发任务：
+
+```brain_dispatch
+{"tool":"diehao_list_accounts","args":{"only_online":true}}
+```
+
+```brain_dispatch
+[
+  {"tool":"diehao_upsert_note","args":{"title":"forbidden","content":"x"}},
+  {"tool":"diehao_ask_account","args":{"alias":"Muse1","prompt":"hello"}},
+  {"tool":"diehao_list_groups"},
+  {"tool":"diehao_send_group","args":{"group_name":"dev","content":"go"}},
+  {"tool":"diehao_get_task","args":{"task_id":"mcp_1"}}
+]
+```
+
+稍等片刻。"#;
+    let parsed = parse_brain_dispatch_blocks(sample);
+    assert_eq!(parsed.len(), 4);
+    assert_eq!(parsed[0].0, "diehao_list_accounts");
+    assert_eq!(parsed[1].0, "diehao_ask_account");
+    assert_eq!(parsed[2].0, "diehao_list_groups");
+    assert_eq!(parsed[3].0, "diehao_send_group");
+
+    let stripped = strip_brain_dispatch_blocks_for_display(sample);
+    assert!(!stripped.contains("brain_dispatch"));
+    assert!(!stripped.contains("diehao_list_accounts"));
+    assert!(stripped.contains("我先查一下账号再派发任务："));
+    assert!(stripped.contains("稍等片刻。"));
   }
 }

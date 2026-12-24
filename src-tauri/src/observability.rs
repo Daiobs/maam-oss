@@ -523,6 +523,40 @@ pub fn log_event(level: &str, category: &str, message: &str) {
   append_line_to_disk(st, &formatted);
 }
 
+fn format_account_audit_payload(
+  provider: &str,
+  uuid: &str,
+  action: &str,
+  outcome: &str,
+  detail: &str,
+) -> (&'static str, String) {
+  let short_id: String = uuid.trim().chars().take(8).collect();
+  let outcome_low = outcome.to_ascii_lowercase();
+  let level = if outcome_low.contains("logged_out")
+    || outcome_low.contains("error")
+    || outcome_low.contains("blocked")
+    || outcome_low.contains("proxy")
+  {
+    "WARN"
+  } else {
+    "INFO"
+  };
+  let msg = format!(
+    "provider={} id={} action={} outcome={} detail={}",
+    provider.trim(),
+    short_id,
+    action.trim(),
+    outcome.trim(),
+    detail.trim()
+  );
+  (level, msg)
+}
+
+pub fn log_account_audit(provider: &str, uuid: &str, action: &str, outcome: &str, detail: &str) {
+  let (level, msg) = format_account_audit_payload(provider, uuid, action, outcome, detail);
+  log_event(level, "account.audit", &msg);
+}
+
 fn truncate_tail_utf8(raw: &str, max_bytes: usize) -> &str {
   if raw.len() <= max_bytes {
     return raw;
@@ -809,5 +843,31 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
     assert_eq!(st.feature_counts.lock().unwrap().get("chat.direct.send"), Some(&3));
 
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn account_audit_formats_and_sanitizes_without_secrets() {
+    let (lvl_warn, msg_warn) = format_account_audit_payload(
+      "muse",
+      "12345678-90ab-cdef-1234-567890abcdef",
+      "auth_state",
+      "logged_out",
+      "muse_refresh_needs_auth user=alice@example.com",
+    );
+    assert_eq!(lvl_warn, "WARN");
+    let line = format_log_line(lvl_warn, "account.audit", &msg_warn);
+    assert!(line.contains("[WARN] [account.audit]"));
+    assert!(line.contains("provider=muse id=12345678 action=auth_state outcome=logged_out"));
+    assert!(!line.contains("90ab-cdef"));
+    assert!(!line.contains("alice@example.com"));
+
+    let (lvl_ok, _) = format_account_audit_payload(
+      "muse",
+      "12345678-90ab-cdef-1234-567890abcdef",
+      "import_cookie",
+      "ok",
+      "count=2 keys=hatch_sess,hatch_one_tap",
+    );
+    assert_eq!(lvl_ok, "INFO");
   }
 }

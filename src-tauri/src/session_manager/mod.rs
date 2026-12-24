@@ -183,6 +183,14 @@ pub struct ManagerSnapshot {
   pub cloud_account: crate::storage::CloudAccountSnapshot,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPoolAccountAssignment {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub node_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -1554,7 +1562,10 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
-  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+  ) -> (
+    crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+    Option<String>,
+  ) {
     let base_key = base_account_key(key);
     let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
@@ -1566,7 +1577,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply(
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply_with_thread(
       &key.uuid,
       group_title,
       bound_thread_url,
@@ -2719,6 +2730,9 @@ impl SessionManager {
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
     for raw in &pool.proxies {
+      if crate::singbox_sidecar::parse_manual_singbox_node(raw).is_some() {
+        continue;
+      }
       let resolved = platform::resolve_proxy_url_template_with_session(
         raw,
         provider_id,
@@ -2733,7 +2747,18 @@ impl SessionManager {
     }
     for n in sb_nodes {
       #[cfg(mobile)]
-      if !pool.subscription_nodes.iter().any(|node| node.enabled && node.id == n.node_id) {
+      let is_active_sub = pool
+        .subscription_nodes
+        .iter()
+        .any(|node| node.enabled && node.id == n.node_id);
+      #[cfg(mobile)]
+      let is_active_manual = n.node_id.starts_with("manual:")
+        && pool
+          .proxies
+          .iter()
+          .any(|p| format!("manual:{p}") == n.node_id);
+      #[cfg(mobile)]
+      if !is_active_sub && !is_active_manual {
         continue;
       }
       #[cfg(mobile)]
@@ -2918,6 +2943,9 @@ impl SessionManager {
       let mut has_template = false;
       let mut parsed: Vec<Url> = Vec::new();
       for p in &pool.proxies {
+        if crate::singbox_sidecar::parse_manual_singbox_node(p).is_some() {
+          continue;
+        }
         if platform::proxy_url_has_account_template(p) {
           has_template = true;
         }
@@ -2970,6 +2998,12 @@ impl SessionManager {
     for raw in raw_lines {
       let trimmed = raw.trim();
       if trimmed.is_empty() || trimmed.starts_with('#') {
+        continue;
+      }
+      if crate::singbox_sidecar::parse_manual_singbox_node(trimmed).is_some() {
+        if seen.insert(trimmed.to_string()) {
+          out.push(trimmed.to_string());
+        }
         continue;
       }
       if let Some((prefix, range_part)) = trimmed.rsplit_once(':') {
@@ -4533,8 +4567,34 @@ impl SessionManager {
         &cookie_header,
       )
       .await;
-      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
-        self.apply_logged_out_state(app, key, 0).await;
+      match outcome {
+        crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) => {
+          self
+            .apply_logged_out_state_with_reason(app, key, 0, "gemini_keepalive_auth_failed")
+            .await;
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::TransientError(err) => {
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.insert(key, format!("proxy:{err}"));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::Rotated(_)
+        | crate::protocol_gemini::GeminiRotateOutcome::Unchanged => {
+          let mut locked = self.inner.lock().await;
+          let should_clear = locked
+            .account_page_errors
+            .get(&key)
+            .is_some_and(|e| e.starts_with("proxy:"));
+          if should_clear {
+            locked.account_page_errors.remove(&key);
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+        }
+        crate::protocol_gemini::GeminiRotateOutcome::RateLimited => {}
       }
     }
   }
@@ -4751,4 +4811,5 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+  video_limit_hit: bool,
 }

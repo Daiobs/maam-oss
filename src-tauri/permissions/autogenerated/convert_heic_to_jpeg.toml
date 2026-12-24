@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-convert-heic-to-jpeg"
+description = "Enables the convert_heic_to_jpeg command without any pre-configured scope."
+commands.allow = ["convert_heic_to_jpeg"]
+
+[[permission]]
+identifier = "deny-convert-heic-to-jpeg"
+description = "Denies the convert_heic_to_jpeg command without any pre-configured scope."
+commands.deny = ["convert_heic_to_jpeg"]

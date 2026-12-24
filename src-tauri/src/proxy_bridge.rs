@@ -203,7 +203,7 @@ impl PoolRouteState {
     if len == 0 {
       return Vec::new();
     }
-    if self.manual_pinned {
+    if !self.dynamic_rotating || self.manual_pinned {
       let idx = self.pinned_index.min(len - 1);
       return vec![idx];
     }
@@ -228,9 +228,6 @@ impl PoolRouteState {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
-      if !self.dynamic_rotating && !self.manual_pinned {
-        self.pinned_index = idx;
-      }
     }
   }
 
@@ -238,17 +235,8 @@ impl PoolRouteState {
     let len = self.proxies.len();
     if idx < len {
       self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
-      if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
+      if self.dynamic_rotating && self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
         self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
-      }
-      if len > 1 && !self.manual_pinned && !self.dynamic_rotating && self.pinned_index == idx {
-        for offset in 1..len {
-          let next = (idx + offset) % len;
-          if self.cooldown_until[next].is_none() {
-            self.pinned_index = next;
-            break;
-          }
-        }
       }
     }
   }
@@ -1826,7 +1814,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn pool_router_fails_over_and_blocks_direct_when_all_dead() {
+  async fn pool_router_does_not_failover_non_dynamic_and_blocks_direct() {
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead_listener.local_addr().unwrap();
     drop(dead_listener);
@@ -1838,27 +1826,12 @@ mod tests {
     let local_pool = resolve_pool_http_proxy(
       "acc-pool-test",
       "pool-1",
-      vec![dead_url.clone(), live_url],
-      None,
+      vec![dead_url.clone(), live_url.clone()],
+      Some(0),
       false,
     )
     .unwrap();
 
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
-      .await
-      .unwrap();
-    stream
-      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
-      .await
-      .unwrap();
-    let (resp, end) = read_http_head(&mut stream).await.unwrap();
-    assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("200"));
-    stream.write_all(b"PING").await.unwrap();
-    let mut pong = [0u8; 4];
-    stream.read_exact(&mut pong).await.unwrap();
-    assert_eq!(&pong, b"PONG");
-
-    sync_pool_routes("pool-1", &[dead_url], false);
     let mut blocked_stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
       .await
       .unwrap();
@@ -1868,6 +1841,25 @@ mod tests {
       .unwrap();
     let (fail_resp, fail_end) = read_http_head(&mut blocked_stream).await.unwrap();
     assert!(std::str::from_utf8(&fail_resp[..fail_end]).unwrap().contains("502"));
+
+    sync_pool_routes("pool-1", &[live_url, dead_url], false);
+    let mut live_st = PoolRouteState::new(
+      "acc-no-failover",
+      "pool-no-fo",
+      vec![
+        url::Url::parse("socks5://127.0.0.1:19011").unwrap(),
+        url::Url::parse("socks5://127.0.0.1:19012").unwrap(),
+      ],
+      None,
+      false,
+    );
+    let pinned = live_st.pinned_index;
+    assert_eq!(live_st.candidate_indices(), vec![pinned]);
+    for _ in 0..5 {
+      live_st.mark_failure(pinned);
+    }
+    assert_eq!(live_st.pinned_index, pinned);
+    assert_eq!(live_st.candidate_indices(), vec![pinned]);
   }
 
   #[tokio::test]

@@ -835,6 +835,11 @@ impl SessionManager {
       return;
     }
 
+    let is_visible_extra = Self::is_view_visible_for_popup(
+      &self.active_view_id,
+      &self.visible_extra_view_ids,
+      view_instance_id,
+    );
     {
       let locked = self.inner.lock().await;
       let matches = locked
@@ -842,7 +847,7 @@ impl SessionManager {
         .as_ref()
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
-      if !matches {
+      if !matches && !is_visible_extra {
         return;
       }
     }
@@ -860,7 +865,7 @@ impl SessionManager {
         .as_ref()
         .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
         .unwrap_or(false);
-      if !matches {
+      if !matches && !is_visible_extra {
         None
       } else {
         locked.notice = Some(match open_res {
@@ -1477,7 +1482,9 @@ impl SessionManager {
           .await;
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_sync_messages_needs_auth")
+          .await;
       }
       _ => {}
     }
@@ -1626,7 +1633,9 @@ impl SessionManager {
         match outcome {
           crate::protocol_cue::CueListenerOutcome::Stopped => break,
           crate::protocol_cue::CueListenerOutcome::NeedsAuth(_) => {
-            mgr.apply_logged_out_state(&app_h, key, 0).await;
+            mgr
+              .apply_logged_out_state_with_reason(&app_h, key, 0, "cue_ws_needs_auth")
+              .await;
             break;
           }
           crate::protocol_cue::CueListenerOutcome::Disconnected(_) => {
@@ -1691,13 +1700,19 @@ impl SessionManager {
         self.emit_snapshot(app, &snap);
         return Ok(snap);
       }
-      self.apply_logged_out_state(app, key, 0).await;
+      self
+        .apply_logged_out_state_with_reason(app, key, 0, "cue_refresh_missing_token")
+        .await;
       return Ok(self.get_snapshot().await);
     }
 
     match crate::protocol_cue::check_session(proxy_url.as_ref(), &cookie_header).await {
       crate::protocol_client::ProtocolOutcome::Ok(identity) => {
         let resolved_id = identity.email.or(identity.name);
+        {
+          let mut locked = self.inner.lock().await;
+          locked.account_page_errors.remove(&key);
+        }
         let _ = self
           .apply_detected_metadata(
             app,
@@ -1730,10 +1745,20 @@ impl SessionManager {
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => {
         self.stop_cue_realtime_listener(&uuid);
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_refresh_needs_auth")
+          .await;
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(err) => {
+        crate::observability::log_account_audit(
+          key.provider_id.as_str(),
+          &key.uuid,
+          "refresh_status",
+          "proxy_error",
+          &err,
+        );
         let mut locked = self.inner.lock().await;
+        locked.account_page_errors.insert(key, format!("proxy:{err}"));
         locked.notice = Some(err);
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);
@@ -1890,7 +1915,9 @@ impl SessionManager {
         Ok(snap)
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => {
-        self.apply_logged_out_state(app, key, 0).await;
+        self
+          .apply_logged_out_state_with_reason(app, key, 0, "cue_sync_agents_needs_auth")
+          .await;
         Err(m)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => Err(m),

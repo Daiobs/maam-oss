@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rename-account-group"
+description = "Enables the rename_account_group command without any pre-configured scope."
+commands.allow = ["rename_account_group"]
+
+[[permission]]
+identifier = "deny-rename-account-group"
+description = "Denies the rename_account_group command without any pre-configured scope."
+commands.deny = ["rename_account_group"]

@@ -356,6 +356,12 @@ export interface AppSettings {
   translationTargetLang?: string;
   translationSecondaryLang?: string;
   translationMuseUuids?: string[];
+  museVideoAutoSwitchEnabled?: boolean;
+  museVideoSwitchScope?: "same_group" | "specific_group" | "all";
+  museVideoSwitchGroup?: string | null;
+  museVideoCooldownHours?: number;
+  museVideoMaxSwitches?: number;
+  userAvatarUrl?: string | null;
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
@@ -443,6 +449,7 @@ export interface AccountRecord {
   uuid: string;
   alias: string;
   accountEmail?: string | null;
+  groupName?: string | null;
   createdAtMs: number;
   autoAlias: boolean;
   proxyUrl: string | null;
@@ -463,6 +470,7 @@ export interface AccountRecord {
   lightweightChat?: boolean;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
+  videoQuotaCooldownUntilMs?: number | null;
 }
 
 export interface ConflictItem {
@@ -487,12 +495,15 @@ export interface GroupSharedSkill {
   enabled: boolean;
 }
 
+export type MuseGroupSessionMode = "side_chat" | "main";
+
 export interface GroupMemberRole {
   member: AccountKey;
   role: string;
   cueAgentUid?: string | null;
   workNote?: string;
   workNoteUpdatedAtMs?: number;
+  museSessionMode?: MuseGroupSessionMode | null;
 }
 
 export type GroupTaskCardStatus = "todo" | "in_progress" | "blocked" | "done";
@@ -581,6 +592,7 @@ export interface ExternalAgentRecord {
   enableComputerUse?: boolean;
   hostDeviceId?: string | null;
   hostDeviceName?: string | null;
+  avatarUrl?: string | null;
 }
 
 export interface SiteAdapterConfig {
@@ -734,6 +746,7 @@ export interface GroupChatRecord {
   taskCards?: GroupTaskCard[];
   relayTemplates?: GroupRelayTemplate[];
   automation?: GroupAutomationConfig;
+  museSessionMode?: MuseGroupSessionMode | null;
 }
 
 export interface NoteRecord {
@@ -899,11 +912,14 @@ export interface SponsorItem {
   id: string;
   name: string;
   logoUrl: string;
+  logoDarkUrl?: string;
   bannerUrl?: string;
   posterUrl?: string;
   sidebarImageUrl?: string;
   mobileBannerUrl?: string;
+  mobileBannerEnUrl?: string;
   desktopBannerUrl?: string;
+  desktopBannerEnUrl?: string;
   bannerTone?: "default" | "blue" | "emerald" | "amber" | string;
   category: string;
   tagline: string;
@@ -942,6 +958,27 @@ export interface SponsorsPayload {
   items: SponsorItem[];
   version: number;
   updatedAtMs: number;
+}
+
+export interface AnnouncementItem {
+  id: string;
+  title: string;
+  titleEn?: string;
+  body: string;
+  bodyEn?: string;
+  level: "info" | "warn" | "urgent" | string;
+  displayMode: "banner" | "modal" | string;
+  actionText?: string;
+  actionTextEn?: string;
+  actionUrl?: string;
+  pinned?: boolean;
+  updatedAtMs: number;
+}
+
+export interface AnnouncementsPayload {
+  version: number;
+  updatedAtMs: number;
+  items: AnnouncementItem[];
 }
 
 export interface LotteryPrize {

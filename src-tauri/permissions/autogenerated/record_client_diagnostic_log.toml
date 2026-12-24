@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-record-client-diagnostic-log"
+description = "Enables the record_client_diagnostic_log command without any pre-configured scope."
+commands.allow = ["record_client_diagnostic_log"]
+
+[[permission]]
+identifier = "deny-record-client-diagnostic-log"
+description = "Denies the record_client_diagnostic_log command without any pre-configured scope."
+commands.deny = ["record_client_diagnostic_log"]

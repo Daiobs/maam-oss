@@ -87,12 +87,23 @@ pub async fn check_session(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 会话检查请求失败: {e}")),
   };
-  if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
-  }
+  let status = resp.status().as_u16();
   let Ok(text) = resp.text().await else {
     return ProtocolOutcome::FallbackWebView("读取 Hark 会话响应失败".to_string());
   };
+  if crate::protocol_client::is_proxy_or_waf_html_error(status, &text) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "代理或网络访问异常 (HTTP {status})，请检查代理节点"
+    ));
+  }
+  if status == 401 || status == 403 {
+    return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
+  }
+  if !(200..300).contains(&status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 接口 HTTP {status}，请检查代理或稍后重试"
+    ));
+  }
   let trimmed = text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
@@ -101,8 +112,9 @@ pub async fn check_session(
     if v.get("user").is_some() || v.get("session").is_some() {
       return ProtocolOutcome::Ok(true);
     }
+    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
   }
-  ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string())
+  ProtocolOutcome::FallbackWebView("Hark 会话响应格式异常，请检查代理节点".to_string())
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -357,16 +369,27 @@ pub async fn fetch_account_status(
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("请求 Hark 会话失败: {e}")),
   };
-  if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
+  let sess_status = sess_resp.status().as_u16();
+  let sess_text = sess_resp.text().await.unwrap_or_default();
+  if crate::protocol_client::is_proxy_or_waf_html_error(sess_status, &sess_text) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "代理或网络访问异常 (HTTP {sess_status})，请检查代理节点"
+    ));
+  }
+  if sess_status == 401 || sess_status == 403 {
     return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
   }
-  let sess_text = sess_resp.text().await.unwrap_or_default();
+  if !(200..300).contains(&sess_status) {
+    return ProtocolOutcome::FallbackWebView(format!(
+      "Hark 接口 HTTP {sess_status}，请检查代理或稍后重试"
+    ));
+  }
   let trimmed = sess_text.trim();
   if trimmed == "null" || trimmed.is_empty() {
     return ProtocolOutcome::NeedsAuth("Hark 未登录".to_string());
   }
   let Ok(sess_val) = serde_json::from_str::<Value>(trimmed) else {
-    return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
+    return ProtocolOutcome::FallbackWebView("Hark 会话响应格式异常，请检查代理节点".to_string());
   };
   if sess_val.get("user").is_none() && sess_val.get("session").is_none() {
     return ProtocolOutcome::NeedsAuth("Hark 会话无效".to_string());
@@ -394,6 +417,12 @@ pub async fn fetch_account_status(
   {
     let code = bill_resp.status().as_u16();
     if code == 401 || code == 403 {
+      let bill_text = bill_resp.text().await.unwrap_or_default();
+      if crate::protocol_client::is_proxy_or_waf_html_error(code, &bill_text) {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "代理或网络访问异常 (HTTP {code})，请检查代理节点"
+        ));
+      }
       return ProtocolOutcome::NeedsAuth("Hark 登录已过期".to_string());
     }
     if bill_resp.status().is_success() {

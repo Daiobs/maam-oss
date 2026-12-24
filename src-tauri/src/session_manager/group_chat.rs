@@ -531,6 +531,7 @@ impl SessionManager {
         task_cards: Vec::new(),
         relay_templates: Vec::new(),
         automation: Default::default(),
+        muse_session_mode: None,
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -656,6 +657,7 @@ impl SessionManager {
     shared_context: String,
     shared_skills: Vec<GroupSharedSkill>,
     member_roles: Vec<GroupMemberRole>,
+    muse_session_mode: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_context: String = shared_context.trim().chars().take(8000).collect();
 
@@ -697,6 +699,7 @@ impl SessionManager {
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
     let prev_skills = locked.store.group_chats[idx].shared_skills.clone();
     let prev_roles = locked.store.group_chats[idx].member_roles.clone();
+    let prev_muse_mode = locked.store.group_chats[idx].muse_session_mode.clone();
 
     let role_update_ts = now_ms();
     let mut clean_roles: Vec<GroupMemberRole> = Vec::new();
@@ -712,7 +715,15 @@ impl SessionManager {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
       let work_note: String = mr.work_note.trim().chars().take(4000).collect();
-      if (role_str.is_empty() && cue_agent_uid.is_none() && work_note.is_empty())
+      let member_muse_mode = if key.provider_id.is_muse() {
+        crate::storage::normalize_muse_session_mode(mr.muse_session_mode.as_deref())
+      } else {
+        None
+      };
+      if (role_str.is_empty()
+        && cue_agent_uid.is_none()
+        && work_note.is_empty()
+        && member_muse_mode.is_none())
         || !members.contains(&key)
         || clean_roles.iter().any(|existing| existing.member == key)
       {
@@ -732,6 +743,7 @@ impl SessionManager {
         cue_agent_uid,
         work_note,
         work_note_updated_at_ms,
+        muse_session_mode: member_muse_mode,
       });
     }
     let mut changed_cue_role_members: HashSet<(ProviderId, String)> = HashSet::new();
@@ -747,6 +759,10 @@ impl SessionManager {
     locked.store.group_chats[idx].shared_context = clean_context;
     locked.store.group_chats[idx].shared_skills = clean_skills;
     locked.store.group_chats[idx].member_roles = clean_roles;
+    if muse_session_mode.is_some() {
+      locked.store.group_chats[idx].muse_session_mode =
+        crate::storage::normalize_muse_session_mode(muse_session_mode.as_deref());
+    }
     if !changed_cue_role_members.is_empty() {
       locked.store.group_chats[idx].thread_bindings.retain(|tb| {
         !changed_cue_role_members.contains(&(tb.member.provider_id.clone(), tb.member.uuid.clone()))
@@ -756,6 +772,7 @@ impl SessionManager {
       locked.store.group_chats[idx].shared_context = prev_ctx;
       locked.store.group_chats[idx].shared_skills = prev_skills;
       locked.store.group_chats[idx].member_roles = prev_roles;
+      locked.store.group_chats[idx].muse_session_mode = prev_muse_mode;
       return Err(err);
     }
 
@@ -1124,6 +1141,7 @@ impl SessionManager {
     provider_preset: Option<String>,
     supports_vision: Option<bool>,
     enable_computer_use: Option<bool>,
+    avatar_url: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -1145,6 +1163,7 @@ impl SessionManager {
       provider_preset.as_deref().unwrap_or(""),
       supports_vision.unwrap_or(false),
       enable_computer_use.unwrap_or(false),
+      avatar_url.as_deref(),
       created_at,
     )?;
 
@@ -3017,11 +3036,17 @@ impl SessionManager {
             return None;
           }
           let previous_status = message.status;
-          let bound_url = group
-            .thread_bindings
-            .iter()
-            .find(|tb| tb.member == member_key)
-            .map(|tb| tb.thread_url.clone());
+          let bound_url = if member_key.provider_id.is_muse()
+            && group.effective_muse_session_mode(&member_key) == "main"
+          {
+            None
+          } else {
+            group
+              .thread_bindings
+              .iter()
+              .find(|tb| tb.member == member_key)
+              .map(|tb| tb.thread_url.clone())
+          };
           Some((member_key, previous_status, bound_url))
         });
       if let Some((member_key, previous_status, bound_url)) = candidate {

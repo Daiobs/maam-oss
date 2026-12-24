@@ -2620,7 +2620,7 @@ impl SessionManager {
     group_id: String,
     muse_uuid: String,
     initial_msg_id: String,
-    session_id: String,
+    session_id: Option<String>,
     initial_reply_text: String,
     initial_media_count: usize,
     ignored_approval_id: Option<String>,
@@ -2628,8 +2628,12 @@ impl SessionManager {
     proxy_url: Option<Url>,
     cookie_header: String,
   ) {
-    let clean_sid = session_id.trim().to_string();
-    if clean_sid.is_empty() || cookie_header.trim().is_empty() {
+    let clean_sid = session_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    if cookie_header.trim().is_empty() {
       return;
     }
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);

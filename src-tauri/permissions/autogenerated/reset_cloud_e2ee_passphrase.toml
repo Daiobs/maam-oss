@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reset-cloud-e2ee-passphrase"
+description = "Enables the reset_cloud_e2ee_passphrase command without any pre-configured scope."
+commands.allow = ["reset_cloud_e2ee_passphrase"]
+
+[[permission]]
+identifier = "deny-reset-cloud-e2ee-passphrase"
+description = "Denies the reset_cloud_e2ee_passphrase command without any pre-configured scope."
+commands.deny = ["reset_cloud_e2ee_passphrase"]

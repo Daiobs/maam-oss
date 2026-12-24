@@ -884,6 +884,25 @@ pub async fn fetch_media_as_data_url(
   Some(format!("data:{content_type};base64,{b64}"))
 }
 
+pub fn is_proxy_or_waf_html_error(status: u16, body: &str) -> bool {
+  if status == 407 || (500..600).contains(&status) {
+    return true;
+  }
+  if status == 403 {
+    let trimmed = body.trim_start();
+    let low = trimmed.to_ascii_lowercase();
+    return trimmed.starts_with('<')
+      || low.contains("<!doctype html")
+      || low.contains("<html")
+      || low.contains("just a moment")
+      || low.contains("cloudflare")
+      || low.contains("attention required")
+      || low.contains("access denied")
+      || low.contains("proxy");
+  }
+  false
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -958,5 +977,15 @@ mod tests {
     assert!(is_pre_send_connect_or_tls_chain("", true));
     assert!(!is_pre_send_connect_or_tls_chain("operation timed out", false));
     assert!(build_fresh_http1_protocol_client(None, 20).is_ok());
+  }
+
+  #[test]
+  fn detects_proxy_or_waf_html_error_without_false_positive_on_json_auth() {
+    assert!(is_proxy_or_waf_html_error(407, "Proxy Authentication Required"));
+    assert!(is_proxy_or_waf_html_error(502, "bad gateway"));
+    assert!(is_proxy_or_waf_html_error(403, "<!DOCTYPE html><html>Just a moment</html>"));
+    assert!(is_proxy_or_waf_html_error(403, "Cloudflare attention required"));
+    assert!(!is_proxy_or_waf_html_error(401, r#"{"error":"unauthorized"}"#));
+    assert!(!is_proxy_or_waf_html_error(403, r#"{"error":"session expired"}"#));
   }
 }

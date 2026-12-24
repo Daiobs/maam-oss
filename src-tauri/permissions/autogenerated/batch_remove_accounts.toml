@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-batch-remove-accounts"
+description = "Enables the batch_remove_accounts command without any pre-configured scope."
+commands.allow = ["batch_remove_accounts"]
+
+[[permission]]
+identifier = "deny-batch-remove-accounts"
+description = "Denies the batch_remove_accounts command without any pre-configured scope."
+commands.deny = ["batch_remove_accounts"]

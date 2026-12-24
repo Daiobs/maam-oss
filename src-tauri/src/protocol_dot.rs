@@ -22,6 +22,7 @@ const DOT_THREAD_SERVICE: &str = "/oaiproto.codex_app_server_backend.ThreadServi
 const DOT_PRODUCT_SKU: &str = "aeon";
 const DOT_DESKTOP_USER_AGENT: &str = "Codex Desktop/26.1123.101703 (Mac OS; arm64)";
 const DOT_DESKTOP_ORIGINATOR: &str = "Codex Desktop";
+const DOT_MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
 static DOT_DEVICE_ID: OnceLock<String> = OnceLock::new();
 
@@ -1811,6 +1812,215 @@ fn extract_room_dot_reply_inner(
   }
 }
 
+fn sanitize_dot_multipart_filename(raw: &str) -> String {
+  let cleaned: String = raw
+    .trim()
+    .chars()
+    .filter(|&c| c != '\r' && c != '\n')
+    .collect();
+  if cleaned.is_empty() {
+    return "upload.bin".to_string();
+  }
+  cleaned.replace('"', "%22").replace('\\', "%5C")
+}
+
+fn build_dot_multipart_body(
+  boundary: &str,
+  filename: &str,
+  mime_type: &str,
+  bytes: &[u8],
+) -> Vec<u8> {
+  let safe_name = sanitize_dot_multipart_filename(filename);
+  let safe_mime: String = mime_type
+    .trim()
+    .chars()
+    .filter(|&c| c != '\r' && c != '\n')
+    .collect();
+  let mime = if safe_mime.is_empty() {
+    "application/octet-stream"
+  } else {
+    safe_mime.as_str()
+  };
+  let mut body = Vec::with_capacity(bytes.len() + 256);
+  let header = format!(
+    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+  );
+  body.extend_from_slice(header.as_bytes());
+  body.extend_from_slice(bytes);
+  body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+  body
+}
+
+fn extract_dot_uploaded_file_id(val: &Value) -> Option<String> {
+  non_empty_str(val.get("id"))
+    .or_else(|| non_empty_str(val.get("file_id")))
+    .or_else(|| non_empty_str(val.pointer("/file/id")))
+    .or_else(|| non_empty_str(val.pointer("/data/id")))
+}
+
+fn build_dot_room_message_payload(
+  prompt: &str,
+  req_id: &str,
+  uploaded_file_ids: &[String],
+) -> Value {
+  let mut content = serde_json::json!({ "text": prompt });
+  if !uploaded_file_ids.is_empty() {
+    let atts: Vec<Value> = uploaded_file_ids
+      .iter()
+      .map(|id| serde_json::json!({ "type": "file", "file_id": id }))
+      .collect();
+    content["attachments"] = Value::Array(atts);
+  }
+  serde_json::json!({
+    "content": content,
+    "request_id": req_id,
+    "idempotency_token": req_id,
+    "timezone_offset_min": -480,
+  })
+}
+
+fn dot_attachment_bytes(
+  att: &crate::protocol_client::DirectUploadAttachment,
+) -> Result<Vec<u8>, String> {
+  let b64_raw = att.data_base64.trim();
+  let bytes = if !b64_raw.is_empty() {
+    let clean_b64 = b64_raw
+      .split_once("base64,")
+      .map(|(_, rest)| rest.trim())
+      .unwrap_or(b64_raw);
+    base64::engine::general_purpose::STANDARD
+      .decode(clean_b64)
+      .map_err(|e| format!("解析 Dot 附件 {} 失败: {e}", att.name))?
+  } else if let Some(ref path) = att.local_path {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+      return Err(format!("Dot 附件 {} 内容为空", att.name));
+    }
+    let meta = fs::metadata(trimmed)
+      .map_err(|e| format!("读取 Dot 附件 {} 信息失败: {e}", att.name))?;
+    if meta.len() > DOT_MAX_UPLOAD_BYTES as u64 {
+      return Err(format!("Dot 附件 {} 超过 20MB 限制", att.name));
+    }
+    fs::read(trimmed).map_err(|e| format!("读取 Dot 附件 {} 失败: {e}", att.name))?
+  } else {
+    return Err(format!("Dot 附件 {} 内容为空", att.name));
+  };
+  if bytes.len() > DOT_MAX_UPLOAD_BYTES {
+    return Err(format!("Dot 附件 {} 超过 20MB 限制", att.name));
+  }
+  Ok(bytes)
+}
+
+async fn upload_dot_room_attachments(
+  proxy_url: Option<&Url>,
+  session: &DotSessionInfo,
+  room_id: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+) -> ProtocolOutcome<Vec<String>> {
+  let client = match build_protocol_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let url = format!("{DOT_BACKEND_API_BASE}/messaging/rooms/{room_id}/files");
+  let mut file_ids = Vec::with_capacity(attachments.len());
+  for att in attachments {
+    let bytes = match dot_attachment_bytes(att) {
+      Ok(b) => b,
+      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    };
+    let boundary = format!("Dot-{}", Uuid::new_v4().simple());
+    let body = build_dot_multipart_body(&boundary, &att.name, &att.mime_type, &bytes);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let send_with = |cli: &reqwest::Client| {
+      let mut headers = build_backend_api_headers(session);
+      if let Ok(v) = reqwest::header::HeaderValue::from_str(&content_type) {
+        headers.insert(reqwest::header::CONTENT_TYPE, v);
+      }
+      cli
+        .post(&url)
+        .headers(headers)
+        .body(body.clone())
+        .send()
+    };
+    let resp = match send_with(&client).await {
+      Ok(r) => r,
+      Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+        crate::protocol_client::evict_protocol_http_client(proxy_url);
+        match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 180) {
+          Ok(fresh) => match send_with(&fresh).await {
+            Ok(r) => r,
+            Err(retry_err) => {
+              return ProtocolOutcome::FallbackWebView(format!(
+                "Dot 上传附件 {} 失败: {}",
+                att.name,
+                crate::protocol_client::format_reqwest_error(&retry_err)
+              ));
+            }
+          },
+          Err(_) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "Dot 上传附件 {} 失败: {}",
+              att.name,
+              crate::protocol_client::format_reqwest_error(&first_err)
+            ));
+          }
+        }
+      }
+      Err(e) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Dot 上传附件 {} 失败: {}",
+          att.name,
+          crate::protocol_client::format_reqwest_error(&e)
+        ));
+      }
+    };
+    let status = resp.status();
+    let code = status.as_u16();
+    let ctype = resp
+      .headers()
+      .get(reqwest::header::CONTENT_TYPE)
+      .and_then(|v| v.to_str().ok())
+      .unwrap_or("")
+      .to_string();
+    let raw = resp.text().await.unwrap_or_default();
+    if is_cloudflare_html(status, &ctype, &raw)
+      || crate::protocol_client::is_proxy_or_waf_html_error(code, &raw)
+    {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Dot 上传接口代理或网络异常 (HTTP {code})，请检查代理节点"
+      ));
+    }
+    if code == 401 || code == 403 {
+      return ProtocolOutcome::NeedsAuth(format!("ChatGPT Dot 登录已失效 (HTTP {code})"));
+    }
+    if !status.is_success() {
+      let snip: String = raw.trim().chars().take(180).collect();
+      return ProtocolOutcome::FallbackWebView(if snip.is_empty() {
+        format!("Dot 上传附件 {} 返回 HTTP {code}", att.name)
+      } else {
+        format!("Dot 上传附件 {} 返回 HTTP {code}: {snip}", att.name)
+      });
+    }
+    let parsed: Value = match serde_json::from_str(&raw) {
+      Ok(v) => v,
+      Err(_) => {
+        return ProtocolOutcome::FallbackWebView(format!(
+          "Dot 上传附件 {} 响应格式异常 (HTTP {code})",
+          att.name
+        ));
+      }
+    };
+    let Some(fid) = extract_dot_uploaded_file_id(&parsed) else {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Dot 上传附件 {} 响应缺少 file id",
+        att.name
+      ));
+    };
+    file_ids.push(fid);
+  }
+  ProtocolOutcome::Ok(file_ids)
+}
+
 async fn send_and_receive_via_messaging_room(
   client: &reqwest::Client,
   proxy_url: Option<&Url>,
@@ -1818,6 +2028,7 @@ async fn send_and_receive_via_messaging_room(
   dot_id: &str,
   room_id: &str,
   prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
   group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
   await_dispatch: bool,
@@ -1825,6 +2036,16 @@ async fn send_and_receive_via_messaging_room(
   studio_multi_msg_grace: bool,
 ) -> ProtocolOutcome<DotSendResult> {
   let canonical_url = format!("https://chatgpt.com/dots/{dot_id}");
+  let uploaded_file_ids = if attachments.is_empty() {
+    Vec::new()
+  } else {
+    match upload_dot_room_attachments(proxy_url, session, room_id, attachments).await {
+      ProtocolOutcome::Ok(ids) => ids,
+      ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+      ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+    }
+  };
   let room_info = match fetch_room_info(client, proxy_url, session, room_id).await {
     ProtocolOutcome::Ok(info) => info,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -1855,12 +2076,11 @@ async fn send_and_receive_via_messaging_room(
     session,
     reqwest::Method::POST,
     &format!("/messaging/rooms/{room_id}/messages"),
-    Some(serde_json::json!({
-      "content": { "text": prompt },
-      "request_id": req_id,
-      "idempotency_token": req_id,
-      "timezone_offset_min": -480,
-    })),
+    Some(build_dot_room_message_payload(
+      prompt,
+      &req_id,
+      &uploaded_file_ids,
+    )),
   )
   .await
   {
@@ -2662,6 +2882,31 @@ pub async fn resolve_session_info(
             return ProtocolOutcome::Ok(refreshed.to_session_info());
           }
           Err(err) => {
+            let low = err.to_ascii_lowercase();
+            let looks_auth_rejected = low.contains("invalid_grant")
+              || low.contains("invalid_token")
+              || low.contains("http 401")
+              || low.contains("http 400")
+              || low.contains("token_expired")
+              || low.contains("revoked");
+            let looks_network = !looks_auth_rejected
+              && (low.contains("刷新 openai token 失败")
+                || low.contains("超时")
+                || low.contains("timeout")
+                || low.contains("proxy")
+                || low.contains("connect")
+                || low.contains("dns")
+                || low.contains("tls")
+                || low.contains("ssl")
+                || low.contains("eof")
+                || low.contains("http 5")
+                || low.contains("http 407")
+                || low.contains("http 403"));
+            if looks_network {
+              return ProtocolOutcome::FallbackWebView(format!(
+                "OpenAI 刷新令牌网络失败，请检查代理节点: {err}"
+              ));
+            }
             if creds.expires_at_ms.map(|exp| exp <= now_ms()).unwrap_or(true) {
               return ProtocolOutcome::NeedsAuth(format!("OpenAI 登录态已过期: {err}"));
             }
@@ -3996,6 +4241,7 @@ async fn send_and_stream_with_session(
   proxy_url: Option<&Url>,
   session: &DotSessionInfo,
   prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
@@ -4038,6 +4284,7 @@ async fn send_and_stream_with_session(
           &selected.id,
           &room_id,
           prompt,
+          attachments,
           progress_tx.as_ref(),
           group_checkpoint,
           await_dispatch,
@@ -4105,11 +4352,13 @@ async fn send_and_stream_with_session(
   }
 }
 
-pub async fn send_and_stream_reply_with_meta(
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_with_attachments_and_meta(
   profile_dir: &Path,
   proxy_url: Option<&Url>,
   cookie_header: &str,
   prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
@@ -4126,6 +4375,7 @@ pub async fn send_and_stream_reply_with_meta(
     proxy_url,
     &session,
     prompt,
+    attachments,
     bound_thread_url,
     progress_tx.clone(),
     group_checkpoint,
@@ -4143,6 +4393,7 @@ pub async fn send_and_stream_reply_with_meta(
             proxy_url,
             &refreshed.to_session_info(),
             prompt,
+            attachments,
             bound_thread_url,
             progress_tx,
             group_checkpoint,
@@ -4156,6 +4407,30 @@ pub async fn send_and_stream_reply_with_meta(
     }
   }
   first
+}
+
+pub async fn send_and_stream_reply_with_meta(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+  prompt: &str,
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  group_checkpoint: Option<SubmissionCheckpoint<'_, Option<DotFollowupMeta>>>,
+  await_dispatch: bool,
+) -> ProtocolOutcome<DotSendResult> {
+  send_and_stream_reply_with_attachments_and_meta(
+    profile_dir,
+    proxy_url,
+    cookie_header,
+    prompt,
+    &[],
+    bound_thread_url,
+    progress_tx,
+    group_checkpoint,
+    await_dispatch,
+  )
+  .await
 }
 
 pub async fn send_and_stream_reply_for_studio(
@@ -4177,6 +4452,7 @@ pub async fn send_and_stream_reply_for_studio(
     proxy_url,
     &session,
     prompt,
+    &[],
     None,
     progress_tx.clone(),
     None,
@@ -4194,6 +4470,7 @@ pub async fn send_and_stream_reply_for_studio(
             proxy_url,
             &refreshed.to_session_info(),
             prompt,
+            &[],
             None,
             progress_tx,
             None,
@@ -4271,7 +4548,7 @@ pub async fn send_and_stream_reply(
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
-  match send_and_stream_with_session(proxy_url, &session, prompt, bound_thread_url, progress_tx, None, false, false, false).await {
+  match send_and_stream_with_session(proxy_url, &session, prompt, &[], bound_thread_url, progress_tx, None, false, false, false).await {
     ProtocolOutcome::Ok(res) => ProtocolOutcome::Ok(res.reply),
     ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
@@ -5005,5 +5282,46 @@ mod tests {
       extract_download_url_from_json(&serde_json::json!({ "data": { "signedUrl": "https://cdn.test/b.png" } })),
       Some("https://cdn.test/b.png".to_string())
     );
+  }
+
+  #[test]
+  fn builds_dot_multipart_upload_and_message_payload() {
+    assert_eq!(sanitize_dot_multipart_filename("a\"b\\c\r\n.png"), "a%22b%5Cc.png");
+    assert_eq!(sanitize_dot_multipart_filename("   "), "upload.bin");
+
+    let body = build_dot_multipart_body("Dot-123", "clip\"1.mp4", "video/mp4\r\nX: y", b"abc");
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.starts_with("--Dot-123\r\n"));
+    assert!(text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"clip%221.mp4\"\r\n"));
+    assert!(text.contains("Content-Type: video/mp4X: y\r\n\r\nabc\r\n--Dot-123--\r\n"));
+
+    let with_att = build_dot_room_message_payload(
+      "请看视频",
+      "req-1",
+      &["file_1".to_string(), "file_2".to_string()],
+    );
+    assert_eq!(with_att["content"]["text"], "请看视频");
+    assert_eq!(with_att["content"]["attachments"][0], serde_json::json!({"type": "file", "file_id": "file_1"}));
+    assert_eq!(with_att["content"]["attachments"][1], serde_json::json!({"type": "file", "file_id": "file_2"}));
+
+    let without_att = build_dot_room_message_payload("hi", "req-2", &[]);
+    assert!(without_att["content"].get("attachments").is_none());
+
+    assert_eq!(extract_dot_uploaded_file_id(&serde_json::json!({"id": "f1"})), Some("f1".to_string()));
+    assert_eq!(extract_dot_uploaded_file_id(&serde_json::json!({"file_id": "f2"})), Some("f2".to_string()));
+    assert_eq!(extract_dot_uploaded_file_id(&serde_json::json!({"file": {"id": "f3"}})), Some("f3".to_string()));
+    assert_eq!(extract_dot_uploaded_file_id(&serde_json::json!({"data": {"id": "f4"}})), Some("f4".to_string()));
+
+    let oversized = vec![0u8; DOT_MAX_UPLOAD_BYTES + 1];
+    let att = crate::protocol_client::DirectUploadAttachment {
+      name: "big.mp4".to_string(),
+      mime_type: "video/mp4".to_string(),
+      size: oversized.len(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(&oversized),
+      local_path: None,
+      extracted_text: None,
+    };
+    let err = dot_attachment_bytes(&att).unwrap_err();
+    assert!(err.contains("20MB"));
   }
 }

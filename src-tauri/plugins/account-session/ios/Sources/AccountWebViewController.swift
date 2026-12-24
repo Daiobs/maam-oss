@@ -488,6 +488,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var mainWebView: WKWebView?
   private var popupWebView: WKWebView?
   private var popupCommitted = false
+  private var isConnectorOAuthPopup = false
+  private var isConnectorOAuthMain = false
   private var pendingDismiss = false
   private var activeDownloads: [ObjectIdentifier: (download: AnyObject, file: URL?, hintName: String?, mimeType: String?)] = [:]
   private var jsDownloadSessions: [String: (fileUrl: URL, handle: FileHandle, filename: String, mimeType: String, totalBytes: Int64)] = [:]
@@ -834,6 +836,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     capturedTypedIdentity = ""
     staleResetDone = false
     hasConfirmedAuth = false
+    isConnectorOAuthMain = false
     backButton.setTitle(AccountSessionLanguage.text("← 返回", "← Back"), for: .normal)
     reloadButton.setTitle(AccountSessionLanguage.text("刷新", "Refresh"), for: .normal)
     popupCloseButton.setTitle(AccountSessionLanguage.text("关闭弹窗", "Close"), for: .normal)
@@ -1187,7 +1190,37 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     closePopupWebView()
   }
 
+  private func isMuseConnectorOAuthUrl(_ url: URL) -> Bool {
+    guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else {
+      return false
+    }
+    if host == "accounts.google.com" || host.hasSuffix(".accounts.google.com") {
+      return false
+    }
+    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+       let items = comps.queryItems {
+      let keys = Set(items.map(\.name))
+      if (keys.contains("client_id") && (!keys.isDisjoint(with: ["redirect_uri", "response_type", "scope", "state"])))
+        || (keys.contains("response_type") && keys.contains("redirect_uri")) {
+        return true
+      }
+    }
+    let path = url.path.lowercased()
+    let oauthPaths = ["/oauth", "/authorize", "/consent", "/connect/", "/connectors/", "/mcp/oauth", "/sso", "/login/oauth", "/dialog/oauth"]
+    if oauthPaths.contains(where: { path.contains($0) }) {
+      return true
+    }
+    let brokerHosts = [
+      "pipedream.com", "composio.dev", "nango.dev", "merge.dev", "paragon.com", "smithery.ai",
+      "login.microsoftonline.com", "login.live.com", "auth.atlassian.com", "api.notion.com",
+      "accounts.spotify.com", "okta.com", "auth0.com", "duosecurity.com",
+      "open.feishu.cn", "open.larksuite.com", "login.dingtalk.com",
+    ]
+    return brokerHosts.contains(where: { host == $0 || host.hasSuffix(".\($0)") })
+  }
+
   private func closePopupWebView() {
+    isConnectorOAuthPopup = false
     if let popup = popupWebView,
        popup.configuration.userContentController !== mainWebView?.configuration.userContentController {
       popup.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
@@ -1279,11 +1312,29 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     if targetIsAllowed
       || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
+      if webView !== popupWebView && targetIsAllowed {
+        isConnectorOAuthMain = false
+      }
       if webView === popupWebView, let host = url.host {
         popupDomainLabel.text = "🔒 \(host)"
       }
       decisionHandler(.allow)
       return
+    }
+    if currentSpec.providerId == "muse" && scheme == "https" {
+      if webView === popupWebView && (isConnectorOAuthPopup || isMuseConnectorOAuthUrl(url)) {
+        isConnectorOAuthPopup = true
+        if let host = url.host {
+          popupDomainLabel.text = "🔒 \(host)"
+        }
+        decisionHandler(.allow)
+        return
+      }
+      if webView !== popupWebView && (isConnectorOAuthMain || isMuseConnectorOAuthUrl(url)) {
+        isConnectorOAuthMain = true
+        decisionHandler(.allow)
+        return
+      }
     }
     if navigationAction.request.httpMethod == "GET",
        (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),

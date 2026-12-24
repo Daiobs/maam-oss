@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-user-avatar"
+description = "Enables the set_user_avatar command without any pre-configured scope."
+commands.allow = ["set_user_avatar"]
+
+[[permission]]
+identifier = "deny-set-user-avatar"
+description = "Denies the set_user_avatar command without any pre-configured scope."
+commands.deny = ["set_user_avatar"]
