@@ -59,12 +59,11 @@ jobs:
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
-      - name: Build frontend and run targeted Issue #129 Rust unit tests
-        if: matrix.name == 'Windows x64'
+      - name: Build frontend and run full Rust unit test suite
         shell: bash
         run: |
           npm run build
-          cargo test --manifest-path src-tauri/Cargo.toml --lib deferred_windows_cookies -- --nocapture
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Build clean OSS Tauri desktop app
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.name == 'macOS Universal' && '13.0' || '' }}
@@ -175,6 +174,7 @@ jobs:
           2. **修复上游 Issue #129 & 重启后延迟 Cookie 读取**：`webview_lifecycle.rs` 清理 `.deferred-sync-cookies.json` 前校验 `view_instance_id > 0`，并补齐 Windows 多域名协议（Cue/小豆）对延迟 Cookie 的冷启动读取，导入 `.maam` 后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
           3. **修复导入 `.maam` 漏勾代理池体验**：加载 `.maam` 导入文件且用户未手动取消时，若包内包含代理池则默认合并导入。
           4. **禁用官方自动覆盖安装与前端热更新**：保留只读上游版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 状态提醒，待上游正式修复后可一键迁回官方长期稳定版。
+          5. **本地 MCP 通用只读代理池元数据与并发扩容**：`diehao_list_accounts` 透传脱敏的 `proxy_pool_id` / `proxy_pool_name` 并支持按池筛选；新增严格脱敏只读工具 `diehao_list_proxy_pools`（含各池账号计数与 `unassigned_account_count`）；本地 MCP 异步任务缓存上限由 `100` 扩展至 `500`（全程零业务命名耦合，不改存档格式）。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

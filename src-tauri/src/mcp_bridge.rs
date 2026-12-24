@@ -4,6 +4,7 @@ use crate::session_manager::SessionManager;
 use crate::storage::{
   default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
   LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
+  ProxyPool,
 };
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -823,6 +824,8 @@ struct LocalMcpTaskRecord {
   created_at_ms: u64,
 }
 
+const MAX_LOCAL_MCP_TASKS: usize = 500;
+
 type LocalMcpTaskMap = Arc<tokio::sync::Mutex<HashMap<String, LocalMcpTaskRecord>>>;
 
 pub fn diehao_studio_tools_to_mcp_list() -> Vec<Value> {
@@ -908,12 +911,24 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
   let mut list = vec![
     json!({
       "name": "diehao_list_accounts",
-      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
+      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度、脱敏代理池归属与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "provider_id": { "type": "string", "description": "可选，按平台筛选（如 muse、hark、cue、xiaodou、dot、external）。" },
-          "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回在线（未登出）账号。" }
+          "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回在线（未登出）账号。" },
+          "proxy_pool_id": { "type": "string", "description": "可选，按代理池 ID 精确筛选。" },
+          "proxy_pool_name": { "type": "string", "description": "可选，按代理池名称大小写不敏感精确筛选。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_list_proxy_pools",
+      "description": "列出叠号中已配置的代理池只读元数据（ID、名称、时区与绑定账号数）及未绑定代理池的账号数（严格脱敏，不包含代理地址、订阅链接或任何凭证）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "可选，按平台筛选统计各代理池与未绑池的账号数（如 muse、hark、cue、xiaodou、dot、external）。" }
         }
       }
     }),
@@ -1052,7 +1067,25 @@ fn supports_direct_chat_provider(pid: &str) -> bool {
   matches!(pid, "muse" | "hark" | "cue" | "xiaodou" | "dot" | "external")
 }
 
-fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
+fn resolve_proxy_pool_name<'a>(
+  proxy_pools: &'a [ProxyPool],
+  pool_id: Option<&str>,
+) -> Option<&'a str> {
+  let id = pool_id?.trim();
+  if id.is_empty() {
+    return None;
+  }
+  proxy_pools
+    .iter()
+    .find(|p| p.id == id)
+    .map(|p| p.name.as_str())
+}
+
+fn sanitize_account_for_mcp(
+  acc: &AccountRecord,
+  provider_name: &str,
+  proxy_pool_name: Option<&str>,
+) -> Value {
   let pid = acc.provider_id.as_str();
   let auth_state = match acc.auth_state {
     AuthState::Authenticated => "logged_in",
@@ -1069,12 +1102,102 @@ fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
     "provider_name": provider_name,
     "account_uuid": acc.uuid,
     "alias": acc.alias,
+    "group_name": acc.group_name,
     "auth_state": auth_state,
     "quota_summary": quota_summary,
     "quota_percent": acc.quota_percent,
     "quota_detail": quota_detail,
+    "video_quota_cooldown_until_ms": acc.video_quota_cooldown_until_ms,
+    "proxy_pool_id": acc.proxy_pool_id,
+    "proxy_pool_name": proxy_pool_name,
     "supports_direct_chat": supports_direct_chat_provider(pid),
     "capabilities": account_capabilities_for_provider(pid),
+  })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_accounts_for_mcp(
+  accounts: &[AccountRecord],
+  providers: &[crate::providers::ProviderInfo],
+  proxy_pools: &[ProxyPool],
+  provider_filter: Option<&str>,
+  only_online: bool,
+  proxy_pool_id_filter: Option<&str>,
+  proxy_pool_name_filter: Option<&str>,
+  exclude_key: Option<&crate::storage::AccountKey>,
+) -> Vec<Value> {
+  let pool_name_filter_lower = proxy_pool_name_filter.map(str::to_lowercase);
+  accounts
+    .iter()
+    .filter(|a| {
+      exclude_key
+        .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
+        .unwrap_or(true)
+    })
+    .filter(|a| {
+      provider_filter
+        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+        .unwrap_or(true)
+    })
+    .filter(|a| !only_online || a.auth_state != AuthState::LoggedOut)
+    .filter(|a| {
+      proxy_pool_id_filter
+        .map(|pid| a.proxy_pool_id.as_deref() == Some(pid))
+        .unwrap_or(true)
+    })
+    .filter_map(|a| {
+      let pool_name = resolve_proxy_pool_name(proxy_pools, a.proxy_pool_id.as_deref());
+      if let Some(ref target_lower) = pool_name_filter_lower {
+        if !pool_name.is_some_and(|n| n.to_lowercase() == *target_lower) {
+          return None;
+        }
+      }
+      let pname = providers
+        .iter()
+        .find(|p| p.id == a.provider_id)
+        .map(|p| p.name.as_str())
+        .unwrap_or_else(|| a.provider_id.as_str());
+      Some(sanitize_account_for_mcp(a, pname, pool_name))
+    })
+    .collect()
+}
+
+fn list_proxy_pools_for_mcp(
+  proxy_pools: &[ProxyPool],
+  accounts: &[AccountRecord],
+  provider_filter: Option<&str>,
+) -> Value {
+  let filtered_accounts: Vec<&AccountRecord> = accounts
+    .iter()
+    .filter(|a| {
+      provider_filter
+        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+        .unwrap_or(true)
+    })
+    .collect();
+  let pools: Vec<Value> = proxy_pools
+    .iter()
+    .map(|pool| {
+      let account_count = filtered_accounts
+        .iter()
+        .filter(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+        .count();
+      json!({
+        "id": pool.id,
+        "name": pool.name,
+        "timezone": pool.timezone,
+        "account_count": account_count,
+      })
+    })
+    .collect();
+  let unassigned_account_count = filtered_accounts
+    .iter()
+    .filter(|a| resolve_proxy_pool_name(proxy_pools, a.proxy_pool_id.as_deref()).is_none())
+    .count();
+  json!({
+    "count": pools.len(),
+    "proxy_pools": pools,
+    "unassigned_account_count": unassigned_account_count,
   })
 }
 
@@ -1227,13 +1350,13 @@ fn media_items_to_mcp_json(
 async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord) {
   let mut guard = tasks.lock().await;
   guard.insert(rec.task_id.clone(), rec);
-  if guard.len() > 100 {
+  if guard.len() > MAX_LOCAL_MCP_TASKS {
     let mut entries: Vec<(String, u64)> = guard
       .iter()
       .map(|(k, v)| (k.clone(), v.created_at_ms))
       .collect();
-    entries.sort_by_key(|(_, ts)| *ts);
-    let drop_n = entries.len().saturating_sub(100);
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let drop_n = entries.len().saturating_sub(MAX_LOCAL_MCP_TASKS);
     for (k, _) in entries.into_iter().take(drop_n) {
       guard.remove(&k);
     }
@@ -1369,37 +1492,35 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get("only_online")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let mut items: Vec<Value> = snap
-        .accounts
-        .iter()
-        .filter(|a| {
-          exclude_key
-            .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
-            .unwrap_or(true)
-        })
-        .filter(|a| {
-          provider_filter
-            .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-            .unwrap_or(true)
-        })
-        .filter(|a| !only_online || a.auth_state != AuthState::LoggedOut)
-        .map(|a| {
-          let pname = snap
-            .providers
-            .iter()
-            .find(|p| p.id == a.provider_id)
-            .map(|p| p.name.as_str())
-            .unwrap_or_else(|| a.provider_id.as_str());
-          sanitize_account_for_mcp(a, pname)
-        })
-        .collect();
-      let include_ext = provider_filter
-        .map(|p| {
-          p.eq_ignore_ascii_case("api")
-            || p.eq_ignore_ascii_case("cli")
-            || p.eq_ignore_ascii_case("external")
-        })
-        .unwrap_or(true);
+      let proxy_pool_id_filter = args
+        .get("proxy_pool_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let proxy_pool_name_filter = args
+        .get("proxy_pool_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let mut items = list_accounts_for_mcp(
+        &snap.accounts,
+        &snap.providers,
+        &snap.proxy_pools,
+        provider_filter,
+        only_online,
+        proxy_pool_id_filter,
+        proxy_pool_name_filter,
+        exclude_key,
+      );
+      let include_ext = proxy_pool_id_filter.is_none()
+        && proxy_pool_name_filter.is_none()
+        && provider_filter
+          .map(|p| {
+            p.eq_ignore_ascii_case("api")
+              || p.eq_ignore_ascii_case("cli")
+              || p.eq_ignore_ascii_case("external")
+          })
+          .unwrap_or(true);
       if include_ext {
         for ext in &snap.external_agents {
           let ext_key = ext.account_key();
@@ -1425,16 +1546,33 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "provider_name": pname,
             "account_uuid": ext.id,
             "alias": ext.name,
+            "group_name": Value::Null,
             "auth_state": "logged_in",
             "quota_summary": "",
             "quota_percent": Value::Null,
             "quota_detail": Value::Null,
+            "video_quota_cooldown_until_ms": Value::Null,
+            "proxy_pool_id": Value::Null,
+            "proxy_pool_name": Value::Null,
             "supports_direct_chat": true,
             "capabilities": vec!["text", "attachment"],
           }));
         }
       }
       Ok(json!({ "count": items.len(), "accounts": items }))
+    }
+    "diehao_list_proxy_pools" => {
+      let snap = mgr.get_snapshot().await;
+      let provider_filter = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      Ok(list_proxy_pools_for_mcp(
+        &snap.proxy_pools,
+        &snap.accounts,
+        provider_filter,
+      ))
     }
     "diehao_ask_account" | "diehao_start_task" => {
       let prompt = args
@@ -2521,9 +2659,10 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for expected in [
       "diehao_list_accounts",
+      "diehao_list_proxy_pools",
       "diehao_ask_account",
       "diehao_start_task",
       "diehao_get_task",
@@ -2538,7 +2677,20 @@ mod tests {
     ] {
       assert!(tools.iter().any(|t| t["name"] == expected), "missing {expected}");
     }
-    let acc = AccountRecord {
+    let list_acc_tool = tools
+      .iter()
+      .find(|t| t["name"] == "diehao_list_accounts")
+      .expect("diehao_list_accounts schema");
+    assert!(list_acc_tool["inputSchema"]["properties"].get("proxy_pool_id").is_some());
+    assert!(list_acc_tool["inputSchema"]["properties"].get("proxy_pool_name").is_some());
+
+    let list_pool_tool = tools
+      .iter()
+      .find(|t| t["name"] == "diehao_list_proxy_pools")
+      .expect("diehao_list_proxy_pools schema");
+    assert!(list_pool_tool["inputSchema"]["properties"].get("provider_id").is_some());
+
+    let base_acc = AccountRecord {
       provider_id: crate::providers::ProviderId::muse(),
       uuid: "u-123".to_string(),
       alias: "测试号".to_string(),
@@ -2547,11 +2699,11 @@ mod tests {
       created_at_ms: 0,
       auto_alias: false,
       proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),
-      proxy_via_relay: false,
-      proxy_relay_url: None,
+      proxy_via_relay: true,
+      proxy_relay_url: Some("socks5://relay:pwd@10.0.0.1:1080".to_string()),
       proxy_skip_system_proxy: false,
       proxy_pool_id: None,
-      proxy_pool_node_id: None,
+      proxy_pool_node_id: Some("node-secret-1".to_string()),
       proxy_session_nonce: Some("secret-nonce".to_string()),
       timezone: None,
       avatar_url: None,
@@ -2567,14 +2719,219 @@ mod tests {
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
     };
-    let clean = sanitize_account_for_mcp(&acc, "Muse");
-    let raw = clean.to_string().to_lowercase();
-    assert!(!raw.contains("cookie"));
-    assert!(!raw.contains("token"));
-    assert!(!raw.contains("proxy"));
-    assert!(!raw.contains("secret-nonce"));
-    assert_eq!(clean["account_uuid"], "u-123");
-    assert_eq!(clean["auth_state"], "logged_in");
+
+    let clean_unbound = sanitize_account_for_mcp(&base_acc, "Muse", None);
+    let raw_unbound = clean_unbound.to_string().to_lowercase();
+    for forbidden in [
+      "user:pass",
+      "127.0.0.1:7890",
+      "proxy_url",
+      "proxy_relay_url",
+      "relay:pwd",
+      "node-secret-1",
+      "secret-nonce",
+      "cookie",
+      "token",
+    ] {
+      assert!(!raw_unbound.contains(forbidden), "unbound leaked {forbidden}");
+    }
+    assert_eq!(clean_unbound["account_uuid"], "u-123");
+    assert_eq!(clean_unbound["auth_state"], "logged_in");
+    assert!(clean_unbound["proxy_pool_id"].is_null());
+    assert!(clean_unbound["proxy_pool_name"].is_null());
+
+    let mut bound_acc = base_acc;
+    bound_acc.proxy_pool_id = Some("pool-alpha-id".to_string());
+    let clean_bound = sanitize_account_for_mcp(&bound_acc, "Muse", Some("Pool Alpha"));
+    let raw_bound = clean_bound.to_string().to_lowercase();
+    for forbidden in [
+      "user:pass",
+      "127.0.0.1:7890",
+      "proxy_url",
+      "proxy_relay_url",
+      "relay:pwd",
+      "node-secret-1",
+      "secret-nonce",
+      "cookie",
+      "token",
+    ] {
+      assert!(!raw_bound.contains(forbidden), "bound leaked {forbidden}");
+    }
+    assert_eq!(clean_bound["proxy_pool_id"], "pool-alpha-id");
+    assert_eq!(clean_bound["proxy_pool_name"], "Pool Alpha");
+  }
+
+  #[test]
+  fn diehao_list_accounts_and_proxy_pools_filter_and_sanitize_strictly() {
+    let make_acc = |provider_id: crate::providers::ProviderId,
+                    uuid: &str,
+                    alias: &str,
+                    auth_state: AuthState,
+                    proxy_pool_id: Option<&str>| AccountRecord {
+      provider_id,
+      uuid: uuid.to_string(),
+      alias: alias.to_string(),
+      account_email: None,
+      group_name: None,
+      created_at_ms: 0,
+      auto_alias: false,
+      proxy_url: Some("http://accuser:accpass@127.0.0.1:7890".to_string()),
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: proxy_pool_id.map(ToString::to_string),
+      proxy_pool_node_id: None,
+      proxy_session_nonce: Some("secret-nonce".to_string()),
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: None,
+      quota_detail: None,
+      auth_state,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
+    };
+
+    let pools = vec![
+      ProxyPool {
+        id: "pool-id-1".to_string(),
+        name: "Pool Alpha".to_string(),
+        proxies: vec!["http://pooluser:poolpass@10.20.30.40:8080".to_string()],
+        timezone: Some("Asia/Tokyo".to_string()),
+        subscription_url: Some("https://sub.example.invalid/secret-sub-token".to_string()),
+        node_filter: Some("JP".to_string()),
+        subscription_nodes: vec![crate::storage::SubscriptionNode {
+          id: "sub-node-1".to_string(),
+          name: "secret-node".to_string(),
+          protocol: "vless".to_string(),
+          server: "edge.example.invalid".to_string(),
+          port: 443,
+          outbound: json!({ "uuid": "sub-secret-uuid" }),
+          enabled: true,
+        }],
+        subscription_updated_at_ms: Some(1000),
+        bypass_tun: true,
+        dynamic_rotating: false,
+        updated_at_ms: 1000,
+      },
+      ProxyPool {
+        id: "pool-id-2".to_string(),
+        name: "Pool Beta".to_string(),
+        proxies: vec!["socks5://beta:secret@10.20.30.41:1080".to_string()],
+        timezone: None,
+        subscription_url: None,
+        node_filter: None,
+        subscription_nodes: vec![],
+        subscription_updated_at_ms: None,
+        bypass_tun: true,
+        dynamic_rotating: true,
+        updated_at_ms: 2000,
+      },
+    ];
+
+    let accounts = vec![
+      make_acc(crate::providers::ProviderId::muse(), "u-1", "a1", AuthState::Authenticated, Some("pool-id-1")),
+      make_acc(crate::providers::ProviderId::muse(), "u-2", "a2", AuthState::LoggedOut, Some("pool-id-1")),
+      make_acc(crate::providers::ProviderId::hark(), "u-3", "a3", AuthState::Authenticated, Some("pool-id-2")),
+      make_acc(crate::providers::ProviderId::muse(), "u-4", "a4", AuthState::Authenticated, None),
+      make_acc(crate::providers::ProviderId::muse(), "u-5", "a5", AuthState::Authenticated, Some("pool-deleted")),
+    ];
+
+    // 1. Default listing preserves backward compatibility and exposes pool metadata
+    let all = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, None, None);
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0]["proxy_pool_id"], "pool-id-1");
+    assert_eq!(all[0]["proxy_pool_name"], "Pool Alpha");
+    assert!(all[3]["proxy_pool_id"].is_null());
+    assert!(all[3]["proxy_pool_name"].is_null());
+    assert_eq!(all[4]["proxy_pool_id"], "pool-deleted");
+    assert!(all[4]["proxy_pool_name"].is_null());
+
+    // 2. Filter by proxy_pool_id + only_online
+    let by_id = list_accounts_for_mcp(&accounts, &[], &pools, None, true, Some("pool-id-1"), None, None);
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0]["account_uuid"], "u-1");
+
+    // 3. Filter by proxy_pool_name (case-insensitive exact match)
+    let by_name = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, Some("pool alpha"), None);
+    assert_eq!(by_name.len(), 2);
+    let partial_miss = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, Some("alpha"), None);
+    assert_eq!(partial_miss.len(), 0);
+
+    // 4. diehao_list_proxy_pools counts and strict sanitization (all providers)
+    let pools_all = list_proxy_pools_for_mcp(&pools, &accounts, None);
+    assert_eq!(pools_all["count"], 2);
+    assert_eq!(pools_all["proxy_pools"][0]["id"], "pool-id-1");
+    assert_eq!(pools_all["proxy_pools"][0]["name"], "Pool Alpha");
+    assert_eq!(pools_all["proxy_pools"][0]["timezone"], "Asia/Tokyo");
+    assert_eq!(pools_all["proxy_pools"][0]["account_count"], 2);
+    assert_eq!(pools_all["proxy_pools"][1]["id"], "pool-id-2");
+    assert_eq!(pools_all["proxy_pools"][1]["name"], "Pool Beta");
+    assert!(pools_all["proxy_pools"][1]["timezone"].is_null());
+    assert_eq!(pools_all["proxy_pools"][1]["account_count"], 1);
+    assert_eq!(pools_all["unassigned_account_count"], 2);
+
+    let raw_pools = pools_all.to_string().to_lowercase();
+    for forbidden in [
+      "pooluser",
+      "poolpass",
+      "10.20.30.40",
+      "10.20.30.41",
+      "subscription_url",
+      "sub.example.invalid",
+      "secret-sub-token",
+      "subscription_nodes",
+      "sub-secret-uuid",
+      "edge.example.invalid",
+      "\"proxies\"",
+      "node_filter",
+    ] {
+      assert!(!raw_pools.contains(forbidden), "proxy_pools leaked {forbidden}");
+    }
+
+    // 5. diehao_list_proxy_pools filtered by provider_id
+    let pools_muse = list_proxy_pools_for_mcp(&pools, &accounts, Some("muse"));
+    assert_eq!(pools_muse["proxy_pools"][0]["account_count"], 2);
+    assert_eq!(pools_muse["proxy_pools"][1]["account_count"], 0);
+    assert_eq!(pools_muse["unassigned_account_count"], 2);
+  }
+
+  #[tokio::test]
+  async fn store_mcp_task_keeps_over_100_and_evicts_oldest_above_500() {
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let make_rec = |idx: u64| LocalMcpTaskRecord {
+      task_id: format!("mcp_{idx:04}"),
+      kind: "direct".to_string(),
+      provider_id: "muse".to_string(),
+      account_uuid: "u-1".to_string(),
+      account_alias: "a1".to_string(),
+      group_id: String::new(),
+      user_msg_id: String::new(),
+      assistant_msg_id: format!("msg_{idx}"),
+      created_at_ms: idx,
+    };
+
+    for idx in 1..=150u64 {
+      store_mcp_task(&tasks, make_rec(idx)).await;
+    }
+    assert_eq!(tasks.lock().await.len(), 150);
+
+    for idx in 151..=525u64 {
+      store_mcp_task(&tasks, make_rec(idx)).await;
+    }
+    let guard = tasks.lock().await;
+    assert_eq!(guard.len(), MAX_LOCAL_MCP_TASKS);
+    for idx in 1..=25u64 {
+      assert!(!guard.contains_key(&format!("mcp_{idx:04}")), "expected oldest task {idx} evicted");
+    }
+    for idx in 26..=525u64 {
+      assert!(guard.contains_key(&format!("mcp_{idx:04}")), "expected recent task {idx} retained");
+    }
   }
 
   #[test]
