@@ -956,7 +956,15 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "new_session": {
             "type": "boolean",
-            "description": "可选，设为 true 时本次调用以独立新会话执行（不拼接该账号历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+            "description": "可选，设为 true 时本次调用以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+          },
+          "raw_prompt": {
+            "type": "boolean",
+            "description": "可选，默认 true：跳过叠号全局笔记/桌面控制/画布系统提示词前缀注入与回复后置动作执行，确保提示词原样送达且不触发宿主机副作用；如需复用笔记/桌面控制能力可显式设为 false。"
+          },
+          "disable_auto_switch": {
+            "type": "boolean",
+            "description": "可选，禁用 Muse 视频额度耗尽时的内部静默换号。显式指定 account_uuid 或 alias 时默认 true；未指定具体账号时默认 false（跟随全局设置）。"
           },
           "wait_timeout_secs": { "type": "number", "description": "可选，同步等待回复的超时秒数（默认 90，范围 5~600）。" }
         },
@@ -984,7 +992,15 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "new_session": {
             "type": "boolean",
-            "description": "可选，设为 true 时本次异步任务以独立新会话执行（不拼接该账号历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+            "description": "可选，设为 true 时本次异步任务以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+          },
+          "raw_prompt": {
+            "type": "boolean",
+            "description": "可选，默认 true：跳过叠号全局笔记/桌面控制/画布系统提示词前缀注入与回复后置动作执行，确保提示词原样送达且不触发宿主机副作用；如需复用笔记/桌面控制能力可显式设为 false。"
+          },
+          "disable_auto_switch": {
+            "type": "boolean",
+            "description": "可选，禁用 Muse 视频额度耗尽时的内部静默换号。显式指定 account_uuid 或 alias 时默认 true；未指定具体账号时默认 false（跟随全局设置）。"
           }
         },
         "required": ["prompt"]
@@ -1449,7 +1465,10 @@ fn media_items_to_mcp_json(
     .map(|m| {
       let local_abs = m.local_path.as_deref().and_then(|lp| {
         let p = cache_dir.as_ref()?.join(lp);
-        p.exists().then(|| p.to_string_lossy().into_owned())
+        std::fs::metadata(&p)
+          .ok()
+          .filter(|meta| meta.is_file() && meta.len() > 0)
+          .map(|_| p.to_string_lossy().into_owned())
       });
       json!({
         "kind": m.kind,
@@ -1461,6 +1480,92 @@ fn media_items_to_mcp_json(
       })
     })
     .collect()
+}
+
+fn classify_mcp_error_kind(
+  provider_id: &str,
+  status: GroupReplyStatus,
+  error: Option<&str>,
+  content: &str,
+  media: &[crate::storage::GroupMediaAttachment],
+) -> Option<&'static str> {
+  if provider_id.eq_ignore_ascii_case("muse")
+    && !media.iter().any(|m| m.kind == "video")
+    && (crate::protocol_muse::detect_muse_video_quota_exhausted(content)
+      || error.is_some_and(crate::protocol_muse::detect_muse_video_quota_exhausted))
+  {
+    return Some("video_quota_exhausted");
+  }
+  match status {
+    GroupReplyStatus::NeedsAuth => return Some("auth_expired"),
+    GroupReplyStatus::Error => {}
+    _ => return None,
+  }
+  let err_low = error.unwrap_or("").trim().to_ascii_lowercase();
+  if err_low.contains("已取消")
+    || err_low.contains("已手动停止")
+    || err_low.contains("cancelled")
+    || err_low.contains("canceled")
+  {
+    return Some("cancelled");
+  }
+  if err_low.contains("视频额度")
+    || err_low.contains("video quota")
+    || err_low.contains("weekly video")
+  {
+    return Some("video_quota_exhausted");
+  }
+  if err_low.contains("401")
+    || err_low.contains("unauthorized")
+    || err_low.contains("cookie")
+    || err_low.contains("登录")
+    || err_low.contains("授权")
+    || err_low.contains("session expired")
+  {
+    return Some("auth_expired");
+  }
+  if err_low.contains("429")
+    || err_low.contains("rate limit")
+    || err_low.contains("too many requests")
+    || err_low.contains("限流")
+    || err_low.contains("频率")
+    || err_low.contains("quota")
+  {
+    return Some("rate_limited");
+  }
+  if err_low.contains("proxy")
+    || err_low.contains("代理")
+    || err_low.contains("502")
+    || err_low.contains("503")
+    || err_low.contains("504")
+    || err_low.contains("bad gateway")
+    || err_low.contains("connection refused")
+    || err_low.contains("connection reset")
+    || err_low.contains("connect error")
+    || err_low.contains("tunnel")
+    || err_low.contains("dns")
+    || err_low.contains("tls")
+    || err_low.contains("ssl")
+    || err_low.contains("broken pipe")
+    || err_low.contains("unexpected eof")
+    || err_low.contains("网络")
+  {
+    return Some("proxy_error");
+  }
+  if err_low.contains("timeout") || err_low.contains("timed out") || err_low.contains("超时") {
+    return Some("timeout");
+  }
+  if err_low.contains("content policy")
+    || err_low.contains("safety")
+    || err_low.contains("nsfw")
+    || err_low.contains("违规")
+    || err_low.contains("敏感")
+    || err_low.contains("拒绝生成")
+    || err_low.contains("无法生成")
+  {
+    return Some("content_refused");
+  }
+  Some("unknown_error")
 }
 
 async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_tasks: usize) {
@@ -1494,6 +1599,26 @@ async fn snapshot_task_result(
       .await
     {
       let done = !is_reply_in_flight(m.status);
+      let actual_uuid = m
+        .sender
+        .as_ref()
+        .map(|s| s.uuid.as_str())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(rec.account_uuid.as_str());
+      let switched_from_uuid = (actual_uuid != rec.account_uuid.as_str())
+        .then_some(rec.account_uuid.as_str());
+      let actual_alias = if switched_from_uuid.is_some() && !m.sender_name.trim().is_empty() {
+        m.sender_name.as_str()
+      } else {
+        rec.account_alias.as_str()
+      };
+      let error_kind = classify_mcp_error_kind(
+        &rec.provider_id,
+        m.status,
+        m.error.as_deref(),
+        &m.content,
+        &m.media,
+      );
       return json!({
         "task_id": rec.task_id,
         "kind": "direct",
@@ -1504,9 +1629,13 @@ async fn snapshot_task_result(
           "account_uuid": rec.account_uuid,
           "alias": rec.account_alias,
         },
+        "actual_account_uuid": actual_uuid,
+        "actual_account_alias": actual_alias,
+        "switched_from_account_uuid": switched_from_uuid,
         "content": m.content,
         "media": media_items_to_mcp_json(app, &m.media),
         "error": m.error,
+        "error_kind": error_kind,
       });
     }
     return json!({
@@ -1519,9 +1648,13 @@ async fn snapshot_task_result(
         "account_uuid": rec.account_uuid,
         "alias": rec.account_alias,
       },
+      "actual_account_uuid": rec.account_uuid,
+      "actual_account_alias": rec.account_alias,
+      "switched_from_account_uuid": Value::Null,
       "content": "",
       "media": [],
       "error": Value::Null,
+      "error_kind": Value::Null,
     });
   }
 
@@ -1533,6 +1666,14 @@ async fn snapshot_task_result(
     let items: Vec<Value> = replies
       .iter()
       .map(|m| {
+        let pid = m.sender.as_ref().map(|s| s.provider_id.as_str()).unwrap_or("");
+        let error_kind = classify_mcp_error_kind(
+          pid,
+          m.status,
+          m.error.as_deref(),
+          &m.content,
+          &m.media,
+        );
         json!({
           "message_id": m.id,
           "sender_name": m.sender_name,
@@ -1542,6 +1683,7 @@ async fn snapshot_task_result(
           "content": m.content,
           "media": media_items_to_mcp_json(app, &m.media),
           "error": m.error,
+          "error_kind": error_kind,
         })
       })
       .collect();
@@ -1789,13 +1931,28 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get("new_session")
         .and_then(|v| v.as_bool())
         .unwrap_or(default_new_session);
+      let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+        || alias_arg.is_some_and(|s| !s.trim().is_empty());
+      let raw_prompt = args
+        .get("raw_prompt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+      let disable_auto_switch = args
+        .get("disable_auto_switch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(explicit_account);
+      let send_options = crate::session_manager::DirectSendOptions {
+        new_session,
+        raw_prompt,
+        disable_auto_switch,
+      };
       let snap_after = Box::pin(mgr.send_direct_message_with_options(
         app,
         &pid,
         &target_uuid,
         prompt,
         attachments,
-        new_session,
+        send_options,
       ))
       .await?;
       let assistant_msg_id = snap_after
@@ -3448,12 +3605,87 @@ mod tests {
         .iter()
         .find(|t| t["name"] == name)
         .unwrap_or_else(|| panic!("missing tool {name}"));
-      assert_eq!(
-        tool["inputSchema"]["properties"]["new_session"]["type"],
-        json!("boolean"),
-        "{name} must expose boolean new_session option"
-      );
+      for prop in ["new_session", "raw_prompt", "disable_auto_switch"] {
+        assert_eq!(
+          tool["inputSchema"]["properties"][prop]["type"],
+          json!("boolean"),
+          "{name} must expose boolean {prop} option"
+        );
+      }
     }
+  }
+
+  #[test]
+  fn classify_mcp_error_kind_handles_quota_proxy_auth_and_normal_replies() {
+    let empty_media: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
+    let video_media = vec![crate::storage::GroupMediaAttachment {
+      kind: "video".to_string(),
+      url: String::new(),
+      mime_type: Some("video/mp4".to_string()),
+      name: Some("out.mp4".to_string()),
+      local_path: Some("abc.mp4".to_string()),
+      text_preview: None,
+      size_bytes: Some(1024),
+      sync_blob_sha256: None,
+    }];
+
+    // Normal done reply -> None
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Done, None, "Here is your image.", &empty_media),
+      None
+    );
+    // Muse weekly video quota exhausted inside Done text reply (no video media) -> video_quota_exhausted
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Done,
+        None,
+        "本周视频生成额度已达上限，请下周再试。",
+        &empty_media
+      ),
+      Some("video_quota_exhausted")
+    );
+    // If video media IS attached, do not false-positive as quota exhausted
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Done,
+        None,
+        "本周视频生成额度已达上限，但本次已生成完成。",
+        &video_media
+      ),
+      None
+    );
+    // NeedsAuth -> auth_expired
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::NeedsAuth, Some("请重新登录"), "", &empty_media),
+      Some("auth_expired")
+    );
+    // Proxy 502 / tunnel -> proxy_error
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("HTTP 502 Bad Gateway via proxy tunnel"), "", &empty_media),
+      Some("proxy_error")
+    );
+    // Rate limit 429 -> rate_limited
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("HTTP 429 Too Many Requests"), "", &empty_media),
+      Some("rate_limited")
+    );
+    // Cancelled -> cancelled
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("已手动停止接力"), "", &empty_media),
+      Some("cancelled")
+    );
+    // Timeout -> timeout
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("request timed out after 60s"), "", &empty_media),
+      Some("timeout")
+    );
+    // Content policy -> content_refused
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("violates content policy"), "", &empty_media),
+      Some("content_refused")
+    );
   }
 
   #[test]

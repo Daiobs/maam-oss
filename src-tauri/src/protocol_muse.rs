@@ -8336,6 +8336,47 @@ pub async fn send_and_stream_reply_with_auto_approve(
   .await
 }
 
+pub async fn send_fresh_session_stream_reply(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let sid = match start_isolated_muse_session_on_conn(&mut conn, "").await {
+    Ok(s) => s,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
+  let res = Box::pin(send_on_connected_muse(
+    &mut conn,
+    proxy_url,
+    cookie_header,
+    Some(&sid),
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+  ))
+  .await;
+  attach_muse_thread_url(res, &sid)
+}
+
 fn side_chat_account_lock(account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
   static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
   let key = account_uuid.trim().to_ascii_lowercase();

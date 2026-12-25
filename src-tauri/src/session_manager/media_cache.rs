@@ -509,6 +509,19 @@ impl SessionManager {
     crate::protocol_client::is_provider_first_party_media_url(provider_id, target_url)
   }
 
+  fn write_media_bytes_atomic(cache_dir: &Path, cache_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part_path = cache_dir.join(format!(".part-{}.tmp", Uuid::new_v4().simple()));
+    if let Err(err) = std::fs::write(&part_path, bytes) {
+      let _ = std::fs::remove_file(&part_path);
+      return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&part_path, cache_path) {
+      let _ = std::fs::remove_file(&part_path);
+      return Err(err);
+    }
+    Ok(())
+  }
+
   pub(super) fn set_media_cache_limits(max_mb: u32, max_files: u32) {
     MEDIA_CACHE_MAX_MB.store(
       crate::storage::normalize_media_cache_max_mb(max_mb),
@@ -665,7 +678,13 @@ impl SessionManager {
         let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
         let cache_path = cache_dir.join(&cache_name);
         let moved = std::fs::rename(&tmp_path, &cache_path).or_else(|_| {
-          std::fs::copy(&tmp_path, &cache_path)?;
+          let part_path = cache_dir.join(format!(".part-{}.tmp", Uuid::new_v4().simple()));
+          let copy_res = std::fs::copy(&tmp_path, &part_path)
+            .and_then(|_| std::fs::rename(&part_path, &cache_path));
+          if copy_res.is_err() {
+            let _ = std::fs::remove_file(&part_path);
+          }
+          copy_res?;
           let _ = std::fs::remove_file(&tmp_path);
           Ok::<_, std::io::Error>(())
         });
@@ -769,7 +788,7 @@ impl SessionManager {
         );
         let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
         let cache_path = cache_dir.join(&cache_name);
-        if std::fs::write(&cache_path, &bytes).is_ok() {
+        if Self::write_media_bytes_atomic(&cache_dir, &cache_path, &bytes).is_ok() {
           wrote_file = true;
           item.local_path = Some(cache_name);
           item.size_bytes = Some(bytes.len() as u64);

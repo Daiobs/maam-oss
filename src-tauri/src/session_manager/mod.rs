@@ -1115,6 +1115,13 @@ struct RemoteToolExecResult {
   outbound_file_size_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectSendOptions {
+  pub new_session: bool,
+  pub raw_prompt: bool,
+  pub disable_auto_switch: bool,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -1546,6 +1553,47 @@ impl SessionManager {
       pick_decision: &pick_muse_auto_approve_decision,
     };
     let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  async fn send_muse_fresh_session_with_tracking(
+    &self,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::send_fresh_session_stream_reply(
       proxy_url,
       cookie_header,
       prompt,

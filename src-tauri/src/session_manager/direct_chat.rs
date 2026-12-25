@@ -1847,7 +1847,7 @@ impl SessionManager {
         raw_uuid,
         raw_content,
         attachments,
-        false,
+        DirectSendOptions::default(),
       )
       .await
   }
@@ -1859,8 +1859,10 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
-    new_session: bool,
+    options: DirectSendOptions,
   ) -> Result<ManagerSnapshot, String> {
+    let new_session = options.new_session;
+    let raw_prompt = options.raw_prompt;
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
       && !provider_id.is_hark()
@@ -2132,40 +2134,17 @@ impl SessionManager {
       } else {
         None
       };
-      let recent_user_texts: Vec<&str> = locked.store.cue_direct_chats[pos]
-        .messages
-        .iter()
-        .rev()
-        .filter(|m| m.role == "user")
-        .take(2)
-        .map(|m| m.content.as_str())
-        .collect();
-      if Self::should_inject_studio_workflow_prompt(&content, &recent_user_texts) {
-        let wf_prefix = Self::build_studio_workflow_prompt();
-        let base_user = ctx_prompt.take().unwrap_or_else(|| {
-          if content.is_empty() && !atts.is_empty() {
-            "请查看并处理我上传的附件。".to_string()
-          } else {
-            content.clone()
-          }
-        });
-        ctx_prompt = Some(format!("{wf_prefix}\n\n{base_user}"));
-      }
-      if locked.store.settings.ai_note_access_enabled {
-        let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
-        let base_user = ctx_prompt.take().unwrap_or_else(|| {
-          if content.is_empty() && !atts.is_empty() {
-            "请查看并处理我上传的附件。".to_string()
-          } else {
-            content.clone()
-          }
-        });
-        ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
-      }
-      if !key.provider_id.is_external() {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
-          let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
-          crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+      if !raw_prompt {
+        let recent_user_texts: Vec<&str> = locked.store.cue_direct_chats[pos]
+          .messages
+          .iter()
+          .rev()
+          .filter(|m| m.role == "user")
+          .take(2)
+          .map(|m| m.content.as_str())
+          .collect();
+        if Self::should_inject_studio_workflow_prompt(&content, &recent_user_texts) {
+          let wf_prefix = Self::build_studio_workflow_prompt();
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
             if content.is_empty() && !atts.is_empty() {
               "请查看并处理我上传的附件。".to_string()
@@ -2173,19 +2152,44 @@ impl SessionManager {
               content.clone()
             }
           });
-          ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
+          ctx_prompt = Some(format!("{wf_prefix}\n\n{base_user}"));
         }
-      }
-      #[cfg(desktop)]
-      if let Some(ref attach_note) = cached_attach_note {
-        let base_user = ctx_prompt.take().unwrap_or_else(|| {
-          if content.is_empty() && !atts.is_empty() {
-            "请查看并处理我上传的附件。".to_string()
-          } else {
-            content.clone()
+        if locked.store.settings.ai_note_access_enabled {
+          let note_prefix = note_agent::build_note_index_prompt(&locked.store.notes);
+          let base_user = ctx_prompt.take().unwrap_or_else(|| {
+            if content.is_empty() && !atts.is_empty() {
+              "请查看并处理我上传的附件。".to_string()
+            } else {
+              content.clone()
+            }
+          });
+          ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
+        }
+        if !key.provider_id.is_external() {
+          if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
+            let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
+            crate::desktop_tools::reset_chat_desktop_session(&chat_key);
+            let base_user = ctx_prompt.take().unwrap_or_else(|| {
+              if content.is_empty() && !atts.is_empty() {
+                "请查看并处理我上传的附件。".to_string()
+              } else {
+                content.clone()
+              }
+            });
+            ctx_prompt = Some(format!("{cu_prefix}\n\n{base_user}"));
           }
-        });
-        ctx_prompt = Some(format!("{base_user}\n\n{attach_note}"));
+        }
+        #[cfg(desktop)]
+        if let Some(ref attach_note) = cached_attach_note {
+          let base_user = ctx_prompt.take().unwrap_or_else(|| {
+            if content.is_empty() && !atts.is_empty() {
+              "请查看并处理我上传的附件。".to_string()
+            } else {
+              content.clone()
+            }
+          });
+          ctx_prompt = Some(format!("{base_user}\n\n{attach_note}"));
+        }
       }
       let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
@@ -2268,7 +2272,7 @@ impl SessionManager {
         Some(user_msg_id),
         assistant_msg_id,
         true,
-        new_session,
+        options,
       );
     }
 
@@ -2756,7 +2760,7 @@ impl SessionManager {
       user_msg_id,
       assistant_msg_id,
       allow_read_followup,
-      false,
+      DirectSendOptions::default(),
     );
   }
 
@@ -2777,8 +2781,9 @@ impl SessionManager {
     user_msg_id: Option<String>,
     assistant_msg_id: String,
     allow_read_followup: bool,
-    ephemeral_session: bool,
+    options: DirectSendOptions,
   ) {
+    let ephemeral_session = options.new_session;
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
       if let Ok(mut map) = self.direct_inflight_cancels.lock() {
@@ -3277,19 +3282,21 @@ impl SessionManager {
                 true,
               )
               .await;
-            mgr
-              .handle_direct_reply_note_actions(
-                &app_handle,
-                &key,
-                &proxy_url,
-                &timezone,
-                &Some(ext),
-                &orig_content,
-                &assistant_msg_id,
-                &final_reply_copy,
-                allow_read_followup,
-              )
-              .await;
+            if !options.raw_prompt {
+              mgr
+                .handle_direct_reply_note_actions(
+                  &app_handle,
+                  &key,
+                  &proxy_url,
+                  &timezone,
+                  &Some(ext),
+                  &orig_content,
+                  &assistant_msg_id,
+                  &final_reply_copy,
+                  allow_read_followup,
+                )
+                .await;
+            }
           }
           Err(err_msg) => {
             mgr
@@ -3456,17 +3463,31 @@ impl SessionManager {
             .await
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
-            let mut muse_res = mgr
-              .send_muse_protocol_with_tracking(
-                &key,
-                proxy_url.as_ref(),
-                &cookie_header,
-                prompt_to_send,
-                &attachments,
-                Some(prog_tx.clone()),
-                None,
-              )
-              .await;
+            let mut muse_res = if ephemeral_session {
+              mgr
+                .send_muse_fresh_session_with_tracking(
+                  &key,
+                  proxy_url.as_ref(),
+                  &cookie_header,
+                  prompt_to_send,
+                  &attachments,
+                  Some(prog_tx.clone()),
+                  None,
+                )
+                .await
+            } else {
+              mgr
+                .send_muse_protocol_with_tracking(
+                  &key,
+                  proxy_url.as_ref(),
+                  &cookie_header,
+                  prompt_to_send,
+                  &attachments,
+                  Some(prog_tx.clone()),
+                  None,
+                )
+                .await
+            };
             let (auto_sw_enabled, max_switches) = mgr.muse_video_switch_config().await;
             let mut tried_uuids: HashSet<String> = HashSet::from([key.uuid.clone()]);
             let mut switch_count = 0u8;
@@ -3497,7 +3518,7 @@ impl SessionManager {
                 break resolved_muse;
               }
               mgr.mark_muse_video_quota_cooldown(&app_handle, &effective_key.uuid).await;
-              if !auto_sw_enabled || switch_count >= max_switches {
+              if options.disable_auto_switch || !auto_sw_enabled || switch_count >= max_switches {
                 break resolved_muse;
               }
               let Some((next_key, next_alias)) = mgr
@@ -3533,17 +3554,31 @@ impl SessionManager {
               effective_cookie_header = next_cookie;
               switched_from_alias = Some(orig_alias.clone());
               switched_to_alias = Some(next_alias);
-              muse_res = mgr
-                .send_muse_protocol_with_tracking(
-                  &effective_key,
-                  effective_proxy_url.as_ref(),
-                  &effective_cookie_header,
-                  prompt_to_send,
-                  &attachments,
-                  Some(prog_tx.clone()),
-                  None,
-                )
-                .await;
+              muse_res = if ephemeral_session {
+                mgr
+                  .send_muse_fresh_session_with_tracking(
+                    &effective_key,
+                    effective_proxy_url.as_ref(),
+                    &effective_cookie_header,
+                    prompt_to_send,
+                    &attachments,
+                    Some(prog_tx.clone()),
+                    None,
+                  )
+                  .await
+              } else {
+                mgr
+                  .send_muse_protocol_with_tracking(
+                    &effective_key,
+                    effective_proxy_url.as_ref(),
+                    &effective_cookie_header,
+                    prompt_to_send,
+                    &attachments,
+                    Some(prog_tx.clone()),
+                    None,
+                  )
+                  .await
+              };
             }
           } else if key.provider_id.is_xiaodou() {
             let clear_ctx = {
@@ -3688,8 +3723,12 @@ impl SessionManager {
               &effective_cookie_header,
             )
             .await;
-          reply.text = if let (Some(from_a), Some(to_a)) = (&switched_from_alias, &switched_to_alias) {
-            format!("[已从 {from_a} 自动切换至 {to_a}]\n\n{clean_text}")
+          reply.text = if !options.raw_prompt {
+            if let (Some(from_a), Some(to_a)) = (&switched_from_alias, &switched_to_alias) {
+              format!("[已从 {from_a} 自动切换至 {to_a}]\n\n{clean_text}")
+            } else {
+              clean_text
+            }
           } else {
             clean_text
           };
@@ -3766,6 +3805,30 @@ impl SessionManager {
               }
             }
           }
+          if switched_to_alias.is_some() && effective_key != key {
+            let mut locked = mgr.inner.lock().await;
+            if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+              c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+                && c.account_uuid == key.uuid
+            }) {
+              let target_msg = chat
+                .messages
+                .iter_mut()
+                .find(|m| m.id == assistant_msg_id)
+                .or_else(|| {
+                  chat
+                    .archived_topics
+                    .iter_mut()
+                    .find_map(|t| t.messages.iter_mut().find(|m| m.id == assistant_msg_id))
+                });
+              if let Some(m) = target_msg {
+                m.sender = Some(effective_key.clone());
+                if let Some(ref to_alias) = switched_to_alias {
+                  m.sender_name = to_alias.clone();
+                }
+              }
+            }
+          }
           let final_reply_copy = reply.text.clone();
           mgr
             .update_direct_reply(
@@ -3786,8 +3849,8 @@ impl SessionManager {
               true,
             )
             .await;
-          let has_desktop_actions =
-            !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
+          let has_desktop_actions = !options.raw_prompt
+            && !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty();
           if let Some(dmeta) = dot_followup_meta {
             if !has_desktop_actions {
               mgr.spawn_direct_dot_followup_watcher(
@@ -3803,30 +3866,32 @@ impl SessionManager {
               );
             }
           }
-          mgr
-            .handle_direct_reply_note_actions(
-              &app_handle,
-              &key,
-              &proxy_url,
-              &timezone,
-              &None,
-              &orig_content,
-              &assistant_msg_id,
-              &final_reply_copy,
-              allow_read_followup && !has_desktop_actions,
-            )
-            .await;
-          mgr
-            .handle_direct_reply_desktop_actions(
-              &app_handle,
-              &key,
-              &proxy_url,
-              &timezone,
-              &orig_content,
-              &assistant_msg_id,
-              &final_reply_copy,
-            )
-            .await;
+          if !options.raw_prompt {
+            mgr
+              .handle_direct_reply_note_actions(
+                &app_handle,
+                &key,
+                &proxy_url,
+                &timezone,
+                &None,
+                &orig_content,
+                &assistant_msg_id,
+                &final_reply_copy,
+                allow_read_followup && !has_desktop_actions,
+              )
+              .await;
+            mgr
+              .handle_direct_reply_desktop_actions(
+                &app_handle,
+                &key,
+                &proxy_url,
+                &timezone,
+                &orig_content,
+                &assistant_msg_id,
+                &final_reply_copy,
+              )
+              .await;
+          }
           let mgr_q = Arc::clone(&mgr);
           let app_q = app_handle.clone();
           let key_q = effective_key.clone();
