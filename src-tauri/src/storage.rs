@@ -244,6 +244,13 @@ pub const MAX_PROTOCOL_PROBE_CONCURRENCY: u8 = 32;
 pub const DEFAULT_LOCAL_MCP_MAX_TASKS: u16 = 500;
 pub const MIN_LOCAL_MCP_MAX_TASKS: u16 = 100;
 pub const MAX_LOCAL_MCP_MAX_TASKS: u16 = 5000;
+pub const DEFAULT_POOL_FAILOVER_THRESHOLD: u8 = 3;
+pub const MIN_POOL_FAILOVER_THRESHOLD: u8 = 2;
+pub const MAX_POOL_FAILOVER_THRESHOLD: u8 = 10;
+pub const DEFAULT_POOL_FAILOVER_COOLDOWN_MINS: u16 = 10;
+pub const MIN_POOL_FAILOVER_COOLDOWN_MINS: u16 = 1;
+pub const MAX_POOL_FAILOVER_COOLDOWN_MINS: u16 = 60;
+pub const DEFAULT_POOL_FAILOVER_RECOVERY_MODE: &str = "return_to_preferred";
 
 pub fn normalize_max_warm_desktop_views(raw: u8) -> u8 {
   raw.clamp(MIN_WARM_DESKTOP_VIEWS, MAX_WARM_DESKTOP_VIEWS_LIMIT)
@@ -269,6 +276,21 @@ pub fn normalize_local_mcp_max_tasks(raw: u16) -> u16 {
   raw.clamp(MIN_LOCAL_MCP_MAX_TASKS, MAX_LOCAL_MCP_MAX_TASKS)
 }
 
+pub fn normalize_pool_failover_threshold(raw: u8) -> u8 {
+  raw.clamp(MIN_POOL_FAILOVER_THRESHOLD, MAX_POOL_FAILOVER_THRESHOLD)
+}
+
+pub fn normalize_pool_failover_cooldown_mins(raw: u16) -> u16 {
+  raw.clamp(MIN_POOL_FAILOVER_COOLDOWN_MINS, MAX_POOL_FAILOVER_COOLDOWN_MINS)
+}
+
+pub fn normalize_pool_failover_recovery_mode(raw: &str) -> String {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "sticky_on_takeover" => "sticky_on_takeover".to_string(),
+    _ => DEFAULT_POOL_FAILOVER_RECOVERY_MODE.to_string(),
+  }
+}
+
 fn default_max_warm_desktop_views() -> u8 {
   DEFAULT_WARM_DESKTOP_VIEWS
 }
@@ -291,6 +313,18 @@ fn default_protocol_probe_concurrency() -> u8 {
 
 fn default_local_mcp_max_tasks() -> u16 {
   DEFAULT_LOCAL_MCP_MAX_TASKS
+}
+
+fn default_pool_failover_threshold() -> u8 {
+  DEFAULT_POOL_FAILOVER_THRESHOLD
+}
+
+fn default_pool_failover_cooldown_mins() -> u16 {
+  DEFAULT_POOL_FAILOVER_COOLDOWN_MINS
+}
+
+fn default_pool_failover_recovery_mode() -> String {
+  DEFAULT_POOL_FAILOVER_RECOVERY_MODE.to_string()
 }
 
 pub fn normalize_ui_zoom_percent(raw: u16) -> u16 {
@@ -858,6 +892,14 @@ pub struct AppSettings {
   #[serde(default = "default_true")]
   pub startup_refresh_lightweight_muse: bool,
   #[serde(default = "default_true")]
+  pub pool_auto_failover_enabled: bool,
+  #[serde(default = "default_pool_failover_threshold")]
+  pub pool_failover_threshold: u8,
+  #[serde(default = "default_pool_failover_cooldown_mins")]
+  pub pool_failover_cooldown_mins: u16,
+  #[serde(default = "default_pool_failover_recovery_mode")]
+  pub pool_failover_recovery_mode: String,
+  #[serde(default = "default_true")]
   pub enable_protocol_transport: bool,
   #[serde(default = "default_true")]
   pub reply_notification_enabled: bool,
@@ -933,6 +975,10 @@ impl Default for AppSettings {
       media_cache_max_files: default_media_cache_max_files(),
       protocol_probe_concurrency: default_protocol_probe_concurrency(),
       startup_refresh_lightweight_muse: true,
+      pool_auto_failover_enabled: true,
+      pool_failover_threshold: default_pool_failover_threshold(),
+      pool_failover_cooldown_mins: default_pool_failover_cooldown_mins(),
+      pool_failover_recovery_mode: default_pool_failover_recovery_mode(),
       enable_protocol_transport: true,
       reply_notification_enabled: true,
       reply_sound_enabled: true,
@@ -2576,6 +2622,36 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.startup_refresh_lightweight_muse = startup_ref;
+    }
+    if let Some(pool_fo) = settings_obj
+      .get("poolAutoFailoverEnabled")
+      .or_else(|| settings_obj.get("pool_auto_failover_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.pool_auto_failover_enabled = pool_fo;
+    }
+    if let Some(pool_th) = settings_obj
+      .get("poolFailoverThreshold")
+      .or_else(|| settings_obj.get("pool_failover_threshold"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.pool_failover_threshold =
+        normalize_pool_failover_threshold(pool_th.min(u8::MAX as u64) as u8);
+    }
+    if let Some(pool_cd) = settings_obj
+      .get("poolFailoverCooldownMins")
+      .or_else(|| settings_obj.get("pool_failover_cooldown_mins"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.pool_failover_cooldown_mins =
+        normalize_pool_failover_cooldown_mins(pool_cd.min(u16::MAX as u64) as u16);
+    }
+    if let Some(pool_rec) = settings_obj
+      .get("poolFailoverRecoveryMode")
+      .or_else(|| settings_obj.get("pool_failover_recovery_mode"))
+      .and_then(|v| v.as_str())
+    {
+      settings.pool_failover_recovery_mode = normalize_pool_failover_recovery_mode(pool_rec);
     }
     if let Some(proto) = settings_obj
       .get("enableProtocolTransport")
@@ -4880,8 +4956,10 @@ mod tests {
   fn migrate_scale_and_mcp_runtime_settings_defaults_and_clamping() {
     use super::{
       DEFAULT_LOCAL_MCP_MAX_TASKS, DEFAULT_MEDIA_CACHE_MAX_FILES, DEFAULT_MEDIA_CACHE_MAX_MB,
-      DEFAULT_PROTOCOL_PROBE_CONCURRENCY, MAX_LOCAL_MCP_MAX_TASKS, MAX_MEDIA_CACHE_MAX_MB,
-      MAX_PROTOCOL_PROBE_CONCURRENCY, MIN_MEDIA_CACHE_MAX_FILES,
+      DEFAULT_POOL_FAILOVER_COOLDOWN_MINS, DEFAULT_POOL_FAILOVER_RECOVERY_MODE,
+      DEFAULT_POOL_FAILOVER_THRESHOLD, DEFAULT_PROTOCOL_PROBE_CONCURRENCY,
+      MAX_LOCAL_MCP_MAX_TASKS, MAX_MEDIA_CACHE_MAX_MB, MAX_POOL_FAILOVER_COOLDOWN_MINS,
+      MAX_POOL_FAILOVER_THRESHOLD, MAX_PROTOCOL_PROBE_CONCURRENCY, MIN_MEDIA_CACHE_MAX_FILES,
     };
     // 1. Legacy payload without new keys uses safe defaults
     let legacy = serde_json::json!({
@@ -4895,6 +4973,16 @@ mod tests {
     assert_eq!(legacy_store.settings.media_cache_max_files, DEFAULT_MEDIA_CACHE_MAX_FILES);
     assert_eq!(legacy_store.settings.protocol_probe_concurrency, DEFAULT_PROTOCOL_PROBE_CONCURRENCY);
     assert!(legacy_store.settings.startup_refresh_lightweight_muse);
+    assert!(legacy_store.settings.pool_auto_failover_enabled);
+    assert_eq!(legacy_store.settings.pool_failover_threshold, DEFAULT_POOL_FAILOVER_THRESHOLD);
+    assert_eq!(
+      legacy_store.settings.pool_failover_cooldown_mins,
+      DEFAULT_POOL_FAILOVER_COOLDOWN_MINS
+    );
+    assert_eq!(
+      legacy_store.settings.pool_failover_recovery_mode,
+      DEFAULT_POOL_FAILOVER_RECOVERY_MODE
+    );
     assert_eq!(legacy_store.settings.local_mcp.max_tasks, DEFAULT_LOCAL_MCP_MAX_TASKS);
     assert!(!legacy_store.settings.local_mcp.default_new_session);
 
@@ -4906,6 +4994,10 @@ mod tests {
         "mediaCacheMaxFiles": 10,
         "protocolProbeConcurrency": 99,
         "startupRefreshLightweightMuse": false,
+        "poolAutoFailoverEnabled": false,
+        "poolFailoverThreshold": 99,
+        "poolFailoverCooldownMins": 999,
+        "poolFailoverRecoveryMode": "sticky_on_takeover",
         "localMcp": {
           "enabled": true,
           "port": 19732,
@@ -4919,6 +5011,13 @@ mod tests {
     assert_eq!(custom_store.settings.media_cache_max_files, MIN_MEDIA_CACHE_MAX_FILES);
     assert_eq!(custom_store.settings.protocol_probe_concurrency, MAX_PROTOCOL_PROBE_CONCURRENCY);
     assert!(!custom_store.settings.startup_refresh_lightweight_muse);
+    assert!(!custom_store.settings.pool_auto_failover_enabled);
+    assert_eq!(custom_store.settings.pool_failover_threshold, MAX_POOL_FAILOVER_THRESHOLD);
+    assert_eq!(
+      custom_store.settings.pool_failover_cooldown_mins,
+      MAX_POOL_FAILOVER_COOLDOWN_MINS
+    );
+    assert_eq!(custom_store.settings.pool_failover_recovery_mode, "sticky_on_takeover");
     assert_eq!(custom_store.settings.local_mcp.max_tasks, MAX_LOCAL_MCP_MAX_TASKS);
     assert!(custom_store.settings.local_mcp.default_new_session);
   }

@@ -653,11 +653,19 @@ impl SessionManager {
           }
         }
       }
+      let failover_suffix = clean_pool_id
+        .zip(account_uuid.map(str::trim).filter(|s| !s.is_empty()))
+        .and_then(|(pid, uid)| crate::proxy_failover::get_account_runtime_state(pid, uid))
+        .filter(|rt| rt.failover_active)
+        .and_then(|rt| rt.active_node_name)
+        .map(|active_name| format!(" · 当前运行态由「{active_name}」自动接管"))
+        .unwrap_or_default();
       let route_tag = format!(
-        "池「{}」· {} ({})",
+        "池「{}」· {} ({}){}",
         pool_name,
         node_name,
-        if pinned { "固定" } else { "自动" }
+        if pinned { "固定" } else { "自动" },
+        failover_suffix
       );
       let proxy_str = candidate_url.to_string();
       let mut result = platform::test_account_proxy(&entry_url, &proxy_str).await?;
@@ -1445,6 +1453,40 @@ impl SessionManager {
     };
 
     let _ = self.sync_singbox_runtime(app).await;
+    crate::proxy_failover::remove_pool(pool_id);
+    Ok(snap)
+  }
+
+  pub async fn reset_proxy_pool_failover(
+    &self,
+    app: &AppHandle,
+    pool_id: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_pid = pool_id.map(str::trim).filter(|s| !s.is_empty());
+    let cleared = crate::proxy_failover::reset_pool_cooldowns(clean_pid);
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let evict_urls: Vec<Option<Url>> = locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| match clean_pid {
+          Some(pid) => a.proxy_pool_id.as_deref() == Some(pid),
+          None => a.proxy_pool_id.is_some(),
+        })
+        .map(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
+        .collect();
+      for u in &evict_urls {
+        crate::protocol_client::evict_protocol_http_client(u.as_ref());
+      }
+      locked.notice = Some(if cleared > 0 {
+        "已重置代理池故障冷却状态，账号将按首选节点重新路由".to_string()
+      } else {
+        "当前没有处于冷却或自动接管状态的代理池节点".to_string()
+      });
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
     Ok(snap)
   }
 
@@ -1779,12 +1821,19 @@ impl SessionManager {
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
         if let Some(pool) = pools.iter().find(|p| p.id == pid) {
           let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
-          if let Some(node_id) = acc
-            .proxy_pool_node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-          {
+          let active_takeover_id =
+            crate::proxy_failover::get_account_active_node_id(&pool.id, &acc.uuid)
+              .filter(|(_, failover_active)| *failover_active)
+              .map(|(node_id, _)| node_id);
+          let effective_node_id = active_takeover_id.as_deref().or_else(|| {
+            acc
+              .proxy_pool_node_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|id| !id.is_empty())
+          });
+          let is_takeover = active_takeover_id.is_some();
+          if let Some(node_id) = effective_node_id {
             let (matched_name, proxy_key) = if let Some(manual_raw) = node_id.strip_prefix("manual:") {
               if let Some(sb_manual) = sb_nodes.iter().find(|n| n.node_id == node_id) {
                 (Some(sb_manual.name.clone()), Some(sb_manual.url.to_string()))
@@ -1822,7 +1871,14 @@ impl SessionManager {
               ok,
               latency_ms,
               message,
-              route_label: matched_name.map(|name| format!("{} · {} (固定)", pool.name, name)),
+              route_label: matched_name.map(|name| {
+                format!(
+                  "{} · {} ({})",
+                  pool.name,
+                  name,
+                  if is_takeover { "自动接管" } else { "固定" }
+                )
+              }),
             });
             continue;
           }
@@ -3137,6 +3193,7 @@ impl SessionManager {
     }
     self.invalidate_windows_protocol_cookie_cache(&key);
     Self::clear_translate_thread_cache_for_account(&provider_id, &uuid);
+    crate::proxy_failover::remove_account(&uuid);
 
     let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
       let mut locked = self.inner.lock().await;

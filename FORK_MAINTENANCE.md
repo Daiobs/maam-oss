@@ -30,6 +30,7 @@
      - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `lightweight_chat` / `video_quota_cooldown_until_ms`，支持 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `exclude_video_cooldown` 过滤（`diehao_ask_account` / `diehao_start_task` 自动选号同样支持上述筛选）；新增只读工具 `diehao_list_proxy_pools`。
      - 可配置媒体缓存上限（`mediaCacheMaxMb` 默认 `4096`，范围 `512–32768`；`mediaCacheMaxFiles` 默认 `2000`，范围 `400–10000`）、后台协议探活并发数（`protocolProbeConcurrency` 默认 `12`，范围 `1–32`）与冷启动并发刷新轻量 Muse / Hark 开关（`startupRefreshLightweightMuse` 默认开启）。
      - 本地 MCP 支持配置异步任务缓存上限（`maxTasks` 默认 `500`，范围 `100–5000`）与独立新会话模式（`defaultNewSession` 默认关闭，同时在 `diehao_ask_account` / `diehao_start_task` 支持按次传 `new_session: boolean` 并接通 Muse 远端 `origin="fresh"` 独立会话）；默认启用 `raw_prompt: true`（跳过全局提示词注入与后置动作副作用）与显式指派账号不静默换号（`disable_auto_switch`），`diehao_get_task` / `diehao_get_tasks` 透传 `actual_account_uuid`、`switched_from_account_uuid` 与结构化 `error_kind`，媒体缓存落盘全面原子化。
+     - 静态代理池故障自愈（`src-tauri/src/proxy_failover.rs`）：平时严格粘性走账号首选节点（`proxyPoolNodeId`），具备 1.5s 并发波次防抖与可配置连续失败阈值/冷却时长/回切策略（`poolAutoFailoverEnabled` / `poolFailoverThreshold` / `poolFailoverCooldownMins` / `poolFailoverRecoveryMode`），单节点持续故障时在同池内按实时最小负载分散自动接管（WebView / 协议 HTTP / WebSocket 三通道同步生效、全池故障仍 `502` 不直连），UI 与 MCP 均仅暴露严格脱敏运行态且支持一键重置冷却。
 
 ---
 

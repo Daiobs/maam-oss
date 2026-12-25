@@ -3460,6 +3460,10 @@ impl SessionManager {
     media_cache_max_files: Option<u32>,
     protocol_probe_concurrency: Option<u8>,
     startup_refresh_lightweight_muse: Option<bool>,
+    pool_auto_failover_enabled: Option<bool>,
+    pool_failover_threshold: Option<u8>,
+    pool_failover_cooldown_mins: Option<u16>,
+    pool_failover_recovery_mode: Option<String>,
     enable_protocol_transport: Option<bool>,
     ui_zoom_percent: Option<u16>,
     reply_notification_enabled: Option<bool>,
@@ -3579,6 +3583,30 @@ impl SessionManager {
         });
       let next_startup_refresh_lw =
         startup_refresh_lightweight_muse.unwrap_or(previous.startup_refresh_lightweight_muse);
+      let next_pool_failover_enabled =
+        pool_auto_failover_enabled.unwrap_or(previous.pool_auto_failover_enabled);
+      let next_pool_failover_threshold = pool_failover_threshold
+        .map(crate::storage::normalize_pool_failover_threshold)
+        .unwrap_or_else(|| {
+          crate::storage::normalize_pool_failover_threshold(previous.pool_failover_threshold)
+        });
+      let next_pool_failover_cooldown_mins = pool_failover_cooldown_mins
+        .map(crate::storage::normalize_pool_failover_cooldown_mins)
+        .unwrap_or_else(|| {
+          crate::storage::normalize_pool_failover_cooldown_mins(
+            previous.pool_failover_cooldown_mins,
+          )
+        });
+      let next_pool_failover_recovery_mode = pool_failover_recovery_mode
+        .as_deref()
+        .map(crate::storage::normalize_pool_failover_recovery_mode)
+        .unwrap_or_else(|| {
+          crate::storage::normalize_pool_failover_recovery_mode(
+            &previous.pool_failover_recovery_mode,
+          )
+        });
+      let pool_failover_toggled =
+        next_pool_failover_enabled != previous.pool_auto_failover_enabled;
       let next_protocol = enable_protocol_transport.unwrap_or(previous.enable_protocol_transport);
       let next_ui_zoom = ui_zoom_percent
         .map(normalize_ui_zoom_percent)
@@ -3669,6 +3697,10 @@ impl SessionManager {
       locked.store.settings.media_cache_max_files = next_media_cache_max_files;
       locked.store.settings.protocol_probe_concurrency = next_probe_concurrency;
       locked.store.settings.startup_refresh_lightweight_muse = next_startup_refresh_lw;
+      locked.store.settings.pool_auto_failover_enabled = next_pool_failover_enabled;
+      locked.store.settings.pool_failover_threshold = next_pool_failover_threshold;
+      locked.store.settings.pool_failover_cooldown_mins = next_pool_failover_cooldown_mins;
+      locked.store.settings.pool_failover_recovery_mode = next_pool_failover_recovery_mode;
       locked.store.settings.enable_protocol_transport = next_protocol;
       locked.store.settings.ui_zoom_percent = next_ui_zoom;
       locked.store.settings.reply_notification_enabled = next_reply_notif;
@@ -3689,6 +3721,18 @@ impl SessionManager {
       #[cfg(desktop)]
       {
         *self.download_directory.write().unwrap() = locked.store.settings.download_directory.clone();
+      }
+      crate::proxy_failover::set_policy_from_settings(&locked.store.settings);
+      if pool_failover_toggled {
+        let pool_ids: Vec<String> = locked
+          .store
+          .proxy_pools
+          .iter()
+          .map(|p| p.id.clone())
+          .collect();
+        for pid in &pool_ids {
+          Self::sync_bound_pool_routes(&locked.store, pid);
+        }
       }
       self.mark_store_dirty();
       #[cfg(desktop)]

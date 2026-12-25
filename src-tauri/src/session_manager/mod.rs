@@ -150,6 +150,8 @@ pub struct ManagerSnapshot {
   pub external_agents: Vec<ExternalAgentRecord>,
   pub cue_direct_chats: Vec<CueDirectChatRecord>,
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub pool_failover_states: Vec<crate::proxy_failover::AccountFailoverRuntimeState>,
   pub account_errors: Vec<AccountPageError>,
   pub cue_browser_waiting_uuid: Option<String>,
   pub hark_browser_waiting_uuid: Option<String>,
@@ -1224,6 +1226,28 @@ impl SessionManager {
       loaded.store.settings.media_cache_max_mb,
       loaded.store.settings.media_cache_max_files,
     );
+    crate::proxy_failover::set_policy_from_settings(&loaded.store.settings);
+    for pool in &loaded.store.proxy_pools {
+      if !pool.dynamic_rotating {
+        let bindings: Vec<(String, Option<String>)> = loaded
+          .store
+          .accounts
+          .iter()
+          .filter(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
+          .map(|a| (a.uuid.clone(), a.proxy_pool_node_id.clone()))
+          .collect();
+        let node_refs: Vec<crate::proxy_failover::PoolNodeRef> = pool
+          .subscription_nodes
+          .iter()
+          .filter(|n| n.enabled)
+          .map(|n| crate::proxy_failover::PoolNodeRef {
+            node_id: n.id.clone(),
+            node_name: n.name.clone(),
+          })
+          .collect();
+        crate::proxy_failover::sync_pool_account_bindings(&pool.id, &bindings, &node_refs);
+      }
+    }
     crate::observability::log_event(
       "INFO",
       "app",
@@ -2789,6 +2813,7 @@ impl SessionManager {
       external_agents: locked.store.external_agents.clone(),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
+      pool_failover_states: crate::proxy_failover::snapshot_active_failovers(),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
@@ -2880,16 +2905,21 @@ impl SessionManager {
       let proxy_url = n.url;
       candidates.push((n.node_id, n.name, proxy_url));
     }
-    if let Some(preferred) = preferred_node_id
+    let clean_pref = preferred_node_id
       .map(str::trim)
-      .filter(|id| !id.is_empty())
-    {
-      candidates.retain(|(id, _, _)| id == preferred);
+      .filter(|id| !id.is_empty());
+    if let Some(preferred) = clean_pref {
+      let pref_exists = candidates.iter().any(|(id, _, _)| id == preferred);
+      if !pref_exists {
+        return Ok(None);
+      }
+      if pool.dynamic_rotating || !crate::proxy_failover::is_enabled() {
+        candidates.retain(|(id, _, _)| id == preferred);
+      }
     }
     if candidates.is_empty() {
       return Ok(None);
     }
-    let clean_pref = preferred_node_id.map(str::trim).filter(|s| !s.is_empty());
     let (active_idx, pinned) = match clean_pref.and_then(|pref| {
       candidates.iter().position(|(id, _, _)| id == pref)
     }) {
@@ -2937,13 +2967,24 @@ impl SessionManager {
           false,
         )?
       {
-        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
-        let preferred_idx = if pinned { Some(active_idx) } else { None };
-        let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+        let pool_candidates: Vec<crate::proxy_bridge::PoolProxyCandidate> = candidates
+          .into_iter()
+          .map(|(node_id, node_name, url)| crate::proxy_bridge::PoolProxyCandidate {
+            node_id,
+            node_name,
+            url,
+          })
+          .collect();
+        let pref_node_id = if pinned {
+          pool_candidates.get(active_idx).map(|c| c.node_id.clone())
+        } else {
+          None
+        };
+        let local_url = crate::proxy_bridge::resolve_pool_http_proxy_with_nodes(
           scope_id,
           pool_id,
-          urls,
-          preferred_idx,
+          pool_candidates,
+          pref_node_id,
           dynamic_rotating,
         )?;
         return Ok(Some(local_url));
@@ -2981,13 +3022,24 @@ impl SessionManager {
           false,
         )?
       {
-        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
-        let preferred_idx = if pinned { Some(active_idx) } else { None };
-        let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+        let pool_candidates: Vec<crate::proxy_bridge::PoolProxyCandidate> = candidates
+          .into_iter()
+          .map(|(node_id, node_name, url)| crate::proxy_bridge::PoolProxyCandidate {
+            node_id,
+            node_name,
+            url,
+          })
+          .collect();
+        let pref_node_id = if pinned {
+          pool_candidates.get(active_idx).map(|c| c.node_id.clone())
+        } else {
+          None
+        };
+        let local_url = crate::proxy_bridge::resolve_pool_http_proxy_with_nodes(
           &account.uuid,
           pool_id,
-          urls,
-          preferred_idx,
+          pool_candidates,
+          pref_node_id,
           dynamic_rotating,
         )?;
         return Ok(Some(local_url));
@@ -3062,8 +3114,35 @@ impl SessionManager {
         }
       }
       parsed.extend(crate::singbox_sidecar::get_pool_local_proxies(&pool.id));
-      if !has_template && !parsed.is_empty() {
+      if pool.dynamic_rotating && !has_template && !parsed.is_empty() {
         crate::proxy_bridge::sync_pool_routes(&pool.id, &parsed, pool.dynamic_rotating);
+      }
+    }
+    if let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pool_id) {
+      if !pool.dynamic_rotating {
+        let bindings: Vec<(String, Option<String>)> = store
+          .accounts
+          .iter()
+          .filter(|a| a.proxy_pool_id.as_deref() == Some(pool_id))
+          .map(|a| (a.uuid.clone(), a.proxy_pool_node_id.clone()))
+          .collect();
+        let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
+        let mut node_refs: Vec<crate::proxy_failover::PoolNodeRef> = Vec::new();
+        for raw in &pool.proxies {
+          if crate::singbox_sidecar::parse_manual_singbox_node(raw).is_none() {
+            node_refs.push(crate::proxy_failover::PoolNodeRef {
+              node_id: format!("manual:{raw}"),
+              node_name: raw.clone(),
+            });
+          }
+        }
+        for n in &sb_nodes {
+          node_refs.push(crate::proxy_failover::PoolNodeRef {
+            node_id: n.node_id.clone(),
+            node_name: n.name.clone(),
+          });
+        }
+        crate::proxy_failover::sync_pool_account_bindings(pool_id, &bindings, &node_refs);
       }
     }
     for acc in store
@@ -3083,18 +3162,33 @@ impl SessionManager {
           false,
         )
       {
-        let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
-        let preferred_idx = if pinned { Some(active_idx) } else { None };
-        crate::proxy_bridge::update_account_pool_route_if_present(
+        let pool_candidates: Vec<crate::proxy_bridge::PoolProxyCandidate> = candidates
+          .into_iter()
+          .map(|(node_id, node_name, url)| crate::proxy_bridge::PoolProxyCandidate {
+            node_id,
+            node_name,
+            url,
+          })
+          .collect();
+        let pref_node_id = if pinned {
+          pool_candidates.get(active_idx).map(|c| c.node_id.clone())
+        } else {
+          None
+        };
+        crate::proxy_bridge::update_account_pool_route_with_nodes(
           &acc.uuid,
           pool_id,
-          urls,
-          preferred_idx,
+          pool_candidates,
+          pref_node_id,
           dynamic_rotating,
         );
       } else {
-        crate::proxy_bridge::update_account_pool_route_if_present(
-          &acc.uuid, pool_id, Vec::new(), None, false,
+        crate::proxy_bridge::update_account_pool_route_with_nodes(
+          &acc.uuid,
+          pool_id,
+          Vec::new(),
+          None,
+          false,
         );
       }
     }

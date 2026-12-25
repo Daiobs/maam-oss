@@ -102,15 +102,28 @@ pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
 }
 
 #[derive(Debug, Clone)]
+pub struct PoolProxyCandidate {
+  pub node_id: String,
+  pub node_name: String,
+  pub url: url::Url,
+}
+
+#[derive(Debug, Clone)]
 pub struct PoolRouteState {
+  pub account_uuid: String,
   pub pool_id: String,
+  pub local_url: String,
   pub proxies: Vec<url::Url>,
+  pub static_candidates: Vec<PoolProxyCandidate>,
+  pub preferred_node_id: Option<String>,
   pub pinned_index: usize,
   pub manual_pinned: bool,
   pub dynamic_rotating: bool,
   pub rr_cursor: usize,
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
+  #[cfg(test)]
+  pub test_failover_coordinator: Option<Arc<Mutex<crate::proxy_failover::PoolFailoverCoordinator>>>,
 }
 
 impl PoolRouteState {
@@ -127,14 +140,35 @@ impl PoolRouteState {
       _ => hash_pool_node_index(account_uuid, proxies.len()),
     };
     Self {
+      account_uuid: account_uuid.to_string(),
       pool_id: pool_id.to_string(),
+      local_url: String::new(),
       fail_counts: vec![0; proxies.len()],
       cooldown_until: vec![None; proxies.len()],
       proxies,
+      static_candidates: Vec::new(),
+      preferred_node_id: None,
       pinned_index,
       manual_pinned,
       dynamic_rotating,
       rr_cursor: pinned_index,
+      #[cfg(test)]
+      test_failover_coordinator: None,
+    }
+  }
+
+  fn set_static_failover_metadata(
+    &mut self,
+    candidates: Vec<PoolProxyCandidate>,
+    preferred_node_id: Option<String>,
+    dynamic_rotating: bool,
+  ) {
+    if dynamic_rotating {
+      self.static_candidates.clear();
+      self.preferred_node_id = None;
+    } else {
+      self.static_candidates = candidates;
+      self.preferred_node_id = preferred_node_id;
     }
   }
 
@@ -397,13 +431,15 @@ pub fn resolve_pool_http_proxy(
   let dyn_flag = Arc::new(AtomicBool::new(dynamic_rotating));
   let alive = Arc::new(AtomicBool::new(true));
   let alive_for_task = Arc::clone(&alive);
-  let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
+  let mut initial_state = PoolRouteState::new(
     account_uuid,
     pool_id,
     proxies,
     preferred_index,
     dynamic_rotating,
-  )));
+  );
+  initial_state.local_url = local_url.to_string();
+  let state_arc = Arc::new(RwLock::new(initial_state));
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
@@ -445,6 +481,7 @@ pub fn resolve_pool_http_proxy(
   Ok(local_url)
 }
 
+#[allow(dead_code)]
 pub fn update_account_pool_route_if_present(
   account_uuid: &str,
   pool_id: &str,
@@ -489,6 +526,115 @@ pub fn update_account_pool_route_if_present(
       });
     }
   };
+}
+
+pub fn resolve_pool_http_proxy_with_nodes(
+  account_uuid: &str,
+  pool_id: &str,
+  candidates: Vec<PoolProxyCandidate>,
+  preferred_node_id: Option<String>,
+  dynamic_rotating: bool,
+) -> Result<url::Url, String> {
+  let preferred_index = preferred_node_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .and_then(|pref| candidates.iter().position(|c| c.node_id == pref));
+  let urls: Vec<url::Url> = candidates.iter().map(|c| c.url.clone()).collect();
+  let local_url = resolve_pool_http_proxy(
+    account_uuid,
+    pool_id,
+    urls,
+    preferred_index,
+    dynamic_rotating,
+  )?;
+  apply_static_failover_metadata(account_uuid, candidates, preferred_node_id, dynamic_rotating);
+  Ok(local_url)
+}
+
+pub fn update_account_pool_route_with_nodes(
+  account_uuid: &str,
+  pool_id: &str,
+  candidates: Vec<PoolProxyCandidate>,
+  preferred_node_id: Option<String>,
+  dynamic_rotating: bool,
+) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let (state_arc, dyn_flag) = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    let Some((_, state_arc, dyn_flag, _, _)) = guard.get(account_uuid) else {
+      return;
+    };
+    (Arc::clone(state_arc), Arc::clone(dyn_flag))
+  };
+  let preferred_index = preferred_node_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .and_then(|pref| candidates.iter().position(|c| c.node_id == pref));
+  let urls: Vec<url::Url> = candidates.iter().map(|c| c.url.clone()).collect();
+  dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
+  let pid = pool_id.to_string();
+  let uuid_owned = account_uuid.to_string();
+  match state_arc.try_write() {
+    Ok(mut w) => {
+      w.update_proxies(
+        Some(&uuid_owned),
+        &pid,
+        urls,
+        Some(preferred_index),
+        dynamic_rotating,
+      );
+      w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating);
+    }
+    Err(_) => {
+      let state_clone = Arc::clone(&state_arc);
+      tauri::async_runtime::spawn(async move {
+        let mut w = state_clone.write().await;
+        w.update_proxies(
+          Some(&uuid_owned),
+          &pid,
+          urls,
+          Some(preferred_index),
+          dynamic_rotating,
+        );
+        w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating);
+      });
+    }
+  }
+}
+
+fn apply_static_failover_metadata(
+  account_uuid: &str,
+  candidates: Vec<PoolProxyCandidate>,
+  preferred_node_id: Option<String>,
+  dynamic_rotating: bool,
+) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let state_arc = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    let Some((_, state_arc, _, _, _)) = guard.get(account_uuid) else {
+      return;
+    };
+    Arc::clone(state_arc)
+  };
+  match state_arc.try_write() {
+    Ok(mut w) => w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating),
+    Err(_) => {
+      tauri::async_runtime::spawn(async move {
+        let mut w = state_arc.write().await;
+        w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating);
+      });
+    }
+  }
 }
 
 fn format_connect_target(clean_host: &str, target_port: u16) -> String {
@@ -1648,6 +1794,285 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
+  struct StaticFailoverSnapshot {
+    account_uuid: String,
+    pool_id: String,
+    local_url: String,
+    preferred_node_id: Option<String>,
+    candidates: Vec<PoolProxyCandidate>,
+    #[cfg(test)]
+    test_coord: Option<Arc<Mutex<crate::proxy_failover::PoolFailoverCoordinator>>>,
+  }
+
+  let static_ctx = {
+    let guard = state.read().await;
+    if !guard.dynamic_rotating && !guard.static_candidates.is_empty() {
+      Some(StaticFailoverSnapshot {
+        account_uuid: guard.account_uuid.clone(),
+        pool_id: guard.pool_id.clone(),
+        local_url: guard.local_url.clone(),
+        preferred_node_id: guard.preferred_node_id.clone(),
+        candidates: guard.static_candidates.clone(),
+        #[cfg(test)]
+        test_coord: guard.test_failover_coordinator.clone(),
+      })
+    } else {
+      None
+    }
+  };
+
+  if let Some(ctx) = static_ctx {
+    let account_uuid = ctx.account_uuid;
+    let pool_id = ctx.pool_id;
+    let local_url = ctx.local_url;
+    let preferred_node_id = ctx.preferred_node_id;
+    let static_candidates = ctx.candidates;
+    #[cfg(test)]
+    let test_coord = ctx.test_coord;
+    let failover_enabled = {
+      #[cfg(test)]
+      {
+        match test_coord.as_ref() {
+          Some(c) => c.lock().map(|g| g.policy().enabled).unwrap_or(false),
+          None => crate::proxy_failover::is_enabled(),
+        }
+      }
+      #[cfg(not(test))]
+      {
+        crate::proxy_failover::is_enabled()
+      }
+    };
+    if failover_enabled {
+      let node_refs: Vec<crate::proxy_failover::PoolNodeRef> = static_candidates
+        .iter()
+        .map(|c| crate::proxy_failover::PoolNodeRef {
+          node_id: c.node_id.clone(),
+          node_name: c.node_name.clone(),
+        })
+        .collect();
+      let initial_route = {
+        #[cfg(test)]
+        {
+          match test_coord.as_ref() {
+            Some(c) => c.lock().ok().and_then(|mut g| {
+              g.resolve_active_node(
+                &pool_id,
+                &account_uuid,
+                preferred_node_id.as_deref(),
+                &node_refs,
+                Instant::now(),
+              )
+            }),
+            None => crate::proxy_failover::resolve_active_node(
+              &pool_id,
+              &account_uuid,
+              preferred_node_id.as_deref(),
+              &node_refs,
+            ),
+          }
+        }
+        #[cfg(not(test))]
+        {
+          crate::proxy_failover::resolve_active_node(
+            &pool_id,
+            &account_uuid,
+            preferred_node_id.as_deref(),
+            &node_refs,
+          )
+        }
+      };
+
+      let Some(route) = initial_route else {
+        let _ = client
+          .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: all-upstreams-unavailable\r\n\r\n")
+          .await;
+        return Err("代理池内所有节点均不可用，已拦截直连".to_string());
+      };
+
+      if route.route_changed && !local_url.is_empty() {
+        crate::protocol_client::evict_protocol_http_client_by_local_url(&local_url);
+        if route.failover_active {
+          crate::observability::log_event(
+            "INFO",
+            "proxy_failover",
+            &format!(
+              "route_switched pool={} node={}",
+              pool_id,
+              crate::proxy_failover::sanitize_node_id_for_display(&route.node_id)
+            ),
+          );
+        }
+      }
+
+      if let Some(first_cand) = static_candidates.get(route.node_index) {
+        let first_timeout = if static_candidates.len() > 1 {
+          POOL_FAILOVER_CONNECT_TIMEOUT
+        } else {
+          CONNECT_TIMEOUT
+        };
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+          first_timeout,
+          connect_upstream_for_request(&first_cand.url, head_str, method, target, version, false),
+        )
+        .await;
+        match res {
+          Ok(Ok((remote, send_200, extra_downstream))) => {
+            let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            #[cfg(test)]
+            match test_coord.as_ref() {
+              Some(c) => {
+                if let Ok(mut g) = c.lock() {
+                  g.record_success(&pool_id, &route.node_id, rtt_ms);
+                }
+              }
+              None => crate::proxy_failover::record_success(&pool_id, &route.node_id, rtt_ms),
+            }
+            #[cfg(not(test))]
+            crate::proxy_failover::record_success(&pool_id, &route.node_id, rtt_ms);
+            return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
+          }
+          Ok(Err(_)) | Err(_) => {
+            let outcome = {
+              #[cfg(test)]
+              {
+                match test_coord.as_ref() {
+                  Some(c) => c
+                    .lock()
+                    .map(|mut g| {
+                      g.record_failure_and_maybe_failover(
+                        &pool_id,
+                        &account_uuid,
+                        &route.node_id,
+                        preferred_node_id.as_deref(),
+                        &node_refs,
+                        Instant::now(),
+                      )
+                    })
+                    .unwrap_or(crate::proxy_failover::FailureOutcome {
+                      newly_degraded: false,
+                      failover_target: None,
+                    }),
+                  None => crate::proxy_failover::record_failure_and_maybe_failover(
+                    &pool_id,
+                    &account_uuid,
+                    &route.node_id,
+                    preferred_node_id.as_deref(),
+                    &node_refs,
+                  ),
+                }
+              }
+              #[cfg(not(test))]
+              {
+                crate::proxy_failover::record_failure_and_maybe_failover(
+                  &pool_id,
+                  &account_uuid,
+                  &route.node_id,
+                  preferred_node_id.as_deref(),
+                  &node_refs,
+                )
+              }
+            };
+
+            if outcome.newly_degraded {
+              crate::observability::log_event(
+                "WARN",
+                "proxy_failover",
+                &format!(
+                  "node_degraded pool={} node={} has_target={}",
+                  pool_id,
+                  crate::proxy_failover::sanitize_node_id_for_display(&route.node_id),
+                  outcome.failover_target.is_some()
+                ),
+              );
+            }
+            if let Some(next_route) = outcome.failover_target {
+              if !local_url.is_empty() {
+                crate::protocol_client::evict_protocol_http_client_by_local_url(&local_url);
+              }
+              if let Some(next_cand) = static_candidates.get(next_route.node_index) {
+                let retry_started = Instant::now();
+                let retry_res = tokio::time::timeout(
+                  CONNECT_TIMEOUT,
+                  connect_upstream_for_request(
+                    &next_cand.url,
+                    head_str,
+                    method,
+                    target,
+                    version,
+                    false,
+                  ),
+                )
+                .await;
+                match retry_res {
+                  Ok(Ok((remote, send_200, extra_downstream))) => {
+                    let rtt_ms = retry_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    #[cfg(test)]
+                    match test_coord.as_ref() {
+                      Some(c) => {
+                        if let Ok(mut g) = c.lock() {
+                          g.record_success(&pool_id, &next_route.node_id, rtt_ms);
+                        }
+                      }
+                      None => {
+                        crate::proxy_failover::record_success(&pool_id, &next_route.node_id, rtt_ms)
+                      }
+                    }
+                    #[cfg(not(test))]
+                    crate::proxy_failover::record_success(&pool_id, &next_route.node_id, rtt_ms);
+                    return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes)
+                      .await;
+                  }
+                  Ok(Err(_)) | Err(_) => {
+                    #[cfg(test)]
+                    match test_coord.as_ref() {
+                      Some(c) => {
+                        if let Ok(mut g) = c.lock() {
+                          let _ = g.record_failure_and_maybe_failover(
+                            &pool_id,
+                            &account_uuid,
+                            &next_route.node_id,
+                            preferred_node_id.as_deref(),
+                            &node_refs,
+                            Instant::now(),
+                          );
+                        }
+                      }
+                      None => {
+                        let _ = crate::proxy_failover::record_failure_and_maybe_failover(
+                          &pool_id,
+                          &account_uuid,
+                          &next_route.node_id,
+                          preferred_node_id.as_deref(),
+                          &node_refs,
+                        );
+                      }
+                    }
+                    #[cfg(not(test))]
+                    {
+                      let _ = crate::proxy_failover::record_failure_and_maybe_failover(
+                        &pool_id,
+                        &account_uuid,
+                        &next_route.node_id,
+                        preferred_node_id.as_deref(),
+                        &node_refs,
+                      );
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      let _ = client
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
+        .await;
+      return Err("代理池节点连接失败，已阻止直连".to_string());
+    }
+  }
+
   let (candidates, proxies_snapshot) = {
     let mut guard = state.write().await;
     (guard.candidate_indices(), guard.proxies.clone())
@@ -1902,5 +2327,164 @@ mod tests {
     assert_eq!(resolved.port(), Some(7890));
     assert_eq!(resolved.username(), "alice");
     assert_eq!(resolved.password(), Some("s3cr3t"));
+  }
+
+  async fn spawn_reusable_mock_socks5() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+          break;
+        };
+        tokio::spawn(async move {
+          let mut head = [0u8; 2];
+          if sock.read_exact(&mut head).await.is_err() {
+            return;
+          }
+          let mut methods = vec![0u8; head[1] as usize];
+          if sock.read_exact(&mut methods).await.is_err() {
+            return;
+          }
+          if sock.write_all(&[0x05, 0x00]).await.is_err() {
+            return;
+          }
+          let mut req_head = [0u8; 4];
+          if sock.read_exact(&mut req_head).await.is_err() {
+            return;
+          }
+          match req_head[3] {
+            0x01 => {
+              let mut skip = [0u8; 6];
+              if sock.read_exact(&mut skip).await.is_err() {
+                return;
+              }
+            }
+            0x03 => {
+              let mut len = [0u8; 1];
+              if sock.read_exact(&mut len).await.is_err() {
+                return;
+              }
+              let mut skip = vec![0u8; len[0] as usize + 2];
+              if sock.read_exact(&mut skip).await.is_err() {
+                return;
+              }
+            }
+            _ => return,
+          }
+          if sock
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .is_err()
+          {
+            return;
+          }
+          let mut payload = [0u8; 4];
+          if sock.read_exact(&mut payload).await.is_ok() && &payload == b"PING" {
+            let _ = sock.write_all(b"PONG").await;
+          }
+        });
+      }
+    });
+    addr
+  }
+
+  #[tokio::test]
+  async fn static_pool_failover_hysteresis_and_dual_channel_tcp_consistency() {
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let live_addr = spawn_reusable_mock_socks5().await;
+    let dead_url = url::Url::parse(&format!("socks5://{dead_addr}")).unwrap();
+    let live_url = url::Url::parse(&format!("socks5://{live_addr}")).unwrap();
+
+    let coord = Arc::new(Mutex::new(crate::proxy_failover::PoolFailoverCoordinator::new(
+      crate::proxy_failover::PoolFailoverPolicy {
+        enabled: true,
+        fail_threshold: 3,
+        cooldown_secs: 300,
+        failure_debounce_ms: 0,
+        recovery_mode: crate::proxy_failover::RecoveryMode::ReturnToPreferred,
+      },
+    )));
+
+    let candidates = vec![
+      PoolProxyCandidate {
+        node_id: "sb_dead".to_string(),
+        node_name: "Dead Node".to_string(),
+        url: dead_url,
+      },
+      PoolProxyCandidate {
+        node_id: "sb_live".to_string(),
+        node_name: "Live Node".to_string(),
+        url: live_url,
+      },
+    ];
+
+    let acc_uuid = "acc-dual-channel-fo";
+    let pool_id = "pool-dual-channel-fo";
+    let local_pool = resolve_pool_http_proxy_with_nodes(
+      acc_uuid,
+      pool_id,
+      candidates,
+      Some("sb_dead".to_string()),
+      false,
+    )
+    .unwrap();
+
+    // Inject isolated test coordinator so parallel unit tests never interfere with global state.
+    {
+      let map = POOL_ACCOUNT_MAP.get().unwrap();
+      let state_arc = {
+        let guard = map.lock().unwrap();
+        Arc::clone(&guard.get(acc_uuid).unwrap().1)
+      };
+      let mut w = state_arc.write().await;
+      w.test_failover_coordinator = Some(Arc::clone(&coord));
+    }
+
+    // Attempts 1 & 2 (< threshold 3): must stay sticky on sb_dead and return 502 (zero IP switch).
+    for _ in 0..2 {
+      let mut s = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+        .await
+        .unwrap();
+      s.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+      let (resp, end) = read_http_head(&mut s).await.unwrap();
+      assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("502"));
+    }
+    assert!(coord.lock().unwrap().snapshot_active_failovers(Instant::now()).is_empty());
+
+    // Attempt 3 (hits threshold 3): transparently fails over onto sb_live within same request!
+    let mut http_channel = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+      .await
+      .unwrap();
+    http_channel
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp3, end3) = read_http_head(&mut http_channel).await.unwrap();
+    assert!(std::str::from_utf8(&resp3[..end3]).unwrap().contains("200"));
+    http_channel.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    http_channel.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+
+    // Dual-channel check: WebSocket TCP tunnel (connect_proxied_tcp) using the same account proxy URL
+    // immediately lands on the exact same active failover node (sb_live)!
+    let mut ws_channel = connect_proxied_tcp(Some(&local_pool), "gateway.muse.ai", 443)
+      .await
+      .expect("ws channel via failover bridge");
+    ws_channel.write_all(b"PING").await.unwrap();
+    let mut ws_pong = [0u8; 4];
+    ws_channel.read_exact(&mut ws_pong).await.unwrap();
+    assert_eq!(&ws_pong, b"PONG");
+
+    let active = coord.lock().unwrap().snapshot_active_failovers(Instant::now());
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].active_node_id, "sb_live");
+    assert!(active[0].failover_active);
   }
 }

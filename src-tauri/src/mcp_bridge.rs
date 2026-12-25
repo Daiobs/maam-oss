@@ -1158,6 +1158,14 @@ fn sanitize_account_for_mcp(
     .clone()
     .unwrap_or_default();
   let quota_detail = acc.quota_detail.as_ref().map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
+  let failover_rt = acc
+    .proxy_pool_id
+    .as_deref()
+    .and_then(|pid| crate::proxy_failover::get_account_runtime_state(pid, &acc.uuid));
+  let proxy_failover_active = failover_rt.as_ref().is_some_and(|rt| rt.failover_active);
+  let active_proxy_node_name = failover_rt
+    .as_ref()
+    .and_then(|rt| rt.active_node_name.clone());
   json!({
     "provider_id": pid,
     "provider_name": provider_name,
@@ -1172,6 +1180,8 @@ fn sanitize_account_for_mcp(
     "video_quota_cooldown_until_ms": acc.video_quota_cooldown_until_ms,
     "proxy_pool_id": acc.proxy_pool_id,
     "proxy_pool_name": proxy_pool_name,
+    "proxy_failover_active": proxy_failover_active,
+    "active_proxy_node_name": active_proxy_node_name,
     "supports_direct_chat": supports_direct_chat_provider(pid),
     "capabilities": account_capabilities_for_provider(pid),
   })
@@ -1261,11 +1271,14 @@ fn list_proxy_pools_for_mcp(
         .iter()
         .filter(|a| a.proxy_pool_id.as_deref() == Some(pool.id.as_str()))
         .count();
+      let failover_summary = crate::proxy_failover::get_pool_summary(&pool.id);
       json!({
         "id": pool.id,
         "name": pool.name,
         "timezone": pool.timezone,
         "account_count": account_count,
+        "degraded_node_count": failover_summary.degraded_node_count,
+        "active_failover_accounts": failover_summary.active_failover_accounts,
       })
     })
     .collect();
@@ -1812,6 +1825,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "video_quota_cooldown_until_ms": Value::Null,
             "proxy_pool_id": Value::Null,
             "proxy_pool_name": Value::Null,
+            "proxy_failover_active": false,
+            "active_proxy_node_name": Value::Null,
             "supports_direct_chat": true,
             "capabilities": vec!["text", "attachment"],
           }));
@@ -3297,6 +3312,7 @@ mod tests {
     assert_eq!(all.len(), 5);
     assert_eq!(all[0]["proxy_pool_id"], "pool-id-1");
     assert_eq!(all[0]["proxy_pool_name"], "Pool Alpha");
+    assert_eq!(all[0]["proxy_failover_active"], false);
     assert_eq!(all[0]["lightweight_chat"], false);
     assert!(all[3]["proxy_pool_id"].is_null());
     assert!(all[3]["proxy_pool_name"].is_null());
@@ -3357,6 +3373,8 @@ mod tests {
     assert_eq!(pools_all["proxy_pools"][0]["name"], "Pool Alpha");
     assert_eq!(pools_all["proxy_pools"][0]["timezone"], "Asia/Tokyo");
     assert_eq!(pools_all["proxy_pools"][0]["account_count"], 2);
+    assert_eq!(pools_all["proxy_pools"][0]["degraded_node_count"], 0);
+    assert_eq!(pools_all["proxy_pools"][0]["active_failover_accounts"], 0);
     assert_eq!(pools_all["proxy_pools"][1]["id"], "pool-id-2");
     assert_eq!(pools_all["proxy_pools"][1]["name"], "Pool Beta");
     assert!(pools_all["proxy_pools"][1]["timezone"].is_null());
