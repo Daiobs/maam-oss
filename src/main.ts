@@ -1308,12 +1308,29 @@ async function rebuildAttachmentsFromMessageMedia(
   return out;
 }
 
+let mediaHydrateActive = 0;
+const mediaHydrateQueue: Array<{ el: HTMLElement; cacheFile: string }> = [];
+let mediaHydrateObserver: IntersectionObserver | null = null;
+
+function isMobileRuntimeHint(): boolean {
+  return Boolean(snapshot && isMobilePlatform(snapshot.platform));
+}
+
+function getMaxCachedMediaUrls(): number {
+  return isMobileRuntimeHint() ? 16 : 60;
+}
+
+function getMaxConcurrentMediaHydrates(): number {
+  return isMobileRuntimeHint() ? 2 : 4;
+}
+
 function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
+  const maxEntries = getMaxCachedMediaUrls();
   if (mediaObjectUrlCache.has(cacheFile)) {
     mediaObjectUrlCache.delete(cacheFile);
   }
   mediaObjectUrlCache.set(cacheFile, blobUrl);
-  if (mediaObjectUrlCache.size <= 60) return;
+  if (mediaObjectUrlCache.size <= maxEntries) return;
 
   const activeCacheFiles = new Set<string>();
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
@@ -1324,7 +1341,7 @@ function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
     activeCacheFiles.add(modal.localPath);
   }
   for (const [k, url] of mediaObjectUrlCache) {
-    if (mediaObjectUrlCache.size <= 60) break;
+    if (mediaObjectUrlCache.size <= maxEntries) break;
     if (k === cacheFile || activeCacheFiles.has(k)) continue;
     mediaObjectUrlCache.delete(k);
     URL.revokeObjectURL(url);
@@ -1373,7 +1390,74 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   return blobUrl;
 }
 
+function pumpMediaHydrateQueue(): void {
+  const limit = getMaxConcurrentMediaHydrates();
+  while (mediaHydrateActive < limit && mediaHydrateQueue.length > 0) {
+    const task = mediaHydrateQueue.shift()!;
+    const { el, cacheFile } = task;
+    if (
+      !el.isConnected ||
+      !(
+        el instanceof HTMLImageElement ||
+        el instanceof HTMLVideoElement ||
+        el instanceof HTMLAudioElement
+      ) ||
+      el.getAttribute("src")
+    ) {
+      delete el.dataset.cacheLoading;
+      continue;
+    }
+    const readyUrl = mediaObjectUrlCache.get(cacheFile);
+    if (readyUrl) {
+      el.src = readyUrl;
+      delete el.dataset.cacheLoading;
+      continue;
+    }
+    mediaHydrateActive += 1;
+    void getOrCreateMediaBlobUrl(cacheFile)
+      .then((blobUrl) => {
+        if (el.isConnected) {
+          el.src = blobUrl;
+        }
+      })
+      .catch((err) => {
+        console.warn("[media-cache] hydrate failed:", cacheFile, err);
+      })
+      .finally(() => {
+        mediaHydrateActive = Math.max(0, mediaHydrateActive - 1);
+        if (el.isConnected) {
+          delete el.dataset.cacheLoading;
+        }
+        pumpMediaHydrateQueue();
+      });
+  }
+}
+
+function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
+  if (el.dataset.cacheLoading === "1") return;
+  el.dataset.cacheLoading = "1";
+  mediaHydrateQueue.push({ el, cacheFile });
+  pumpMediaHydrateQueue();
+}
+
 function hydrateCachedMediaElements(): void {
+  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  if (useObserver && !mediaHydrateObserver) {
+    mediaHydrateObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const target = entry.target as HTMLElement;
+          mediaHydrateObserver?.unobserve(target);
+          const cf = target.dataset.cacheFile;
+          if (cf && target.isConnected) {
+            enqueueMediaHydrate(target, cf);
+          }
+        }
+      },
+      { rootMargin: "240px" }
+    );
+  }
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
     const cacheFile = el.dataset.cacheFile;
     if (!cacheFile) return;
@@ -1389,21 +1473,11 @@ function hydrateCachedMediaElements(): void {
         return;
       }
       if (el.dataset.cacheLoading === "1") return;
-      el.dataset.cacheLoading = "1";
-      void getOrCreateMediaBlobUrl(cacheFile)
-        .then((blobUrl) => {
-          if (el.isConnected) {
-            el.src = blobUrl;
-          }
-        })
-        .catch((err) => {
-          console.warn("[media-cache] hydrate failed:", cacheFile, err);
-        })
-        .finally(() => {
-          if (el.isConnected) {
-            delete el.dataset.cacheLoading;
-          }
-        });
+      if (useObserver && mediaHydrateObserver) {
+        mediaHydrateObserver.observe(el);
+      } else {
+        enqueueMediaHydrate(el, cacheFile);
+      }
     }
   });
 }
@@ -4167,6 +4241,9 @@ const MODAL_INNER_SCROLL_SELECTORS = [
   ".tpl-list",
   ".ext-list",
   ".pool-list",
+  ".pool-sub-list",
+  ".pool-account-list",
+  ".pool-test-list",
   ".dashboard-body",
   ".note-preview-box",
   ".group-knowledge-body",

@@ -1090,7 +1090,7 @@ unsafe fn apply_macos_proxy_to_wkwebview(
     if proxy_url.is_none() {
       return Ok(());
     }
-    return Err("macOS 13 网页端不支持单账号独立代理（协议直连仍支持），请清空独立代理或升级 macOS 14+".to_string());
+    return Err("macOS 13 系统 WebKit 不支持网页端单账号独立代理（仅 macOS 14+ 支持）；已登录的 Muse/Hark 账号请切至「轻量模式」走独立节点，未登录账号可先导入 Cookie 或暂用系统网络登录后再绑节点".to_string());
   }
   let configurations = proxy_url
     .map(create_http_connect_proxy)
@@ -2186,7 +2186,7 @@ fn create_http_connect_proxy(
     let create_ptr = dlsym(RTLD_DEFAULT, c"nw_proxy_config_create_http_connect".as_ptr());
     let failover_ptr = dlsym(RTLD_DEFAULT, c"nw_proxy_config_set_failover_allowed".as_ptr());
     if endpoint_ptr.is_null() || create_ptr.is_null() || failover_ptr.is_null() {
-      return Err("macOS 13 网页端不支持单账号独立代理（协议直连仍支持），请清空独立代理或升级 macOS 14+".to_string());
+      return Err("macOS 13 系统 WebKit 不支持网页端单账号独立代理（仅 macOS 14+ 支持）；已登录的 Muse/Hark 账号请切至「轻量模式」走独立节点，未登录账号可先导入 Cookie 或暂用系统网络登录后再绑节点".to_string());
     }
     let nw_endpoint_create_host: NwEndpointCreateHostFn = std::mem::transmute(endpoint_ptr);
     let nw_proxy_config_create_http_connect: NwProxyConfigCreateHttpConnectFn =
@@ -2200,6 +2200,19 @@ fn create_http_connect_proxy(
     nw_proxy_config_set_failover_allowed(&*proxy, false);
     Ok(proxy)
   }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_supports_per_webview_proxy() -> bool {
+  static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+  *SUPPORTS.get_or_init(|| {
+    use objc2::runtime::Bool;
+    let cls = objc2::class!(WKWebsiteDataStore);
+    let responds: Bool = unsafe {
+      objc2::msg_send![cls, instancesRespondToSelector: objc2::sel!(setProxyConfigurations:)]
+    };
+    responds.as_bool()
+  })
 }
 
 #[cfg(target_os = "macos")]

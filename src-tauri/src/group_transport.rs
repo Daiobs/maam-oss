@@ -347,11 +347,39 @@ fn infer_attachment_mime(att: &crate::protocol_client::DirectUploadAttachment) -
   }
 }
 
+const MAX_INLINE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+fn load_attachment_bytes_and_b64(
+  att: &crate::protocol_client::DirectUploadAttachment,
+) -> Option<(Vec<u8>, String)> {
+  use base64::Engine as _;
+  let b64 = att.data_base64.trim();
+  if !b64.is_empty() {
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+      if bytes.len() <= MAX_INLINE_ATTACHMENT_BYTES {
+        return Some((bytes, b64.to_string()));
+      }
+    }
+    return None;
+  }
+  let lp = att
+    .local_path
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())?;
+  let meta = std::fs::metadata(lp).ok()?;
+  if !meta.is_file() || meta.len() as usize > MAX_INLINE_ATTACHMENT_BYTES {
+    return None;
+  }
+  let bytes = std::fs::read(lp).ok()?;
+  let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+  Some((bytes, encoded))
+}
+
 fn build_openai_user_content(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
 ) -> Value {
-  use base64::Engine as _;
   let mut parts: Vec<Value> = Vec::new();
   if !user_prompt.trim().is_empty() {
     parts.push(serde_json::json!({
@@ -360,30 +388,50 @@ fn build_openai_user_content(
     }));
   }
   for att in attachments {
-    let mime = infer_attachment_mime(att);
-    let low_mime = mime.to_ascii_lowercase();
-    if low_mime.starts_with("image/") {
-      let b64_owned: String = if !att.data_base64.trim().is_empty() {
-        att.data_base64.trim().to_string()
-      } else if let Some(lp) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match std::fs::metadata(lp) {
-          Ok(meta) if meta.is_file() && meta.len() <= 20 * 1024 * 1024 => {
-            std::fs::read(lp)
-              .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&bytes))
-              .unwrap_or_default()
-          }
-          _ => String::new(),
-        }
-      } else {
-        String::new()
-      };
-      if !b64_owned.is_empty() {
-        parts.push(serde_json::json!({
-          "type": "image_url",
-          "image_url": { "url": format!("data:{mime};base64,{b64_owned}") }
-        }));
-      }
+    let loaded = load_attachment_bytes_and_b64(att);
+    let sniffed = loaded
+      .as_ref()
+      .and_then(|(bytes, _)| crate::doc_extract::sniff_mime_from_bytes(bytes));
+
+    if let (Some(img_mime), Some((_, b64))) = (
+      sniffed.filter(|m| {
+        matches!(
+          *m,
+          "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+      }),
+      loaded.as_ref(),
+    ) {
+      parts.push(serde_json::json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{img_mime};base64,{b64}") }
+      }));
       continue;
+    }
+
+    if sniffed == Some("application/pdf") {
+      if let Some((_, b64)) = loaded.as_ref().filter(|(_, b)| !b.is_empty()) {
+        let pdf_name = if att.name.to_ascii_lowercase().ends_with(".pdf") {
+          att.name.clone()
+        } else {
+          format!("{}.pdf", att.name)
+        };
+        parts.push(serde_json::json!({
+          "type": "file",
+          "file": {
+            "filename": pdf_name,
+            "file_data": format!("data:application/pdf;base64,{b64}")
+          }
+        }));
+        continue;
+      }
+      if let Some(doc_text) = crate::doc_extract::extract_attachment_text(att) {
+        parts.push(serde_json::json!({
+          "type": "text",
+          "text": format!("[附件文档内容: {}]\n{}", att.name, doc_text)
+        }));
+        continue;
+      }
     }
 
     if let Some(doc_text) = crate::doc_extract::extract_attachment_text(att) {
@@ -394,35 +442,29 @@ fn build_openai_user_content(
       continue;
     }
 
-    let b64 = att.data_base64.trim();
-    if b64.is_empty() {
-      if let Some(lp) = att
-        .local_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-      {
-        parts.push(serde_json::json!({
-          "type": "text",
-          "text": format!("[附件路径: {} ({})]", att.name, lp)
-        }));
-      }
-      continue;
-    }
-    if low_mime == "application/pdf" || att.name.to_ascii_lowercase().ends_with(".pdf") {
-      parts.push(serde_json::json!({
-        "type": "text",
-        "text": format!("[附件文档: {}]\n（未能提取到可选中文本，可能为扫描图片版 PDF 或受密码保护）", att.name)
-      }));
+    let display_mime = sniffed
+      .map(str::to_string)
+      .unwrap_or_else(|| infer_attachment_mime(att));
+    let notice = if let Some(lp) = att
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      format!(
+        "[附件: {} ({display_mime})，当前 API 不支持直接二进制内联，本地路径: {lp}]",
+        att.name
+      )
     } else {
-      parts.push(serde_json::json!({
-        "type": "file",
-        "file": {
-          "filename": att.name,
-          "file_data": format!("data:{mime};base64,{b64}")
-        }
-      }));
-    }
+      format!(
+        "[附件: {} ({display_mime})，当前 API 不支持直接二进制内联]",
+        att.name
+      )
+    };
+    parts.push(serde_json::json!({
+      "type": "text",
+      "text": notice
+    }));
   }
   if parts.len() == 1
     && !user_prompt.trim().is_empty()
@@ -1720,5 +1762,74 @@ mod tests {
     );
     assert!(messages[3]["content"].is_array());
     assert!(messages[4]["content"].is_array());
+  }
+
+  #[test]
+  fn build_openai_user_content_routes_attachments_by_sniffed_bytes() {
+    use base64::Engine as _;
+    let mk = |name: &str, mime: &str, bytes: &[u8]| crate::protocol_client::DirectUploadAttachment {
+      name: name.to_string(),
+      mime_type: mime.to_string(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+      size: bytes.len(),
+      local_path: None,
+      extracted_text: None,
+    };
+
+    let pdf_out = super::build_openai_user_content(
+      "汇总",
+      &[mk("blob", "application/octet-stream", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")],
+    );
+    assert_eq!(pdf_out[1]["type"].as_str(), Some("file"));
+    assert_eq!(pdf_out[1]["file"]["filename"].as_str(), Some("blob.pdf"));
+    assert!(pdf_out[1]["file"]["file_data"]
+      .as_str()
+      .unwrap()
+      .starts_with("data:application/pdf;base64,"));
+
+    let png_out = super::build_openai_user_content(
+      "看图",
+      &[mk("img_blob", "application/octet-stream", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")],
+    );
+    assert_eq!(png_out[1]["type"].as_str(), Some("image_url"));
+    assert!(png_out[1]["image_url"]["url"]
+      .as_str()
+      .unwrap()
+      .starts_with("data:image/png;base64,"));
+
+    let md_out = super::build_openai_user_content(
+      "阅读",
+      &[mk("notes_blob", "application/octet-stream", "# 计划\n完成修复".as_bytes())],
+    );
+    assert_eq!(md_out[1]["type"].as_str(), Some("text"));
+    assert!(md_out[1]["text"].as_str().unwrap().contains("完成修复"));
+
+    let fake_pdf_out = super::build_openai_user_content(
+      "阅读",
+      &[mk("fake.pdf", "application/pdf", "# 其实是Markdown".as_bytes())],
+    );
+    assert_eq!(fake_pdf_out[1]["type"].as_str(), Some("text"));
+    assert!(fake_pdf_out[1]["text"].as_str().unwrap().contains("其实是Markdown"));
+
+    let mp3_out = super::build_openai_user_content(
+      "检查",
+      &[mk("clip.mp3", "application/octet-stream", b"ID3\x03\x00\x00\x00\x00\x00\x00")],
+    );
+    assert_eq!(mp3_out[1]["type"].as_str(), Some("text"));
+    assert!(mp3_out[1]["text"].as_str().unwrap().contains("audio/mpeg"));
+
+    let bin_out = super::build_openai_user_content(
+      "检查",
+      &[mk("data.bin", "application/octet-stream", &[0x00, 0x01, 0x02, 0xFF])],
+    );
+    assert_eq!(bin_out[1]["type"].as_str(), Some("text"));
+    assert!(bin_out[1]["text"].as_str().unwrap().contains("application/octet-stream"));
+
+    let svg_out = super::build_openai_user_content(
+      "检查",
+      &[mk("icon.svg", "image/svg+xml", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")],
+    );
+    assert_eq!(svg_out[1]["type"].as_str(), Some("text"));
+    assert!(svg_out[1]["text"].as_str().unwrap().contains("<svg"));
   }
 }

@@ -1405,8 +1405,7 @@ impl SessionManager {
       }
       ResolvedMemberTransport::OpenAiApi { agent }
       | ResolvedMemberTransport::LocalCli { agent } => {
-        self
-          .execute_external_member_turn(
+        Box::pin(self.execute_external_member_turn(
             app,
             group_id,
             member_key,
@@ -1416,22 +1415,21 @@ impl SessionManager {
             raw_user_content,
             stage_instruction,
             hop_depth,
-          )
+          ))
           .await
       }
     };
     drop(member_guard);
 
     if let Some(ref reply_text) = reply_opt {
-      if let Some(followup_prompt) = self
-        .process_ai_note_actions_for_group(
+      if let Some(followup_prompt) = Box::pin(self.process_ai_note_actions_for_group(
           app,
           group_id,
           msg_id,
           reply_text,
           raw_user_content,
           allow_read_followup,
-        )
+        ))
         .await
       {
         if allow_read_followup {
@@ -1460,9 +1458,9 @@ impl SessionManager {
         }
       }
       if !member_key.provider_id.is_external() {
-        if let Some((followup_prompt, followup_atts, aborted)) = self
-          .process_desktop_actions_for_group(app, group_id, member_key, msg_id, reply_text)
-          .await
+        if let Some((followup_prompt, followup_atts, aborted)) =
+          Box::pin(self.process_desktop_actions_for_group(app, group_id, member_key, msg_id, reply_text))
+            .await
         {
           if aborted {
             let combined = format!("{reply_text}\n\n---\n{followup_prompt}");
@@ -3095,8 +3093,7 @@ impl SessionManager {
       let (stage_inst, fallback_stage_inst, attachment) =
         Self::build_group_review_stage(member_key, stage_label.as_deref(), &completed);
 
-      let reply_opt = self
-        .run_group_member_turn_with_failover(
+      let reply_opt = Box::pin(self.run_group_member_turn_with_failover(
           &app,
           &group_id,
           member_key,
@@ -3108,7 +3105,7 @@ impl SessionManager {
           attachment.as_ref(),
           0,
           auto_ch.as_ref(),
-        )
+        ))
         .await;
 
       if let Some((actual_key, reply_text)) = reply_opt {
@@ -3194,11 +3191,10 @@ impl SessionManager {
     let (actual_key, reply_text) = if let Some(reply) = recovered_reply {
       (member_key, reply)
     } else {
-      match self
-        .run_group_member_turn_with_failover(
+      match Box::pin(self.run_group_member_turn_with_failover(
           &app, &group_id, &member_key, &msg_id, &user_msg_id, &raw_user_content,
           stage_hint.as_deref(), None, None, hop_depth, auto_ch.as_ref(),
-        )
+        ))
         .await
       {
         Some(reply) => reply,
@@ -3855,11 +3851,11 @@ impl SessionManager {
     let (actual_cmd_key, first_reply, start_round) = if let Some((reply, completed_round)) = recovered_reply {
       (commander_key, reply, completed_round + 1)
     } else {
-      let Some((actual_key, reply)) = self
-        .run_group_member_turn_with_failover(
+      let Some((actual_key, reply)) = Box::pin(self.run_group_member_turn_with_failover(
           &app, &group_id, &commander_key, &initial_cmd_msg_id, &user_msg_id, &raw_user_content,
           Some(&init_stage), None, None, 0, initial_auto_ch.as_ref(),
-        ).await
+        ))
+        .await
       else {
         return;
       };
@@ -3988,15 +3984,14 @@ impl SessionManager {
           if idx > 0 {
             tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
           }
-          manager
-            .run_group_member_turn_with_failover(
+          Box::pin(manager.run_group_member_turn_with_failover(
               app, group_id, &member, &msg_id, user_msg_id, prompt,
               Some(&instruction),
               None,
               None,
               round,
               None,
-            )
+            ))
             .await
         }
         });
@@ -4058,8 +4053,7 @@ impl SessionManager {
         (sid, synth_inst)
       };
 
-      let Some((_, synth_reply)) = self
-        .run_group_member_turn_with_failover(
+      let Some((_, synth_reply)) = Box::pin(self.run_group_member_turn_with_failover(
           &app,
           &group_id,
           &actual_cmd_key,
@@ -4071,7 +4065,7 @@ impl SessionManager {
           None,
           round,
           None,
-        )
+        ))
         .await
       else {
         break;

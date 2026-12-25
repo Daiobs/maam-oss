@@ -2356,8 +2356,7 @@ impl SessionManager {
 
     if let Some((next_key, snap)) = failover_snap {
       self.emit_snapshot(app, &snap);
-      if let Some(reply) = self
-        .run_group_member_turn(
+      if let Some(reply) = Box::pin(self.run_group_member_turn(
           app,
           group_id,
           &next_key,
@@ -2368,7 +2367,7 @@ impl SessionManager {
           fallback_stage_instruction,
           attachment,
           hop_depth,
-        )
+        ))
         .await
       {
         let mut locked = self.inner.lock().await;

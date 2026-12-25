@@ -243,7 +243,6 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-      CARGO_PROFILE_RELEASE_PANIC: abort
       CARGO_PROFILE_RELEASE_STRIP: "true"
       APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
     steps:
@@ -374,7 +373,14 @@ jobs:
                   txt,
                   count=1,
               )
-              p.write_text(txt, encoding="utf-8")
+          if "android:largeHeap" not in txt:
+              txt = re.sub(
+                  r'(<application\b)',
+                  r'\1 android:largeHeap="true"',
+                  txt,
+                  count=1,
+              )
+          p.write_text(txt, encoding="utf-8")
           PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
@@ -492,7 +498,6 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-      CARGO_PROFILE_RELEASE_PANIC: abort
       CARGO_PROFILE_RELEASE_STRIP: "true"
       APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
     steps:
@@ -585,7 +590,14 @@ jobs:
                   txt,
                   count=1,
               )
-              p.write_text(txt, encoding="utf-8")
+          if "android:largeHeap" not in txt:
+              txt = re.sub(
+                  r'(<application\b)',
+                  r'\1 android:largeHeap="true"',
+                  txt,
+                  count=1,
+              )
+          p.write_text(txt, encoding="utf-8")
           PY
       - name: Build Community test APK
         if: env.APK_VARIANT == 'debug'

@@ -1082,6 +1082,35 @@ impl SessionManager {
           locked.notice = None;
           locked.prewarm_failed.remove(&key);
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
+          #[cfg(target_os = "macos")]
+          let mut acc = acc;
+          #[cfg(target_os = "macos")]
+          if !platform::macos_supports_per_webview_proxy()
+            && acc.auth_state == AuthState::Authenticated
+            && !Self::uses_native_direct_stage(&acc)
+            && (acc.provider_id.is_muse()
+              || acc.provider_id.is_hark()
+              || acc.provider_id.is_xiaodou())
+            && Self::resolve_account_effective_proxy(&locked.store, &acc)
+              .ok()
+              .flatten()
+              .is_some()
+          {
+            if let Some(rec) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            {
+              rec.lightweight_chat = true;
+              acc.lightweight_chat = true;
+            }
+            let _ = locked.persist_metadata();
+            locked.notice = Some(
+              "macOS 13 网页端不支持单账号独立代理，已自动切至轻量协议模式（独立节点已生效）"
+                .to_string(),
+            );
+          }
           if Self::uses_native_direct_stage(&acc) {
             if let Some(entry) = locked.warm_pool.remove(&key) {
               Self::close_warm_entry(app, entry);

@@ -2269,6 +2269,13 @@ impl SessionManager {
     let notif = app.notification();
     let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
     if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+      #[cfg(not(desktop))]
+      {
+        static ANDROID_NOTIF_PERM_REQUESTED: AtomicBool = AtomicBool::new(false);
+        if ANDROID_NOTIF_PERM_REQUESTED.swap(true, Ordering::SeqCst) {
+          return;
+        }
+      }
       perm = notif.request_permission().unwrap_or(PermissionState::Denied);
     }
     if perm == PermissionState::Granted {
@@ -2342,7 +2349,32 @@ impl SessionManager {
     };
     let _ = app.emit("ai-reply-notify", &payload);
 
-    if show_popup {
+    #[cfg(not(desktop))]
+    let suppress_mobile_system_popup = if kind == "group" {
+      if is_same_chat {
+        true
+      } else {
+        static LAST_GROUP_NOTIF_MS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> =
+          std::sync::OnceLock::new();
+        let map = LAST_GROUP_NOTIF_MS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = group_id.clone().unwrap_or_default();
+        let now = now_ms();
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let last = guard.get(&key).copied().unwrap_or(0);
+        if now.saturating_sub(last) < 3_000 {
+          true
+        } else {
+          guard.insert(key, now);
+          false
+        }
+      }
+    } else {
+      false
+    };
+    #[cfg(desktop)]
+    let suppress_mobile_system_popup = false;
+
+    if show_popup && !suppress_mobile_system_popup {
       let notif_id = self.notification_seq.fetch_add(1, Ordering::SeqCst);
       if let Ok(mut map) = self.notification_targets.lock() {
         if map.len() > 100 {

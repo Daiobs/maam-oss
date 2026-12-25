@@ -618,6 +618,99 @@ fn extract_pdf_fallback_text(bytes: &[u8]) -> Option<String> {
   }
 }
 
+pub fn sniff_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+  if bytes.is_empty() {
+    return None;
+  }
+  if bytes.starts_with(b"%PDF-") || bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
+    return Some("application/pdf");
+  }
+  if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    return Some("image/png");
+  }
+  if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    return Some("image/jpeg");
+  }
+  if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    return Some("image/gif");
+  }
+  if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    return Some("image/webp");
+  }
+  if bytes.len() >= 14 && &bytes[0..2] == b"BM" && bytes[6..10] == [0, 0, 0, 0] {
+    return Some("image/bmp");
+  }
+  if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    return Some("audio/wav");
+  }
+  if bytes.starts_with(b"ID3")
+    || (bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1] & 0xE6, 0xE2 | 0xE4 | 0xE6))
+  {
+    return Some("audio/mpeg");
+  }
+  if bytes.starts_with(b"OggS") {
+    return Some("audio/ogg");
+  }
+  if bytes.starts_with(b"fLaC") {
+    return Some("audio/flac");
+  }
+  if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+    return match &bytes[8..12] {
+      b"M4A " | b"M4B " => Some("audio/mp4"),
+      b"avif" | b"avis" => Some("image/avif"),
+      b"heic" | b"heix" | b"mif1" => Some("image/heic"),
+      _ => Some("video/mp4"),
+    };
+  }
+  if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+    return Some("video/webm");
+  }
+  if bytes.starts_with(b"PK\x03\x04") {
+    if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
+      if archive.by_name("word/document.xml").is_ok() {
+        return Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      }
+      if archive.by_name("xl/workbook.xml").is_ok() {
+        return Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      }
+      if archive.by_name("content.xml").is_ok() {
+        return Some("application/vnd.oasis.opendocument.spreadsheet");
+      }
+    }
+    return Some("application/zip");
+  }
+  let head_len = bytes.len().min(512);
+  let head_str = match std::str::from_utf8(&bytes[..head_len]) {
+    Ok(s) => Some(s),
+    Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok(),
+  };
+  if let Some(s) = head_str {
+    let low = s.trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
+    if low.starts_with("<svg") || (low.starts_with("<?xml") && low.contains("<svg")) {
+      return Some("image/svg+xml");
+    }
+  }
+  if (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]))
+    && decode_plain_text(bytes).is_some()
+  {
+    return Some("text/plain");
+  }
+  let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+  if !body.contains(&0)
+    && !body
+      .iter()
+      .take(8192)
+      .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
+  {
+    if let Ok(text) = std::str::from_utf8(body) {
+      if !text.trim().is_empty() {
+        return Some("text/plain");
+      }
+    }
+  }
+  None
+}
+
 pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
   if let Some(pre) = att
     .extracted_text
@@ -628,20 +721,43 @@ pub fn extract_attachment_text(att: &DirectUploadAttachment) -> Option<String> {
     return Some(clip_with_notice(pre, MAX_CHARS_PER_DOC));
   }
   let bytes = load_attachment_bytes(att)?;
+  let sniffed = sniff_mime_from_bytes(&bytes);
+  if matches!(
+    sniffed,
+    Some(m)
+      if (m.starts_with("image/") && m != "image/svg+xml")
+        || m.starts_with("audio/")
+        || m.starts_with("video/")
+        || m == "application/zip"
+  ) {
+    return None;
+  }
   let ext = file_ext_lower(&att.name);
   let mime = att.mime_type.trim().to_ascii_lowercase();
-  let raw = if ext == "docx" || mime.contains("wordprocessingml") {
+  let raw = if ext == "docx"
+    || mime.contains("wordprocessingml")
+    || sniffed == Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+  {
     extract_docx_text(&bytes)
   } else if ext == "doc" || mime == "application/msword" {
     extract_doc_legacy_text(&bytes, att)
   } else if matches!(ext.as_str(), "xlsx" | "xls" | "xlsb" | "ods")
     || mime.contains("spreadsheetml")
     || mime == "application/vnd.ms-excel"
+    || matches!(
+      sniffed,
+      Some(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          | "application/vnd.oasis.opendocument.spreadsheet"
+      )
+    )
   {
     extract_excel_text(&bytes)
-  } else if ext == "pdf" || mime == "application/pdf" {
+  } else if sniffed == Some("application/pdf") {
     extract_pdf_fallback_text(&bytes)
-  } else if is_document_attachment(att) {
+  } else if matches!(sniffed, Some("text/plain" | "image/svg+xml"))
+    || is_document_attachment(att)
+  {
     decode_plain_text(&bytes)
   } else {
     None
@@ -812,5 +928,29 @@ mod tests {
     };
     let res = extract_attachment_text(&att).expect("prefer extracted_text");
     assert!(res.contains("内容过长已截断"));
+  }
+
+  #[test]
+  fn sniffs_real_mime_and_extracts_octet_stream_markdown() {
+    assert_eq!(sniff_mime_from_bytes(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
+    assert_eq!(sniff_mime_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+    assert_eq!(sniff_mime_from_bytes(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+    assert_eq!(sniff_mime_from_bytes(b"%PDF-1.7\n"), Some("application/pdf"));
+    assert_eq!(sniff_mime_from_bytes(b"ID3\x03\x00\x00"), Some("audio/mpeg"));
+    assert_eq!(sniff_mime_from_bytes(b"\x00\x00\x00\x18ftypisom"), Some("video/mp4"));
+    assert_eq!(sniff_mime_from_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"), Some("image/svg+xml"));
+    assert_eq!(sniff_mime_from_bytes("# 标题\n正文内容".as_bytes()), Some("text/plain"));
+    assert_eq!(sniff_mime_from_bytes(&[0x00, 0x01, 0x02, 0xFF]), None);
+
+    let md = "# 报告\n真实内容".as_bytes();
+    let att = DirectUploadAttachment {
+      name: "artifact".to_string(),
+      mime_type: "application/octet-stream".to_string(),
+      data_base64: base64::engine::general_purpose::STANDARD.encode(md),
+      size: md.len(),
+      local_path: None,
+      extracted_text: None,
+    };
+    assert_eq!(extract_attachment_text(&att).as_deref(), Some("# 报告\n真实内容"));
   }
 }
