@@ -778,6 +778,10 @@ type ModalMode =
       mediaCacheMaxFiles: number;
       protocolProbeConcurrency: number;
       startupRefreshLightweightMuse: boolean;
+      poolAutoFailoverEnabled: boolean;
+      poolFailoverThreshold: number;
+      poolFailoverCooldownMins: number;
+      poolFailoverRecoveryMode: "return_to_preferred" | "sticky_on_takeover";
       enableProtocolTransport: boolean;
       museVideoAutoSwitchEnabled: boolean;
       museVideoSwitchScope: "same_group" | "specific_group" | "all";
@@ -7872,6 +7876,17 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     } else if (sidebarQuota) {
       preview = lightweight ? t("点击开始对话") : t("点击打开会话");
     }
+    const failoverState = (state.poolFailoverStates ?? []).find(
+      (fs) => fs.accountUuid === acc.uuid && fs.failoverActive
+    );
+    const failoverBadgeHtml = failoverState
+      ? `<span class="auth-status-badge" title="${escapeHtml(
+          t(
+            "首选节点持续故障已进入冷却，当前自动按池内最小负载接管至：{0}",
+            failoverState.activeNodeName ?? failoverState.activeNodeId
+          )
+        )}">${tHtml("自动接管")}</span>`
+      : "";
     const ipRiskBadgeHtml = ipRisk
       ? `<span class="ip-risk-badge is-${ipRisk.level}" title="${escapeHtml(ipRisk.tooltip)}">${tHtml("{0}号同IP", ipRisk.count)}</span>`
       : "";
@@ -7911,7 +7926,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               ${acc.groupName ? `<span class="wx-group-pill" title="${escapeHtml(acc.groupName)}">${escapeHtml(acc.groupName)}</span>` : ""}
               ${renderVideoCooldownPillHtml(acc)}
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
-              ${proxyWarnBadgeHtml}${ipRiskBadgeHtml}
+              ${proxyWarnBadgeHtml}${failoverBadgeHtml}${ipRiskBadgeHtml}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -12873,6 +12888,63 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-hint">${tHtml("开启后，应用重启时在后台并发刷新轻量模式 Muse / Hark 账号（含待检测灰号）状态与积分余额。")}</div>
       <div class="setting-field">
         <div class="setting-field-head">
+          <span class="modal-desc">${tHtml("静态代理池故障自愈（粘性保活 + 池内最小负载接管）")}</span>
+          <button id="modal-reset-pool-failover-btn" class="mini-link-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置节点冷却")}</button>
+        </div>
+        <label class="setting-row" for="modal-pool-failover-enabled-checkbox">
+          <span class="setting-label">${tHtml("单节点持续故障时在同池内自动分散接管")}</span>
+          <input id="modal-pool-failover-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.poolAutoFailoverEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <div class="modal-hint">${tHtml("平时严格粘性走账号首选节点不换 IP；连续多波连接失败后自动按池内最小负载切往其他健康节点（WebView / 协议对话同步生效，全池故障仍拦截不直连；关闭则恢复严格原版单节点拦截）。")}</div>
+        ${
+          modal.poolAutoFailoverEnabled
+            ? `
+        <div class="setting-field-head" style="margin-top:8px;">
+          <label class="modal-desc" for="modal-pool-failover-threshold-input">${tHtml("连续失败波次阈值（防抖迟滞，2–10）")}</label>
+        </div>
+        <input id="modal-pool-failover-threshold-input" class="modal-input" type="number" min="2" max="10" step="1" value="${escapeHtml(String(modal.poolFailoverThreshold))}" ${saving ? "disabled" : ""} />
+        <div class="preset-chips">
+          ${[
+            { val: 2, label: t("2 灵敏") },
+            { val: 3, label: t("3 推荐") },
+            { val: 5, label: t("5 稳健") },
+          ]
+            .map(
+              (p) =>
+                `<button class="preset-chip" data-pool-failover-threshold-preset="${p.val}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="setting-field-head" style="margin-top:8px;">
+          <label class="modal-desc" for="modal-pool-failover-cooldown-input">${tHtml("故障节点冷却时长（分钟，1–60）")}</label>
+        </div>
+        <input id="modal-pool-failover-cooldown-input" class="modal-input" type="number" min="1" max="60" step="1" value="${escapeHtml(String(modal.poolFailoverCooldownMins))}" ${saving ? "disabled" : ""} />
+        <div class="preset-chips">
+          ${[
+            { val: 5, label: t("5 分钟") },
+            { val: 10, label: t("10 分钟（推荐）") },
+            { val: 15, label: t("15 分钟") },
+            { val: 30, label: t("30 分钟") },
+          ]
+            .map(
+              (p) =>
+                `<button class="preset-chip" data-pool-failover-cooldown-preset="${p.val}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="setting-field-head" style="margin-top:8px;">
+          <label class="modal-desc" for="modal-pool-failover-recovery-select">${tHtml("冷却到期恢复策略")}</label>
+        </div>
+        <select id="modal-pool-failover-recovery-select" class="modal-input" ${saving ? "disabled" : ""}>
+          <option value="return_to_preferred" ${modal.poolFailoverRecoveryMode === "return_to_preferred" ? "selected" : ""}>${tHtml("冷却到期自动回切首选节点（推荐，恢复均衡）")}</option>
+          <option value="sticky_on_takeover" ${modal.poolFailoverRecoveryMode === "sticky_on_takeover" ? "selected" : ""}>${tHtml("接管节点健康时保持粘性（减少二次换 IP）")}</option>
+        </select>
+        `
+            : ""
+        }
+      </div>
+      <div class="setting-field">
+        <div class="setting-field-head">
           <label class="modal-desc" for="modal-media-cache-mb-input">${tHtml("媒体缓存容量上限（MB）")}</label>
         </div>
         <input id="modal-media-cache-mb-input" class="modal-input" type="number" min="512" max="32768" step="256" value="${escapeHtml(String(modal.mediaCacheMaxMb))}" ${saving ? "disabled" : ""} />
@@ -15411,12 +15483,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 return `${batchRow}${warnHint}<div class="pool-account-list">${listHtml}</div>`;
               })()}
               <div class="modal-hint">${tHtml(
-                "已取消自动故障切换：账号固定走所选节点，节点不通时报错拦截不切 IP、不走直连；多账号可手动共用同一节点。",
+                (state.settings.poolAutoFailoverEnabled ?? true)
+                  ? "已开启静态池故障自愈：平时固定走首选节点防撞 IP，单节点持续故障时按池内最小负载自动分散接管，全池故障仍拦截不直连（可在系统设置调整）。"
+                  : "已关闭自动故障切换：账号固定走所选节点，节点不通时报错拦截不切 IP、不走直连；多账号可手动共用同一节点。",
               )}</div>
             </div>
           </div>
           <div class="modal-footer">
             ${editing ? `<button id="pool-delete-btn" class="btn danger-outline left-action" type="button" ${saving ? "disabled" : ""}>${tHtml("删除此池")}</button>` : ""}
+            ${editing && !ppModal.dynamicRotatingDraft ? `<button id="pool-reset-failover-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置冷却")}</button>` : ""}
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存并应用")}</button>
           </div>
@@ -25938,6 +26013,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mediaCacheMaxFiles: Math.max(400, Math.min(10000, state.settings.mediaCacheMaxFiles ?? 2000)),
       protocolProbeConcurrency: Math.max(1, Math.min(32, state.settings.protocolProbeConcurrency ?? 12)),
       startupRefreshLightweightMuse: state.settings.startupRefreshLightweightMuse ?? true,
+      poolAutoFailoverEnabled: state.settings.poolAutoFailoverEnabled ?? true,
+      poolFailoverThreshold: Math.max(2, Math.min(10, state.settings.poolFailoverThreshold ?? 3)),
+      poolFailoverCooldownMins: Math.max(1, Math.min(60, state.settings.poolFailoverCooldownMins ?? 10)),
+      poolFailoverRecoveryMode:
+        state.settings.poolFailoverRecoveryMode === "sticky_on_takeover"
+          ? "sticky_on_takeover"
+          : "return_to_preferred",
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
       museVideoAutoSwitchEnabled: Boolean(state.settings.museVideoAutoSwitchEnabled),
       museVideoSwitchScope:
@@ -28825,6 +28907,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     });
+
+    document.querySelector("#pool-reset-failover-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "proxy-pool" || !modal.poolId || modal.saving) return;
+      modal.saving = true;
+      render();
+      await callCommand("reset_proxy_pool_failover", { poolId: modal.poolId });
+      if (modal.kind === "proxy-pool") {
+        modal.saving = false;
+        render();
+      }
+    });
   }
 
   const handleSmartSwitchProvider = async (targetPid: ProviderId) => {
@@ -31308,6 +31401,74 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-pool-failover-enabled-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.poolAutoFailoverEnabled = (ev.currentTarget as HTMLInputElement).checked;
+      render();
+    }
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-pool-failover-threshold-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.poolFailoverThreshold = Number.isFinite(parsed)
+        ? Math.min(10, Math.max(2, parsed))
+        : 3;
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-pool-failover-threshold-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const parsed = Number.parseInt(btn.dataset.poolFailoverThresholdPreset ?? "3", 10);
+      modal.poolFailoverThreshold = Number.isFinite(parsed)
+        ? Math.min(10, Math.max(2, parsed))
+        : 3;
+      const input = document.querySelector<HTMLInputElement>("#modal-pool-failover-threshold-input");
+      if (input) input.value = String(modal.poolFailoverThreshold);
+    });
+  });
+
+  document.querySelector<HTMLInputElement>("#modal-pool-failover-cooldown-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "settings") {
+      const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
+      modal.poolFailoverCooldownMins = Number.isFinite(parsed)
+        ? Math.min(60, Math.max(1, parsed))
+        : 10;
+    }
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-pool-failover-cooldown-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "settings" || modal.saving) return;
+      const parsed = Number.parseInt(btn.dataset.poolFailoverCooldownPreset ?? "10", 10);
+      modal.poolFailoverCooldownMins = Number.isFinite(parsed)
+        ? Math.min(60, Math.max(1, parsed))
+        : 10;
+      const input = document.querySelector<HTMLInputElement>("#modal-pool-failover-cooldown-input");
+      if (input) input.value = String(modal.poolFailoverCooldownMins);
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#modal-pool-failover-recovery-select")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      const v = (ev.currentTarget as HTMLSelectElement).value;
+      modal.poolFailoverRecoveryMode =
+        v === "sticky_on_takeover" ? "sticky_on_takeover" : "return_to_preferred";
+    }
+  });
+
+  document.querySelector("#modal-reset-pool-failover-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    modal.saving = true;
+    render();
+    await callCommand("reset_proxy_pool_failover", { poolId: null });
+    if (modal.kind === "settings") {
+      modal.saving = false;
+      render();
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-media-cache-mb-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "settings") {
       const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
@@ -33591,6 +33752,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           mediaCacheMaxFiles: currentModal.mediaCacheMaxFiles,
           protocolProbeConcurrency: currentModal.protocolProbeConcurrency,
           startupRefreshLightweightMuse: currentModal.startupRefreshLightweightMuse,
+          poolAutoFailoverEnabled: currentModal.poolAutoFailoverEnabled,
+          poolFailoverThreshold: currentModal.poolFailoverThreshold,
+          poolFailoverCooldownMins: currentModal.poolFailoverCooldownMins,
+          poolFailoverRecoveryMode: currentModal.poolFailoverRecoveryMode,
           enableProtocolTransport: currentModal.enableProtocolTransport,
           uiZoomPercent: currentModal.uiZoomPercent,
           replyNotificationEnabled: currentModal.replyNotificationEnabled,

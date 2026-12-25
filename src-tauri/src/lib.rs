@@ -22,6 +22,7 @@ mod protocol_muse;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
+mod proxy_failover;
 mod self_hosted_sync;
 mod session_manager;
 mod singbox_sidecar;
@@ -1764,6 +1765,17 @@ async fn clear_account_video_cooldown(
 }
 
 #[tauri::command]
+async fn reset_proxy_pool_failover(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  pool_id: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  mgr
+    .reset_proxy_pool_failover(&app, pool_id.as_deref())
+    .await
+}
+
+#[tauri::command]
 async fn update_app_settings(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1782,6 +1794,10 @@ async fn update_app_settings(
   media_cache_max_files: Option<u32>,
   protocol_probe_concurrency: Option<u8>,
   startup_refresh_lightweight_muse: Option<bool>,
+  pool_auto_failover_enabled: Option<bool>,
+  pool_failover_threshold: Option<u8>,
+  pool_failover_cooldown_mins: Option<u16>,
+  pool_failover_recovery_mode: Option<String>,
   enable_protocol_transport: Option<bool>,
   ui_zoom_percent: Option<u16>,
   reply_notification_enabled: Option<bool>,
@@ -1823,6 +1839,10 @@ async fn update_app_settings(
       media_cache_max_files,
       protocol_probe_concurrency,
       startup_refresh_lightweight_muse,
+      pool_auto_failover_enabled,
+      pool_failover_threshold,
+      pool_failover_cooldown_mins,
+      pool_failover_recovery_mode,
       enable_protocol_transport,
       ui_zoom_percent,
       reply_notification_enabled,
@@ -4587,6 +4607,7 @@ pub fn run() {
       save_proxy_pool,
       rotate_account_proxy_session,
       delete_proxy_pool,
+      reset_proxy_pool_failover,
       test_proxy_pool,
       check_accounts_proxy_health,
       copy_account_cookie,

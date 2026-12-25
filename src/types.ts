@@ -342,6 +342,10 @@ export interface AppSettings {
   mediaCacheMaxFiles?: number;
   protocolProbeConcurrency?: number;
   startupRefreshLightweightMuse?: boolean;
+  poolAutoFailoverEnabled?: boolean;
+  poolFailoverThreshold?: number;
+  poolFailoverCooldownMins?: number;
+  poolFailoverRecoveryMode?: "return_to_preferred" | "sticky_on_takeover" | string;
   enableProtocolTransport?: boolean;
   uiZoomPercent?: number;
   downloadDirectory?: string;
@@ -821,6 +825,16 @@ export interface AccountPageError {
   message: string;
 }
 
+export interface AccountFailoverRuntimeState {
+  poolId: string;
+  accountUuid: string;
+  preferredNodeId?: string | null;
+  activeNodeId: string;
+  activeNodeName?: string | null;
+  failoverActive: boolean;
+  degradedNodeCount: number;
+}
+
 export interface ManagerSnapshot {
   stateVersion?: number;
   platform: string;
@@ -844,6 +858,7 @@ export interface ManagerSnapshot {
   externalAgents: ExternalAgentRecord[];
   cueDirectChats?: CueDirectChatRecord[];
   proxyPools?: ProxyPool[];
+  poolFailoverStates?: AccountFailoverRuntimeState[];
   accountErrors?: AccountPageError[];
   cueBrowserWaitingUuid?: string | null;
   harkBrowserWaitingUuid?: string | null;
