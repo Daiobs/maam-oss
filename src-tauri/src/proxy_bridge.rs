@@ -605,7 +605,7 @@ pub fn update_account_pool_route_with_nodes(
         w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating);
       });
     }
-  }
+  };
 }
 
 fn apply_static_failover_metadata(
@@ -629,12 +629,13 @@ fn apply_static_failover_metadata(
   match state_arc.try_write() {
     Ok(mut w) => w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating),
     Err(_) => {
+      let state_clone = Arc::clone(&state_arc);
       tauri::async_runtime::spawn(async move {
-        let mut w = state_arc.write().await;
+        let mut w = state_clone.write().await;
         w.set_static_failover_metadata(candidates, preferred_node_id, dynamic_rotating);
       });
     }
-  }
+  };
 }
 
 fn format_connect_target(clean_host: &str, target_port: u16) -> String {
