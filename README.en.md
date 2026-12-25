@@ -138,4 +138,4 @@ cd sync-server-cf && npx wrangler deploy
 ## Credits & License
 
 - References: [qybaihe/botark](https://github.com/qybaihe/botark), [Resinat/Resin](https://github.com/Resinat/Resin).
-- Licensed under [Apache-2.0](LICENSE). Active in [LINUX DO](https://linux.do/). This repo is the standalone open-source Community Edition; official Releases may include closed-source Pro extensions.
+- Licensed under [Apache-2.0](LICENSE). Active in [LINUX DO](https://linux.do/). Releases provide both Official builds and pure open-source Community builds (`account-manager-community-*`); see [PRIVACY.md](PRIVACY.md) for build differences, outbound requests, and SHA-256 verification.

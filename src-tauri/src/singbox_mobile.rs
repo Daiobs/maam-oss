@@ -1,7 +1,7 @@
 use super::{
   apply_probe_route_info, build_manual_proxy_outbound, build_singbox_config_full,
-  collect_active_pool_nodes_owned, resolve_relay_outbound, ChainedAccountSpec,
-  PoolLocalNode, RelayOutboundSpec,
+  build_singbox_config_with_bypass, collect_active_pool_nodes_owned, resolve_relay_outbound,
+  ChainedAccountSpec, PoolLocalNode, RelayOutboundSpec, SingboxBypassTarget,
 };
 use crate::storage::{AccountRecord, ProxyPool, RelayProxyConfig, SubscriptionNode};
 use futures_util::{stream, StreamExt};
@@ -16,6 +16,10 @@ use url::Url;
 
 type Start = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> usize;
 type Stop = unsafe extern "C" fn(usize);
+#[cfg(target_os = "android")]
+type SetBypassNetwork = unsafe extern "C" fn(u64);
+#[cfg(target_os = "android")]
+type EnsureProtectServer = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> i32;
 type NodeProbe = (String, String, Result<(u64, String), String>);
 
 #[cfg(target_os = "ios")]
@@ -29,24 +33,96 @@ fn engine_api() -> Result<(Start, Stop), String> {
   Ok((DiehaoSingBoxStart, DiehaoSingBoxStop))
 }
 
+#[cfg(target_os = "ios")]
+pub fn update_android_bypass_network(_network_handle: u64) {}
+
 #[cfg(target_os = "android")]
-fn engine_api() -> Result<(Start, Stop), String> {
+struct AndroidEngineApi {
+  _library: libloading::Library,
+  start: Start,
+  stop: Stop,
+  set_bypass_network: Option<SetBypassNetwork>,
+  ensure_protect_server: Option<EnsureProtectServer>,
+}
+
+#[cfg(target_os = "android")]
+fn android_engine_api() -> Result<&'static AndroidEngineApi, String> {
   use libloading::Library;
   use std::sync::OnceLock;
-  static API: OnceLock<Result<(Library, Start, Stop), String>> = OnceLock::new();
-  let (_, start, stop) = API
-    .get_or_init(|| unsafe {
-      let load_error = |error| format!("加载移动端 sing-box 失败: {error}");
-      let library = Library::new("libdiehao_sing_box.so").map_err(load_error)?;
-      let start = *library
-        .get::<Start>(b"DiehaoSingBoxStart\0")
-        .map_err(load_error)?;
-      let stop = *library.get::<Stop>(b"DiehaoSingBoxStop\0").map_err(load_error)?;
-      Ok((library, start, stop))
+  static API: OnceLock<Result<AndroidEngineApi, String>> = OnceLock::new();
+  API.get_or_init(|| unsafe {
+    let load_error = |error| format!("加载移动端 sing-box 失败: {error}");
+    let library = Library::new("libdiehao_sing_box.so").map_err(load_error)?;
+    let start = *library
+      .get::<Start>(b"DiehaoSingBoxStart\0")
+      .map_err(load_error)?;
+    let stop = *library.get::<Stop>(b"DiehaoSingBoxStop\0").map_err(load_error)?;
+    let set_bypass_network = library
+      .get::<SetBypassNetwork>(b"DiehaoSingBoxSetBypassNetwork\0")
+      .ok()
+      .map(|s| *s);
+    let ensure_protect_server = library
+      .get::<EnsureProtectServer>(b"DiehaoSingBoxEnsureProtectServer\0")
+      .ok()
+      .map(|s| *s);
+    Ok(AndroidEngineApi {
+      _library: library,
+      start,
+      stop,
+      set_bypass_network,
+      ensure_protect_server,
     })
-    .as_ref()
-    .map_err(Clone::clone)?;
-  Ok((*start, *stop))
+  })
+  .as_ref()
+  .map_err(Clone::clone)
+}
+
+#[cfg(target_os = "android")]
+fn engine_api() -> Result<(Start, Stop), String> {
+  let api = android_engine_api()?;
+  Ok((api.start, api.stop))
+}
+
+#[cfg(target_os = "android")]
+pub fn update_android_bypass_network(network_handle: u64) {
+  if let Ok(api) = android_engine_api() {
+    if let Some(f) = api.set_bypass_network {
+      unsafe { f(network_handle) };
+    }
+  }
+}
+
+async fn prepare_mobile_bypass_protect_path(app: &AppHandle) -> Option<String> {
+  #[cfg(target_os = "android")]
+  {
+    use tauri::Manager;
+    let info = crate::platform::mobile::get_bypass_network(app).await.ok()?;
+    if info.network_handle == 0 {
+      return None;
+    }
+    let api = android_engine_api().ok()?;
+    let ensure_fn = api.ensure_protect_server?;
+    update_android_bypass_network(info.network_handle);
+    let cache_dir = app.path().app_cache_dir().ok()?;
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let sock_path = cache_dir.join("singbox-bypass.sock");
+    let sock_str = sock_path.to_str()?.to_string();
+    let sock_c = CString::new(sock_str.as_str()).ok()?;
+    let mut err_buf = [0 as c_char; 512];
+    let ok = unsafe { ensure_fn(sock_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+    if ok == 1 {
+      Some(sock_str)
+    } else {
+      let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy();
+      eprintln!("[sing-box-mobile] protect socket failed: {msg}");
+      None
+    }
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = app;
+    None
+  }
 }
 
 struct Engine {
@@ -56,24 +132,19 @@ struct Engine {
 
 impl Engine {
   fn start(
-    ports: &[u16],
-    nodes: &[&SubscriptionNode],
+    entries: &[(u16, &SubscriptionNode, bool)],
     relay: Option<&RelayOutboundSpec>,
     relay_port: Option<u16>,
     chained: &[(u16, &ChainedAccountSpec)],
+    bypass_protect_path: Option<&str>,
     enable_ipv6: bool,
   ) -> Result<Self, String> {
-    let entries: Vec<_> = ports
-      .iter()
-      .zip(nodes)
-      .map(|(&port, &node)| (port, node, false))
-      .collect();
-    Self::start_config(build_singbox_config_full(
-      &entries,
+    Self::start_config(build_singbox_config_with_bypass(
+      entries,
       relay,
       relay_port,
       chained,
-      None,
+      bypass_protect_path.map(SingboxBypassTarget::ProtectPath),
       enable_ipv6,
     ))
   }
@@ -316,18 +387,27 @@ pub async fn validate_subscription_nodes(
 }
 
 pub async fn sync_runtime(
+  app: &AppHandle,
   pools: &[ProxyPool],
   relay: &RelayProxyConfig,
   accounts: &[AccountRecord],
 ) -> Result<(), String> {
   let enable_ipv6 = relay.enable_ipv6;
-  let owned_pool_nodes: Vec<(&String, Vec<SubscriptionNode>)> = pools
+  let owned_pool_nodes: Vec<(&String, Vec<SubscriptionNode>, bool)> = pools
     .iter()
-    .map(|pool| (&pool.id, collect_active_pool_nodes_owned(pool, accounts)))
+    .map(|pool| {
+      (
+        &pool.id,
+        collect_active_pool_nodes_owned(pool, accounts),
+        pool.bypass_tun,
+      )
+    })
     .collect();
   let entries: Vec<_> = owned_pool_nodes
     .iter()
-    .flat_map(|(pool_id, nodes)| nodes.iter().map(move |node| (*pool_id, node)))
+    .flat_map(|(pool_id, nodes, bypass_tun)| {
+      nodes.iter().map(move |node| (*pool_id, node, *bypass_tun))
+    })
     .collect();
   let relay_spec = resolve_relay_outbound(relay, pools);
   let chained_specs: Vec<ChainedAccountSpec> = accounts
@@ -378,14 +458,28 @@ pub async fn sync_runtime(
     })
     .collect();
 
+  let any_bypass = entries.iter().any(|(_, _, bypass)| *bypass)
+    || relay_spec.as_ref().is_some_and(|r| r.bypass_tun)
+    || chained_specs
+      .iter()
+      .any(|cs| cs.relay_override.as_ref().is_some_and(|r| r.bypass_tun));
+  let bypass_protect_path = if any_bypass {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
+
   let mut hasher = Sha256::new();
   hasher.update(if enable_ipv6 { b"v6:1" } else { b"v6:0" });
   hasher.update(if super::has_ipv4_route() { b"v4:1" } else { b"v4:0" });
-  for (pool_id, node) in &entries {
+  hasher.update(bypass_protect_path.as_deref().unwrap_or("").as_bytes());
+  for (pool_id, node, bypass) in &entries {
     hasher.update(serde_json::to_vec(&(pool_id, node)).map_err(|error| error.to_string())?);
+    hasher.update(if *bypass { b"b1" } else { b"b0" });
   }
   if let Some(ref rs) = relay_spec {
     hasher.update(b"RELAY|");
+    hasher.update(if rs.bypass_tun { b"1" } else { b"0" });
     hasher.update(rs.outbound.to_string().as_bytes());
   }
   for cs in &chained_specs {
@@ -395,6 +489,7 @@ pub async fn sync_runtime(
     hasher.update(cs.landing_url.as_bytes());
     if let Some(ref ov) = cs.relay_override {
       hasher.update(b"|OV|");
+      hasher.update(if ov.bypass_tun { b"1" } else { b"0" });
       hasher.update(ov.outbound.to_string().as_bytes());
     }
   }
@@ -420,7 +515,7 @@ pub async fn sync_runtime(
   };
   let entries: Vec<_> = entries
     .into_iter()
-    .map(|(pool_id, node)| (pool_id.clone(), standalone_node(node)))
+    .map(|(pool_id, node, bypass)| (pool_id.clone(), standalone_node(node), bypass))
     .collect();
   tokio::task::spawn_blocking(move || {
     if entries.is_empty() && relay_spec.is_none() && chained_specs.is_empty() {
@@ -445,11 +540,11 @@ pub async fn sync_runtime(
       let mut active_entries = entries;
       let mut next_skipped: HashMap<(String, String), String> = HashMap::new();
       if !active_entries.is_empty() {
-        let node_refs: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
+        let node_refs: Vec<_> = active_entries.iter().map(|(_, node, _)| node).collect();
         if check_nodes_subset_mobile(&node_refs, enable_ipv6).is_err() {
           let (valid_idx, invalid_idx) = partition_valid_nodes_mobile(&node_refs, enable_ipv6);
           for (idx, reason) in &invalid_idx {
-            let (pid, n) = &active_entries[*idx];
+            let (pid, n, _) = &active_entries[*idx];
             eprintln!(
               "[sing-box-mobile] skipped invalid node {} ({}): {}",
               n.name, n.protocol, reason
@@ -492,18 +587,22 @@ pub async fn sync_runtime(
           None
         };
         let chain_ports = ports[cursor..].to_vec();
-        let nodes: Vec<_> = active_entries.iter().map(|(_, node)| node).collect();
+        let start_entries: Vec<(u16, &SubscriptionNode, bool)> = pool_ports
+          .iter()
+          .zip(active_entries.iter())
+          .map(|(&p, (_, n, bypass))| (p, n, *bypass))
+          .collect();
         let chained_entries: Vec<(u16, &ChainedAccountSpec)> = chain_ports
           .iter()
           .zip(chained_specs.iter())
           .map(|(p, s)| (*p, s))
           .collect();
         match Engine::start(
-          &pool_ports,
-          &nodes,
+          &start_entries,
           relay_spec.as_ref(),
           relay_port,
           &chained_entries,
+          bypass_protect_path.as_deref(),
           enable_ipv6,
         ) {
           Ok(engine) => {
@@ -520,7 +619,7 @@ pub async fn sync_runtime(
         None => return Err(last_err.unwrap_or_else(|| "启动移动端 sing-box 失败".to_string())),
       };
       let mut pools = HashMap::<String, Vec<PoolLocalNode>>::new();
-      for ((pool_id, node), port) in active_entries.into_iter().zip(pool_ports) {
+      for ((pool_id, node, _), port) in active_entries.into_iter().zip(pool_ports) {
         pools.entry(pool_id).or_default().push(PoolLocalNode {
           node_id: node.id,
           name: node.name,
@@ -571,14 +670,19 @@ pub async fn sync_runtime(
 }
 
 pub async fn test_subscription_nodes_temp(
-  _app: &AppHandle,
+  app: &AppHandle,
   nodes: &[SubscriptionNode],
-  _bypass_tun: bool,
+  bypass_tun: bool,
   enable_ipv6: bool,
   target_url: Option<&str>,
 ) -> Result<Vec<NodeProbe>, String> {
   static PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
   let _guard = PROBE_LOCK.lock().await;
+  let bypass_protect_path = if bypass_tun {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
   let nodes: Vec<_> = nodes
     .iter()
     .filter(|node| node.enabled)
@@ -595,6 +699,7 @@ pub async fn test_subscription_nodes_temp(
   let mut results = Vec::new();
   for batch in nodes.chunks(MOBILE_TEST_BATCH_SIZE) {
     let batch = batch.to_vec();
+    let protect_owned = bypass_protect_path.clone();
     let (engine_opt, endpoints, invalid_probes) = tokio::task::spawn_blocking(move || {
       let node_refs: Vec<_> = batch.iter().collect();
       let mut invalid_probes: Vec<NodeProbe> = Vec::new();
@@ -617,8 +722,20 @@ pub async fn test_subscription_nodes_temp(
         return Ok::<_, String>((None, Vec::new(), invalid_probes));
       }
       let ports = allocate_ports(valid_batch.len())?;
-      let valid_refs: Vec<_> = valid_batch.iter().collect();
-      let engine = Engine::start(&ports, &valid_refs, None, None, &[], enable_ipv6)?;
+      let use_bypass = protect_owned.is_some();
+      let start_entries: Vec<(u16, &SubscriptionNode, bool)> = ports
+        .iter()
+        .zip(valid_batch.iter())
+        .map(|(&p, n)| (p, n, use_bypass))
+        .collect();
+      let engine = Engine::start(
+        &start_entries,
+        None,
+        None,
+        &[],
+        protect_owned.as_deref(),
+        enable_ipv6,
+      )?;
       let endpoints: Vec<_> = valid_batch.into_iter().zip(ports).collect();
       Ok::<_, String>((Some(engine), endpoints, invalid_probes))
     })
@@ -663,13 +780,18 @@ pub async fn test_subscription_nodes_temp(
 }
 
 pub async fn probe_chained_proxy_temp(
-  _app: &AppHandle,
+  app: &AppHandle,
   relay_spec: &RelayOutboundSpec,
   landing_url: &str,
   entry_url: &str,
   enable_ipv6: bool,
 ) -> Result<crate::platform::ProxyTestResult, String> {
   let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
+  let bypass_protect_path = if relay_spec.bypass_tun {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
   let relay_cloned = relay_spec.clone();
   let landing_owned = landing_url.to_string();
   let (port, engine) = tokio::task::spawn_blocking(move || {
@@ -683,12 +805,12 @@ pub async fn probe_chained_proxy_temp(
       relay_override: None,
     };
     let chained = [(port, &chain_spec)];
-    let cfg = build_singbox_config_full(
+    let cfg = build_singbox_config_with_bypass(
       &[],
       Some(&relay_cloned),
       None,
       &chained,
-      None,
+      bypass_protect_path.as_deref().map(SingboxBypassTarget::ProtectPath),
       enable_ipv6,
     );
     let engine = Engine::start_config(cfg)?;
@@ -710,20 +832,33 @@ pub async fn probe_chained_proxy_temp(
 }
 
 pub async fn probe_subscription_node_temp(
-  _app: &AppHandle,
+  app: &AppHandle,
   node: &SubscriptionNode,
   entry_url: &str,
-  _bypass_tun: bool,
+  bypass_tun: bool,
   enable_ipv6: bool,
   route_tag: &str,
 ) -> Result<crate::platform::ProxyTestResult, String> {
+  let bypass_protect_path = if bypass_tun {
+    prepare_mobile_bypass_protect_path(app).await
+  } else {
+    None
+  };
   let node_owned = standalone_node(node);
   let (port, engine) = tokio::task::spawn_blocking(move || {
     engine_api()?;
     let port = *allocate_ports(1)?
       .first()
       .ok_or_else(|| "分配本地测速端口失败".to_string())?;
-    let cfg = build_singbox_config_full(&[(port, &node_owned, false)], None, None, &[], None, enable_ipv6);
+    let use_bypass = bypass_protect_path.is_some();
+    let cfg = build_singbox_config_with_bypass(
+      &[(port, &node_owned, use_bypass)],
+      None,
+      None,
+      &[],
+      bypass_protect_path.as_deref().map(SingboxBypassTarget::ProtectPath),
+      enable_ipv6,
+    );
     let engine = Engine::start_config(cfg)?;
     Ok::<_, String>((port, engine))
   })

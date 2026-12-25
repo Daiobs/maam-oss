@@ -1,5 +1,36 @@
 use super::*;
 
+fn should_accept_incoming_sync_cookie(
+  existing_state: AuthState,
+  existing_ts: u64,
+  incoming_authenticated: bool,
+  incoming_ts: u64,
+  blocked_by_active_login: bool,
+  has_local_cached_cookies: bool,
+) -> bool {
+  if blocked_by_active_login || !incoming_authenticated {
+    return false;
+  }
+  match existing_state {
+    AuthState::Authenticated => {
+      incoming_ts > existing_ts
+        || (incoming_ts == 0 && existing_ts == 0 && !has_local_cached_cookies)
+    }
+    AuthState::LoggedOut => {
+      incoming_ts > existing_ts || (incoming_ts == 0 && existing_ts == 0)
+    }
+    AuthState::Unknown => incoming_ts >= existing_ts || existing_ts == 0,
+  }
+}
+
+fn should_reload_live_view_after_cookie_sync(
+  was_authenticated_before_sync: bool,
+  has_live_view: bool,
+  skip_direct_reload: bool,
+) -> bool {
+  has_live_view && !skip_direct_reload && !was_authenticated_before_sync
+}
+
 impl SessionManager {
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
@@ -240,6 +271,7 @@ impl SessionManager {
             ui_zoom_percent: Some(s.ui_zoom_percent),
             auto_approve: Some(s.auto_approve),
             isolate_same_proxy_keep_alive: Some(s.isolate_same_proxy_keep_alive),
+            shared_ip_warning_enabled: Some(s.shared_ip_warning_enabled),
             max_warm_desktop_views: Some(s.max_warm_desktop_views),
             idle_reclaim_mins: Some(s.idle_reclaim_mins),
             silent_sync_interval_mins: Some(s.silent_sync_interval_mins),
@@ -486,6 +518,7 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     )> = Vec::new();
     let mut accepted_cookie_ts: HashMap<(ProviderId, String), u64> = HashMap::new();
+    let was_authenticated_before_sync: HashSet<AccountKey>;
 
     {
       let mut locked = self.inner.lock().await;
@@ -669,6 +702,16 @@ impl SessionManager {
         (Some(pid.to_string()), node_id)
       };
 
+      was_authenticated_before_sync = locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| a.auth_state == AuthState::Authenticated)
+        .map(|a| AccountKey {
+          provider_id: a.provider_id.clone(),
+          uuid: a.uuid.clone(),
+        })
+        .collect();
       let mut incoming_account_order: HashMap<(ProviderId, String), usize> = HashMap::new();
       let mut incoming_provider_counts: HashMap<ProviderId, usize> = HashMap::new();
       for (idx, incoming) in payload.accounts.iter().enumerate() {
@@ -749,39 +792,26 @@ impl SessionManager {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
           let incoming_key_str = format!("{}:{}", incoming.provider_id.as_str(), incoming.uuid);
-          let has_incoming_meta_cookie = incoming.provider_id.is_muse()
-            && payload.account_cookies.get(&incoming_key_str).is_some_and(|list| {
-              list.iter().any(|c| {
-                let d = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
-                d == "meta.com"
-                  || d.ends_with(".meta.com")
-                  || d == "meta.ai"
-                  || d.ends_with(".meta.ai")
-              })
-            });
+          let has_local_cached_cookies = self
+            .sync_cookie_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&incoming_key_str)
+            .is_some_and(|list| !list.is_empty());
           let incoming_authenticated =
             incoming.auth_state == AuthState::Authenticated || incoming.provider_id.is_custom();
           let blocked_by_active_login = existing.auth_state != AuthState::Authenticated
             && active_login_guard_ms.is_some_and(|login_ts| {
               incoming.auth_updated_at_ms == 0 || incoming.auth_updated_at_ms < login_ts
             });
-          let accept_cookie = if blocked_by_active_login {
-            false
-          } else if existing.auth_state == AuthState::Authenticated {
-            incoming_authenticated
-              && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0)
-                || (has_incoming_meta_cookie
-                  && incoming.auth_updated_at_ms == existing.auth_updated_at_ms))
-          } else if existing.auth_state == AuthState::LoggedOut {
-            incoming_authenticated
-              && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
-          } else {
-            incoming_authenticated
-              && (incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
-                || existing.auth_updated_at_ms == 0)
-          };
+          let accept_cookie = should_accept_incoming_sync_cookie(
+            existing.auth_state,
+            existing.auth_updated_at_ms,
+            incoming_authenticated,
+            incoming.auth_updated_at_ms,
+            blocked_by_active_login,
+            has_local_cached_cookies,
+          );
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
@@ -1441,6 +1471,9 @@ impl SessionManager {
             if let Some(v) = prefs.isolate_same_proxy_keep_alive {
               s.isolate_same_proxy_keep_alive = v;
             }
+            if let Some(v) = prefs.shared_ip_warning_enabled {
+              s.shared_ip_warning_enabled = v;
+            }
             if let Some(v) = prefs.max_warm_desktop_views {
               s.max_warm_desktop_views = v.clamp(1, 12);
             }
@@ -1651,6 +1684,19 @@ impl SessionManager {
       if skip_due_to_newer_local_auth {
         continue;
       }
+      if was_authenticated_before_sync.contains(&key) {
+        let hosts = spec.cookie_hosts();
+        let incoming_hdr = Self::build_cookie_header_for_hosts(&specs, &hosts);
+        let cached_hdr = {
+          let sc = self.sync_cookie_cache.lock().unwrap_or_else(|e| e.into_inner());
+          sc.get(&format!("{}:{}", key.provider_id.as_str(), key.uuid))
+            .map(|cached| Self::build_cookie_header_for_hosts(cached, &hosts))
+            .unwrap_or_default()
+        };
+        if !incoming_hdr.is_empty() && incoming_hdr == cached_hdr {
+          continue;
+        }
+      }
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -1817,11 +1863,12 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          target.auth_state = if target.provider_id.is_custom() {
-            AuthState::Authenticated
-          } else {
-            AuthState::Unknown
-          };
+          target.auth_state =
+            if target.provider_id.is_custom() || was_authenticated_before_sync.contains(key) {
+              AuthState::Authenticated
+            } else {
+              AuthState::Unknown
+            };
           if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
             if ts > target.auth_updated_at_ms {
               target.auth_updated_at_ms = ts;
@@ -1898,6 +1945,7 @@ impl SessionManager {
       let mgr = Arc::clone(self);
       let app_bg = app.clone();
       let bg_keys = refreshed_keys;
+      let prev_auth_keys = was_authenticated_before_sync;
       tauri::async_runtime::spawn(async move {
         let sem = Arc::new(tokio::sync::Semaphore::new(4));
         let mut handles = Vec::with_capacity(bg_keys.len());
@@ -1908,6 +1956,7 @@ impl SessionManager {
           };
           let mgr_item = Arc::clone(&mgr);
           let app_item = app_bg.clone();
+          let was_auth = prev_auth_keys.contains(&key);
           handles.push(tauri::async_runtime::spawn(async move {
             let _permit = permit;
             if key.provider_id.is_cue() {
@@ -1946,7 +1995,11 @@ impl SessionManager {
                     (acc.provider_id.is_cue() && acc.auth_state == AuthState::Authenticated)
                       || SessionManager::uses_native_direct_stage(acc)
                   });
-                has_live_view && !skip_direct_reload
+                should_reload_live_view_after_cookie_sync(
+                  was_auth,
+                  has_live_view,
+                  skip_direct_reload,
+                )
               };
               if should_reload {
                 let _ = tokio::time::timeout(
@@ -5371,5 +5424,63 @@ impl SessionManager {
   pub async fn bind_account_email(&self, email: String, code: String) -> Result<String, String> {
     let (url, token, _) = self.resolve_logged_account_credentials().await?;
     crate::welfare::bind_account_email(&url, &token, &email, &code).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
+  use crate::storage::AuthState;
+
+  #[test]
+  fn should_accept_incoming_sync_cookie_and_skip_live_reload_for_authenticated() {
+    // Equal timestamp on already-authenticated account must NOT re-import.
+    assert!(!should_accept_incoming_sync_cookie(
+      AuthState::Authenticated,
+      1000,
+      true,
+      1000,
+      false,
+      false
+    ));
+    // Missing timestamps with local cached cookies must NOT re-import.
+    assert!(!should_accept_incoming_sync_cookie(
+      AuthState::Authenticated,
+      0,
+      true,
+      0,
+      false,
+      true
+    ));
+    // Newer timestamp IS accepted, but live already-authenticated view must NOT reload.
+    assert!(should_accept_incoming_sync_cookie(
+      AuthState::Authenticated,
+      1000,
+      true,
+      2000,
+      false,
+      true
+    ));
+    assert!(!should_reload_live_view_after_cookie_sync(true, true, false));
+    // Logged-out account with newer timestamp IS accepted and reloads its live view.
+    assert!(should_accept_incoming_sync_cookie(
+      AuthState::LoggedOut,
+      1000,
+      true,
+      2000,
+      false,
+      true
+    ));
+    assert!(should_reload_live_view_after_cookie_sync(false, true, false));
+    assert!(!should_reload_live_view_after_cookie_sync(false, true, true));
+    // Active login guard always blocks overwrite.
+    assert!(!should_accept_incoming_sync_cookie(
+      AuthState::Unknown,
+      0,
+      true,
+      2000,
+      true,
+      false
+    ));
   }
 }

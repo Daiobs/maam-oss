@@ -444,4 +444,14 @@ object AccountSessionCoordinator {
         }
         safeSend(ch, obj)
     }
+
+    fun emitBypassNetworkChanged(networkHandle: String, vpnActive: Boolean) {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        val obj = JSObject().apply {
+            put("kind", "bypassNetworkChanged")
+            put("networkHandle", networkHandle)
+            put("vpnActive", vpnActive)
+        }
+        safeSend(ch, obj)
+    }
 }

@@ -216,6 +216,7 @@ fn extract_uri_password(parsed: &Url) -> String {
 pub(crate) fn sanitize_singbox_outbound(ob: &mut serde_json::Map<String, Value>) {
   ob.remove("detour");
   ob.remove("bind_interface");
+  ob.remove("protect_path");
   ob.remove("routing_mark");
 
   let kind = ob
@@ -1994,12 +1995,53 @@ fn apply_outbound_domain_resolver(
 }
 
 #[cfg(any(desktop, mobile, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingboxBypassTarget<'a> {
+  Interface(&'a str),
+  ProtectPath(&'a str),
+}
+
+#[cfg(any(desktop, mobile, test))]
+fn apply_bypass_target_to_outbound(
+  ob: &mut serde_json::Map<String, Value>,
+  target: SingboxBypassTarget<'_>,
+) {
+  match target {
+    SingboxBypassTarget::Interface(iface) => {
+      ob.insert("bind_interface".to_string(), json!(iface));
+    }
+    SingboxBypassTarget::ProtectPath(path) => {
+      ob.insert("protect_path".to_string(), json!(path));
+    }
+  }
+}
+
+#[cfg(any(desktop, mobile, test))]
 pub fn build_singbox_config_full(
   entries: &[(u16, &SubscriptionNode, bool)],
   relay: Option<&RelayOutboundSpec>,
   relay_port: Option<u16>,
   chained: &[(u16, &ChainedAccountSpec)],
   bypass_iface: Option<&str>,
+  enable_ipv6: bool,
+) -> Value {
+  build_singbox_config_with_bypass(
+    entries,
+    relay,
+    relay_port,
+    chained,
+    bypass_iface.map(SingboxBypassTarget::Interface),
+    enable_ipv6,
+  )
+}
+
+#[cfg(any(desktop, mobile, test))]
+pub fn build_singbox_config_with_bypass(
+  entries: &[(u16, &SubscriptionNode, bool)],
+  relay: Option<&RelayOutboundSpec>,
+  relay_port: Option<u16>,
+  chained: &[(u16, &ChainedAccountSpec)],
+  bypass_target: Option<SingboxBypassTarget<'_>>,
   enable_ipv6: bool,
 ) -> Value {
   let ipv4_route = has_ipv4_route();
@@ -2027,8 +2069,8 @@ pub fn build_singbox_config_full(
     ob.insert("tag".to_string(), json!(out_tag));
     apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
     if *bypass_tun {
-      if let Some(iface) = bypass_iface {
-        ob.insert("bind_interface".to_string(), json!(iface));
+      if let Some(target) = bypass_target {
+        apply_bypass_target_to_outbound(&mut ob, target);
         any_bypass = true;
       }
     }
@@ -2048,8 +2090,8 @@ pub fn build_singbox_config_full(
     ob.insert("tag".to_string(), json!("out_relay"));
     apply_outbound_domain_resolver(&mut ob, dns_tag, domain_strategy);
     if relay_spec.bypass_tun {
-      if let Some(iface) = bypass_iface {
-        ob.insert("bind_interface".to_string(), json!(iface));
+      if let Some(target) = bypass_target {
+        apply_bypass_target_to_outbound(&mut ob, target);
         any_bypass = true;
       }
     }
@@ -2080,8 +2122,8 @@ pub fn build_singbox_config_full(
       r_ob.insert("tag".to_string(), json!(relay_tag));
       apply_outbound_domain_resolver(&mut r_ob, dns_tag, domain_strategy);
       if override_spec.bypass_tun {
-        if let Some(iface) = bypass_iface {
-          r_ob.insert("bind_interface".to_string(), json!(iface));
+        if let Some(target) = bypass_target {
+          apply_bypass_target_to_outbound(&mut r_ob, target);
           any_bypass = true;
         }
       }
@@ -2121,13 +2163,13 @@ pub fn build_singbox_config_full(
     "domain_resolver": default_resolver,
   }));
   if any_bypass {
-    if let Some(iface) = bypass_iface {
-      outbounds.push(json!({
-        "type": "direct",
-        "tag": "direct_bypass",
-        "bind_interface": iface,
-        "domain_resolver": default_resolver,
-      }));
+    if let Some(target) = bypass_target {
+      let mut bypass_direct = serde_json::Map::new();
+      bypass_direct.insert("type".to_string(), json!("direct"));
+      bypass_direct.insert("tag".to_string(), json!("direct_bypass"));
+      apply_bypass_target_to_outbound(&mut bypass_direct, target);
+      bypass_direct.insert("domain_resolver".to_string(), default_resolver.clone());
+      outbounds.push(Value::Object(bypass_direct));
     }
   }
 
@@ -2142,7 +2184,7 @@ pub fn build_singbox_config_full(
     }
   });
   if let Some(obj) = root.as_object_mut() {
-    if any_bypass && bypass_iface.is_some() {
+    if any_bypass && bypass_target.is_some() {
       obj.insert("dns".to_string(), build_bypass_dns_block(enable_ipv6, ipv4_route));
     } else {
       obj.insert("dns".to_string(), build_direct_dns_block(enable_ipv6, ipv4_route));
@@ -3865,7 +3907,7 @@ pub use mobile_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
   get_skipped_pool_node_reason, last_sync_error, probe_chained_proxy_temp,
   probe_subscription_node_temp, shutdown_all, sync_runtime, test_subscription_nodes_temp,
-  validate_subscription_nodes,
+  update_android_bypass_network, validate_subscription_nodes,
 };
 
 #[cfg(not(any(desktop, mobile)))]
@@ -4108,6 +4150,33 @@ default            192.168.1.1        UGScIg                en0
 
     let direct_only = r#"{"Name":"WLAN","Desc":"Intel Wi-Fi","Virtual":false,"Gw":"192.168.1.1"}"#;
     assert_eq!(parse_windows_bypass_interface(direct_only), None);
+  }
+
+  #[test]
+  fn build_singbox_config_with_protect_path_applies_only_to_bypass_outbounds() {
+    let mut nodes = parse_subscription_content(
+      "ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK",
+    )
+    .unwrap();
+    nodes[0]
+      .outbound
+      .as_object_mut()
+      .unwrap()
+      .insert("protect_path".to_string(), json!("/untrusted.sock"));
+    let entries = vec![(19881u16, &nodes[0], true), (19882u16, &nodes[0], false)];
+    let cfg = build_singbox_config_with_bypass(
+      &entries,
+      None,
+      None,
+      &[],
+      Some(SingboxBypassTarget::ProtectPath("/tmp/p.sock")),
+      false,
+    );
+    assert_eq!(cfg["outbounds"][0]["protect_path"], json!("/tmp/p.sock"));
+    assert!(cfg["outbounds"][1].get("protect_path").is_none());
+    assert_eq!(cfg["outbounds"][3]["tag"], json!("direct_bypass"));
+    assert_eq!(cfg["outbounds"][3]["protect_path"], json!("/tmp/p.sock"));
+    assert_eq!(cfg["dns"]["servers"][0]["detour"], json!("direct_bypass"));
   }
 
   #[test]

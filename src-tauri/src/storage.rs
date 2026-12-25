@@ -758,6 +758,8 @@ pub struct BatchImportAccountsResult {
   pub results: Vec<BatchImportAccountItemResult>,
 }
 
+pub const CURRENT_TELEMETRY_CONSENT_VERSION: u8 = 1;
+
 fn default_muse_video_switch_scope() -> String {
   "same_group".to_string()
 }
@@ -777,8 +779,10 @@ pub struct AppSettings {
   pub minimize_to_tray: bool,
   #[serde(default)]
   pub prevent_sleep: bool,
-  #[serde(default = "default_true")]
+  #[serde(default)]
   pub telemetry_enabled: bool,
+  #[serde(default)]
+  pub telemetry_consent_version: u8,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -789,6 +793,8 @@ pub struct AppSettings {
   pub auto_approve: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
+  #[serde(default = "default_true")]
+  pub shared_ip_warning_enabled: bool,
   #[serde(default = "default_max_warm_desktop_views")]
   pub max_warm_desktop_views: u8,
   #[serde(default = "default_idle_reclaim_mins")]
@@ -858,12 +864,14 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
-      telemetry_enabled: true,
+      telemetry_enabled: false,
+      telemetry_consent_version: CURRENT_TELEMETRY_CONSENT_VERSION,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
       auto_approve: false,
       isolate_same_proxy_keep_alive: false,
+      shared_ip_warning_enabled: true,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
@@ -2438,6 +2446,18 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
     {
       settings.telemetry_enabled = telemetry_enabled;
     }
+    let raw_consent_ver = settings_obj
+      .get("telemetryConsentVersion")
+      .or_else(|| settings_obj.get("telemetry_consent_version"))
+      .and_then(|v| v.as_u64())
+      .map(|v| v.min(u8::MAX as u64) as u8)
+      .unwrap_or(0);
+    if raw_consent_ver < CURRENT_TELEMETRY_CONSENT_VERSION {
+      settings.telemetry_enabled = false;
+      settings.telemetry_consent_version = CURRENT_TELEMETRY_CONSENT_VERSION;
+    } else {
+      settings.telemetry_consent_version = raw_consent_ver;
+    }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
       .or_else(|| settings_obj.get("global_shortcut"))
@@ -2458,6 +2478,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.isolate_same_proxy_keep_alive = isolate;
+    }
+    if let Some(shared_ip_warn) = settings_obj
+      .get("sharedIpWarningEnabled")
+      .or_else(|| settings_obj.get("shared_ip_warning_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.shared_ip_warning_enabled = shared_ip_warn;
     }
     if let Some(max_warm) = settings_obj
       .get("maxWarmDesktopViews")
@@ -3825,7 +3852,13 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
-  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
+  let mut need_save = crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store);
+  if store.settings.telemetry_consent_version < CURRENT_TELEMETRY_CONSENT_VERSION {
+    store.settings.telemetry_enabled = false;
+    store.settings.telemetry_consent_version = CURRENT_TELEMETRY_CONSENT_VERSION;
+    need_save = true;
+  }
+  if need_save {
     let _ = storage.save(&mut store, MessageWrites::Unchanged);
   }
   let conflicts = detect_conflicts(&store.accounts);
@@ -4776,5 +4809,38 @@ mod tests {
     let (store, _) = migrate_from_value(val).expect("migrate groupName");
     assert_eq!(store.accounts[0].group_name.as_deref(), Some("客户端 A"));
     assert_eq!(store.accounts[1].group_name, None);
+  }
+
+  #[test]
+  fn telemetry_defaults_off_and_resets_legacy_opt_out_consent() {
+    use super::{AppSettings, CURRENT_TELEMETRY_CONSENT_VERSION};
+    let defaults = AppSettings::default();
+    assert!(!defaults.telemetry_enabled);
+    assert_eq!(defaults.telemetry_consent_version, CURRENT_TELEMETRY_CONSENT_VERSION);
+
+    let legacy = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": { "telemetryEnabled": true }
+    });
+    let (migrated_legacy, _) = migrate_from_value(legacy).expect("migrate legacy telemetry");
+    assert!(!migrated_legacy.settings.telemetry_enabled);
+    assert_eq!(
+      migrated_legacy.settings.telemetry_consent_version,
+      CURRENT_TELEMETRY_CONSENT_VERSION
+    );
+
+    let consented = serde_json::json!({
+      "version": STORE_VERSION,
+      "settings": {
+        "telemetryEnabled": true,
+        "telemetryConsentVersion": CURRENT_TELEMETRY_CONSENT_VERSION
+      }
+    });
+    let (migrated_consented, _) = migrate_from_value(consented).expect("migrate consented telemetry");
+    assert!(migrated_consented.settings.telemetry_enabled);
+    assert_eq!(
+      migrated_consented.settings.telemetry_consent_version,
+      CURRENT_TELEMETRY_CONSENT_VERSION
+    );
   }
 }

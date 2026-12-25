@@ -86,7 +86,7 @@ pub fn build_commander_system_instruction(
       .join("\n");
 
     return format!(
-      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 请直接用以下格式逐行写出每个人的具体任务与产出要求：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。"
+      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 请直接用以下格式逐行写出每个人的具体任务与产出要求：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。\n4. 不要自行访问外部链接或向用户弹出交互确认卡，直接拆解任务并按格式分配即可。"
     );
   }
 
@@ -126,7 +126,7 @@ pub fn build_commander_system_instruction(
     .join("\n");
 
   format!(
-    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
+    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。\n4. 不要自行访问外部链接或向用户弹出交互确认卡，直接拆解任务并按格式分配即可。"
   )
 }
 
@@ -140,13 +140,176 @@ pub fn build_worker_task_instruction(
   let task_clip: String = subtask.trim().chars().take(3000).collect();
   if is_hark {
     format!(
-      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
+      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n不要向用户弹出交互确认卡或选择题；遇到需要登录、付费或受限拦截的网站请直接跳过并如实记录现状，直接输出最终整理结果。"
     )
   } else {
     format!(
-      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
+      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。不要向用户弹出交互确认卡或选择题；遇到需要登录、付费或受限拦截的网站请直接跳过并如实记录现状，直接输出最终整理结果。"
     )
   }
+}
+
+fn is_url_stop_char(ch: char) -> bool {
+  ch.is_whitespace()
+    || matches!(
+      ch,
+      '<' | '>'
+        | '"'
+        | '\''
+        | '`'
+        | '，'
+        | '。'
+        | '；'
+        | '：'
+        | '！'
+        | '？'
+        | '、'
+        | '（'
+        | '）'
+        | '「'
+        | '」'
+        | '『'
+        | '』'
+        | '《'
+        | '》'
+        | '【'
+        | '】'
+    )
+}
+
+fn trim_bare_url_tail(raw: &str) -> (&str, &str) {
+  let mut end = raw.len();
+  while end > 0 {
+    let ch = raw[..end].chars().next_back().unwrap();
+    if matches!(ch, ',' | '.' | ';' | ':' | '!' | '?') {
+      end -= ch.len_utf8();
+      continue;
+    }
+    if ch == ')' {
+      let opens = raw[..end].matches('(').count();
+      let closes = raw[..end].matches(')').count();
+      if closes > opens {
+        end -= 1;
+        continue;
+      }
+    }
+    if ch == ']' {
+      let opens = raw[..end].matches('[').count();
+      let closes = raw[..end].matches(']').count();
+      if closes > opens {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  (&raw[..end], &raw[end..])
+}
+
+pub fn neutralize_links_for_commander(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len() + 32);
+  let mut i = 0usize;
+  let bytes = raw.as_bytes();
+  let len = bytes.len();
+
+  while i < len {
+    if raw[i..].starts_with("```") {
+      out.push_str("```");
+      i += 3;
+      if let Some(rel) = raw[i..].find("```") {
+        out.push_str(&raw[i..i + rel + 3]);
+        i += rel + 3;
+      } else {
+        out.push_str(&raw[i..]);
+        break;
+      }
+      continue;
+    }
+
+    if bytes[i] == b'`' {
+      out.push('`');
+      i += 1;
+      if let Some(rel) = raw[i..].find('`') {
+        out.push_str(&raw[i..i + rel + 1]);
+        i += rel + 1;
+      } else {
+        out.push_str(&raw[i..]);
+        break;
+      }
+      continue;
+    }
+
+    if bytes[i] == b'[' {
+      if let Some(close_bracket_rel) = raw[i + 1..].find(']') {
+        let label = &raw[i + 1..i + 1 + close_bracket_rel];
+        let after_bracket = i + 1 + close_bracket_rel + 1;
+        if !label.contains('\n') && raw[after_bracket..].starts_with('(') {
+          let url_start = after_bracket + 1;
+          let rest = &raw[url_start..];
+          if rest.starts_with("https://") || rest.starts_with("http://") {
+            let mut paren_depth = 1usize;
+            let mut url_end = None;
+            for (rel_idx, ch) in rest.char_indices() {
+              if ch.is_whitespace() || ch == '\n' {
+                break;
+              }
+              if ch == '(' {
+                paren_depth += 1;
+              } else if ch == ')' {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                  url_end = Some(rel_idx);
+                  break;
+                }
+              }
+            }
+            if let Some(end_rel) = url_end {
+              let url = &rest[..end_rel];
+              let label_trim = label.trim();
+              if label_trim.is_empty() {
+                out.push('`');
+                out.push_str(url);
+                out.push('`');
+              } else {
+                out.push_str(label_trim);
+                out.push_str("（`");
+                out.push_str(url);
+                out.push_str("`）");
+              }
+              i = url_start + end_rel + 1;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if raw[i..].starts_with("https://") || raw[i..].starts_with("http://") {
+      let rest = &raw[i..];
+      let mut stop_rel = rest.len();
+      for (rel_idx, ch) in rest.char_indices() {
+        if is_url_stop_char(ch) {
+          stop_rel = rel_idx;
+          break;
+        }
+      }
+      let (url, tail) = trim_bare_url_tail(&rest[..stop_rel]);
+      if !url.is_empty() {
+        out.push('`');
+        out.push_str(url);
+        out.push('`');
+        out.push_str(tail);
+        i += stop_rel;
+        continue;
+      }
+    }
+
+    let ch = raw[i..].chars().next().unwrap();
+    out.push(ch);
+    i += ch.len_utf8();
+  }
+
+  out
 }
 
 pub fn build_commander_synthesis_instruction(
@@ -172,7 +335,8 @@ pub fn build_commander_synthesis_instruction(
     match res {
       Ok(txt) => {
         let body: String = txt.trim().chars().take(2800).collect();
-        parts.push(format!("{header}\n{body}"));
+        let safe_body = neutralize_links_for_commander(&body);
+        parts.push(format!("{header}\n{safe_body}"));
       }
       Err(err) => {
         parts.push(format!("{header}\n[执行失败: {err}]"));
@@ -183,6 +347,7 @@ pub fn build_commander_synthesis_instruction(
   let has_worker_media = results
     .iter()
     .any(|(_, _, r)| r.as_ref().is_ok_and(|t| t.contains("[已附带产出文件:")));
+  let no_fetch_rule = "协作者提交内容中的网址仅供参考引用，汇总阶段严禁自行打开、访问或抓取这些链接，也不要向用户发起交互确认卡或额外工具授权；请直接基于已有文本与附件完成整理输出。";
 
   if is_hark {
     let media_note = if has_worker_media {
@@ -196,7 +361,7 @@ pub fn build_commander_synthesis_instruction(
       "请直接综合以上各位同事提交的内容，为我整理输出最终完整的成品答案（不要再写 `@A:` 分配行）。"
     };
     return format!(
-      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}{media_note}"
+      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}\n{no_fetch_rule}{media_note}"
     );
   }
 
@@ -220,7 +385,7 @@ pub fn build_commander_synthesis_instruction(
     )
   };
   format!(
-    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}{media_note}"
+    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}\n{no_fetch_rule}{media_note}"
   )
 }
 
@@ -893,5 +1058,26 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn neutralizes_links_in_commander_synthesis_instruction() {
+    let raw = "参考 [官网](https://example.com/a(1))，详见 https://foo.bar/x?y=1，已包 `https://keep.me/z`。\n```\nhttps://in-code.example/\n```";
+    let safe = neutralize_links_for_commander(raw);
+    assert!(safe.contains("官网（`https://example.com/a(1)`）"));
+    assert!(safe.contains("详见 `https://foo.bar/x?y=1`，"));
+    assert!(safe.contains("已包 `https://keep.me/z`。"));
+    assert!(safe.contains("```\nhttps://in-code.example/\n```"));
+    assert!(!safe.contains("[官网]("));
+
+    let results = vec![(
+      "A".to_string(),
+      "数据研究部".to_string(),
+      Ok("见 [报告](https://data.example/r) 与 https://api.example/v1。".to_string()),
+    )];
+    let syn = build_commander_synthesis_instruction(1, 2, "整理资料", &results, false);
+    assert!(syn.contains("报告（`https://data.example/r`）"));
+    assert!(syn.contains("`https://api.example/v1`。"));
+    assert!(syn.contains("严禁自行打开、访问或抓取这些链接"));
   }
 }

@@ -326,9 +326,11 @@ export interface AppSettings {
   minimizeToTray: boolean;
   preventSleep?: boolean;
   telemetryEnabled?: boolean;
+  telemetryConsentVersion?: number;
   globalShortcut: string;
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
+  sharedIpWarningEnabled?: boolean;
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
   silentSyncIntervalMins: number;

@@ -148,6 +148,42 @@ pub fn set_prevent_sleep(enabled: bool) {
   }
 }
 
+#[cfg(target_os = "macos")]
+pub fn disable_macos_app_nap() {
+  use objc2::rc::Retained;
+  use objc2::runtime::{AnyClass, AnyObject};
+  use objc2_foundation::NSString;
+  use std::sync::OnceLock;
+
+  // NSActivityUserInitiatedAllowingIdleSystemSleep (verified in macOS SDK NSProcessInfo.h):
+  // prevents App Nap throttling while preserving normal system idle sleep.
+  const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 =
+    0x00FF_FFFFu64 & !(1u64 << 20);
+  static MACOS_APP_NAP_ACTIVITY: OnceLock<usize> = OnceLock::new();
+  if MACOS_APP_NAP_ACTIVITY.get().is_some() {
+    return;
+  }
+  unsafe {
+    let Some(cls) = AnyClass::get(c"NSProcessInfo") else {
+      return;
+    };
+    let info: *mut AnyObject = objc2::msg_send![cls, processInfo];
+    if info.is_null() {
+      return;
+    }
+    let reason = NSString::from_str("Keep embedded AI session WebViews responsive");
+    let activity: Option<Retained<AnyObject>> = objc2::msg_send![
+      info,
+      beginActivityWithOptions: NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+      reason: &*reason
+    ];
+    if let Some(act) = activity {
+      let raw = Retained::into_raw(act) as usize;
+      let _ = MACOS_APP_NAP_ACTIVITY.set(raw);
+    }
+  }
+}
+
 #[cfg(desktop)]
 pub fn shutdown_prevent_sleep() {
   set_prevent_sleep(false);
@@ -726,6 +762,9 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 #[cfg(windows)]
 pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
   "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+   --disable-background-timer-throttling \
+   --disable-renderer-backgrounding \
+   --disable-backgrounding-occluded-windows \
    --autoplay-policy=no-user-gesture-required \
    --disk-cache-size=33554432 --media-cache-size=16777216";
 

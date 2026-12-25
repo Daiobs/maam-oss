@@ -138,4 +138,4 @@ cd sync-server-cf && npx wrangler deploy
 ## 参考与许可
 
 - 参考项目：[qybaihe/botark](https://github.com/qybaihe/botark)（原生协议思路）、[Resinat/Resin](https://github.com/Resinat/Resin)（粘性代理路由）。
-- 基于 [Apache-2.0](LICENSE) 开源，感谢 [LINUX DO](https://linux.do/) 社区。本仓库为可独立构建的开源社区版；官方 Releases 可能额外包含闭源 Pro 扩展模块。
+- 基于 [Apache-2.0](LICENSE) 开源，感谢 [LINUX DO](https://linux.do/) 社区。Releases 同时提供官方版与纯开源社区版（`account-manager-community-*`）；构建差异、网络请求清单及校验方式见 [PRIVACY.md](PRIVACY.md)。

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,19 +12,18 @@ use uuid::Uuid;
 
 const LOG_FILE_NAME: &str = "diagnostics.log";
 const LOG_BACKUP_NAME: &str = "diagnostics.log.1";
-const INSTALL_ID_FILE: &str = "install_id";
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
 const MAX_RING_LINES: usize = 600;
 const MAX_LINE_CHARS: usize = 600;
 const MAX_FEATURE_MAP_KEYS: usize = 128;
 
-static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(true);
+static TELEMETRY_ENABLED: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<ObservabilityState> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 struct ObservabilityState {
   app_data_dir: PathBuf,
-  install_id: String,
+  session_salt: String,
   log_lock: Mutex<VecDeque<String>>,
   feature_counts: Mutex<HashMap<String, u32>>,
 }
@@ -388,21 +388,17 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
   lines_out.join("\n")
 }
 
-fn load_or_create_install_id(dir: &Path) -> String {
-  let path = dir.join(INSTALL_ID_FILE);
-  if let Ok(raw) = fs::read_to_string(&path) {
-    let clean = raw.trim();
-    if (8..=64).contains(&clean.len())
-      && clean
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-      return clean.to_string();
-    }
+fn daily_rotating_telemetry_id(salt: &str, now_ms: u64) -> String {
+  let utc_day = now_ms / 86_400_000;
+  let mut hasher = Sha256::new();
+  hasher.update(format!("diehao-telemetry-day-v1:{salt}:{utc_day}").as_bytes());
+  let digest = hasher.finalize();
+  let mut hex = String::with_capacity(32);
+  for b in &digest[..16] {
+    use std::fmt::Write as _;
+    let _ = write!(hex, "{b:02x}");
   }
-  let generated = Uuid::new_v4().hyphenated().to_string();
-  let _ = fs::write(&path, &generated);
-  generated
+  format!("day-{hex}")
 }
 
 fn load_recent_lines_from_disk(path: &Path) -> VecDeque<String> {
@@ -445,12 +441,12 @@ fn install_panic_hook_once() {
 pub fn init(app_data_dir: PathBuf) {
   let _ = fs::create_dir_all(&app_data_dir);
   let _ = STATE.get_or_init(|| {
-    let install_id = load_or_create_install_id(&app_data_dir);
+    let session_salt = Uuid::new_v4().hyphenated().to_string();
     let log_path = app_data_dir.join(LOG_FILE_NAME);
     let initial_ring = load_recent_lines_from_disk(&log_path);
     ObservabilityState {
       app_data_dir,
-      install_id,
+      session_salt,
       log_lock: Mutex::new(initial_ring),
       feature_counts: Mutex::new(HashMap::new()),
     }
@@ -461,8 +457,8 @@ pub fn init(app_data_dir: PathBuf) {
 pub fn get_install_id() -> String {
   STATE
     .get()
-    .map(|s| s.install_id.clone())
-    .unwrap_or_else(|| "uninitialized-install".to_string())
+    .map(|s| daily_rotating_telemetry_id(&s.session_salt, now_ms()))
+    .unwrap_or_else(|| daily_rotating_telemetry_id("uninitialized", now_ms()))
 }
 
 pub fn set_telemetry_enabled(enabled: bool) {
@@ -664,8 +660,6 @@ pub fn os_info_label() -> String {
 
 pub async fn flush_telemetry_once(
   base_url: &str,
-  access_token: Option<&str>,
-  is_pro: bool,
   locale: &str,
 ) -> Result<usize, String> {
   if !is_telemetry_enabled() {
@@ -688,19 +682,16 @@ pub async fn flush_telemetry_once(
     .build()
     .map_err(|e| format!("创建遥测 HTTP 客户端失败: {e}"))?;
 
-  let mut req = client.post(&url).json(&json!({
-    "installId": st.install_id,
+  let req = client.post(&url).json(&json!({
+    "installId": daily_rotating_telemetry_id(&st.session_salt, now_ms()),
     "platform": normalized_platform_name(),
     "arch": std::env::consts::ARCH,
     "osVersion": os_info_label(),
     "appVersion": env!("CARGO_PKG_VERSION"),
     "locale": locale,
-    "isPro": is_pro,
+    "isPro": false,
     "events": events,
   }));
-  if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
-    req = req.bearer_auth(tok);
-  }
 
   match req.send().await {
     Ok(resp) if resp.status().is_success() => Ok(count_len),
@@ -809,12 +800,14 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
     assert!(clean.contains("C:\\Users\\<USER>\\AppData"));
   }
 
+  static TELEMETRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
   #[test]
   fn ring_buffer_and_telemetry_aggregation_work() {
     let dir = std::env::temp_dir().join(format!("maam-obs-test-{}", Uuid::new_v4().simple()));
     let st = ObservabilityState {
       app_data_dir: dir.clone(),
-      install_id: load_or_create_install_id(&dir),
+      session_salt: Uuid::new_v4().hyphenated().to_string(),
       log_lock: Mutex::new(VecDeque::new()),
       feature_counts: Mutex::new(HashMap::new()),
     };
@@ -838,11 +831,33 @@ paths /Users/ldjx/Library/Application Support /home/bob/data C:\\Users\\Administ
     assert_eq!(taken.get("chat.direct.send"), Some(&3));
     assert!(st.feature_counts.lock().unwrap().is_empty());
 
-    TELEMETRY_ENABLED.store(true, Ordering::Relaxed);
-    restore_pending_features(&st, taken);
-    assert_eq!(st.feature_counts.lock().unwrap().get("chat.direct.send"), Some(&3));
+    {
+      let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
+      let prev_enabled = TELEMETRY_ENABLED.swap(true, Ordering::Relaxed);
+      restore_pending_features(&st, taken);
+      assert_eq!(st.feature_counts.lock().unwrap().get("chat.direct.send"), Some(&3));
+      TELEMETRY_ENABLED.store(prev_enabled, Ordering::Relaxed);
+    }
 
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn telemetry_defaults_off_and_id_rotates_daily() {
+    {
+      let _guard = TELEMETRY_TEST_LOCK.lock().unwrap();
+      assert!(!TELEMETRY_ENABLED.load(Ordering::Relaxed));
+    }
+    let id1 = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000);
+    let id1_same_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 3_600_000);
+    let id2_next_day = daily_rotating_telemetry_id("salt-a", 1_700_000_000_000 + 86_400_000);
+    let id_other_salt = daily_rotating_telemetry_id("salt-b", 1_700_000_000_000);
+    assert_eq!(id1, id1_same_day);
+    assert_ne!(id1, id2_next_day);
+    assert_ne!(id1, id_other_salt);
+    assert!(id1.starts_with("day-"));
+    assert!((8..=64).contains(&id1.len()));
+    assert!(id1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
   }
 
   #[test]

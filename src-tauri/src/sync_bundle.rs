@@ -56,6 +56,8 @@ pub struct SyncAppPreferences {
   pub auto_approve: Option<bool>,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: Option<bool>,
+  #[serde(default)]
+  pub shared_ip_warning_enabled: Option<bool>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub max_warm_desktop_views: Option<u8>,
   #[serde(default, skip_serializing_if = "Option::is_none")]

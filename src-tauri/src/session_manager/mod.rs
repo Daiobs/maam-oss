@@ -3090,7 +3090,6 @@ impl SessionManager {
     }
     #[cfg(mobile)]
     {
-      let _ = app;
       static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
       let _sync_guard = SYNC_LOCK.lock().await;
       let (pools, relay_proxy, accounts) = {
@@ -3101,7 +3100,7 @@ impl SessionManager {
           locked.store.accounts.clone(),
         )
       };
-      let result = crate::singbox_sidecar::sync_runtime(&pools, &relay_proxy, &accounts).await;
+      let result = crate::singbox_sidecar::sync_runtime(app, &pools, &relay_proxy, &accounts).await;
       let locked = self.inner.lock().await;
       for pool in &locked.store.proxy_pools {
         Self::sync_bound_pool_routes(&locked.store, &pool.id);
@@ -4627,29 +4626,12 @@ impl SessionManager {
     let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
       return;
     };
-    let (token_opt, is_pro, locale) = {
-      let locked = self.inner.lock().await;
-      let acct = &locked.store.cloud_account;
-      let is_official = acct.is_logged_in()
-        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
-      let tok = is_official.then(|| acct.access_token.clone());
-      let pro = is_official
-        && acct.plan.eq_ignore_ascii_case("pro")
-        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
-      let loc = if self.ui_english.load(Ordering::Relaxed) {
-        "en"
-      } else {
-        "zh-CN"
-      };
-      (tok, pro, loc)
+    let locale = if self.ui_english.load(Ordering::Relaxed) {
+      "en"
+    } else {
+      "zh-CN"
     };
-    let _ = crate::observability::flush_telemetry_once(
-      &official_url,
-      token_opt.as_deref(),
-      is_pro,
-      locale,
-    )
-    .await;
+    let _ = crate::observability::flush_telemetry_once(&official_url, locale).await;
   }
 
   async fn build_diagnostic_meta_and_auth(

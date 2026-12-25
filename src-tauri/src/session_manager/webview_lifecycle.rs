@@ -4443,6 +4443,14 @@ impl SessionManager {
           )
           .await;
       }
+      MobileSessionEvent::BypassNetworkChanged {
+        network_handle,
+        vpn_active: _,
+      } => {
+        if let Ok(handle) = network_handle.trim().parse::<u64>() {
+          crate::singbox_sidecar::update_android_bypass_network(handle);
+        }
+      }
       MobileSessionEvent::DesktopActionRequested {
         switch_seq,
         view_instance_id: _,
