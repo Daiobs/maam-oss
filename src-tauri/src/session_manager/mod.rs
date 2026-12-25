@@ -3227,6 +3227,88 @@ impl SessionManager {
     Self::snapshot_from_locked(&locked)
   }
 
+  pub async fn get_accounts_and_pools_for_mcp(
+    &self,
+  ) -> (
+    Vec<AccountRecord>,
+    Vec<crate::providers::ProviderInfo>,
+    Vec<ProxyPool>,
+    Vec<ExternalAgentRecord>,
+  ) {
+    let locked = self.inner.lock().await;
+    (
+      locked.store.accounts.clone(),
+      all_provider_infos(),
+      locked.store.proxy_pools.clone(),
+      locked.store.external_agents.clone(),
+    )
+  }
+
+  pub async fn get_direct_chat_message_ids_for_mcp(
+    &self,
+    provider_id: &str,
+    account_uuid: &str,
+  ) -> HashSet<String> {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .cue_direct_chats
+      .iter()
+      .find(|c| {
+        c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == provider_id
+          && c.account_uuid == account_uuid
+      })
+      .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
+      .unwrap_or_default()
+  }
+
+  pub async fn get_direct_message_for_mcp(
+    &self,
+    provider_id: &str,
+    account_uuid: &str,
+    assistant_msg_id: &str,
+  ) -> Option<GroupChatMessage> {
+    let locked = self.inner.lock().await;
+    let chat = locked.store.cue_direct_chats.iter().find(|c| {
+      c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == provider_id
+        && c.account_uuid == account_uuid
+    })?;
+    chat
+      .messages
+      .iter()
+      .find(|m| m.id == assistant_msg_id)
+      .or_else(|| {
+        chat
+          .archived_topics
+          .iter()
+          .find_map(|t| t.messages.iter().find(|m| m.id == assistant_msg_id))
+      })
+      .cloned()
+  }
+
+  pub async fn get_group_replies_for_mcp(
+    &self,
+    group_id: &str,
+    user_msg_id: &str,
+  ) -> Option<(String, Vec<GroupChatMessage>)> {
+    let locked = self.inner.lock().await;
+    let g = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
+    let replies = g
+      .messages
+      .iter()
+      .filter(|m| {
+        m.role != "user"
+          && (m.reply_to_id.as_deref() == Some(user_msg_id)
+            || m
+              .task
+              .as_ref()
+              .is_some_and(|t| t.user_msg_id == user_msg_id))
+      })
+      .cloned()
+      .collect();
+    Some((g.name.clone(), replies))
+  }
+
   pub(crate) async fn emit_current_snapshot(&self, app: &AppHandle) {
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);

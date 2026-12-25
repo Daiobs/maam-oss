@@ -912,14 +912,16 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
   let mut list = vec![
     json!({
       "name": "diehao_list_accounts",
-      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度、脱敏代理池归属与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
+      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度、分组、脱敏代理池归属与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "provider_id": { "type": "string", "description": "可选，按平台筛选（如 muse、hark、cue、xiaodou、dot、external）。" },
           "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回在线（未登出）账号。" },
           "proxy_pool_id": { "type": "string", "description": "可选，按代理池 ID 精确筛选。" },
-          "proxy_pool_name": { "type": "string", "description": "可选，按代理池名称大小写不敏感精确筛选。" }
+          "proxy_pool_name": { "type": "string", "description": "可选，按代理池名称大小写不敏感精确筛选。" },
+          "group_name": { "type": "string", "description": "可选，按账号分组名称大小写不敏感精确筛选。" },
+          "exclude_video_cooldown": { "type": "boolean", "description": "可选，为 true 时排除当前处于视频额度冷却期内的账号。" }
         }
       }
     }),
@@ -935,7 +937,7 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
     }),
     json!({
       "name": "diehao_ask_account",
-      "description": "调用叠号中的指定 AI 账号（或按平台自动优选在线且额度充足的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
+      "description": "调用叠号中的指定 AI 账号（或按平台/代理池/分组自动优选在线、未冷却且剩余额度最高的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -943,6 +945,10 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
           "alias": { "type": "string", "description": "可选，按账号别名/昵称匹配。" },
           "provider_id": { "type": "string", "description": "可选，指定平台（如 muse、hark、cue、xiaodou、dot、external）。未指定账号时自动选最优在线账号。" },
+          "proxy_pool_id": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池 ID 中优选。" },
+          "proxy_pool_name": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池名称（大小写不敏感）中优选。" },
+          "group_name": { "type": "string", "description": "可选，自动选号时限定仅从指定账号分组（大小写不敏感）中优选。" },
+          "exclude_video_cooldown": { "type": "boolean", "description": "可选，为 true 时自动选号严格排除处于视频冷却期内的账号（默认也会自动优先避开冷却号）。" },
           "attachment_paths": {
             "type": "array",
             "items": { "type": "string" },
@@ -959,7 +965,7 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
     }),
     json!({
       "name": "diehao_start_task",
-      "description": "异步提交耗时任务（如生图、图生视频）到叠号指定账号，立即返回 task_id，后续可用 diehao_get_task 轮询进度与本地成片路径。",
+      "description": "异步提交耗时任务（如生图、图生视频）到叠号指定账号（或按平台/代理池/分组自动优选），立即返回 task_id，后续可用 diehao_get_task / diehao_get_tasks 轮询进度与本地成片路径。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -967,6 +973,10 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
           "alias": { "type": "string", "description": "可选，按账号别名匹配。" },
           "provider_id": { "type": "string", "description": "可选，指定平台，自动选最优在线账号。" },
+          "proxy_pool_id": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池 ID 中优选。" },
+          "proxy_pool_name": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池名称（大小写不敏感）中优选。" },
+          "group_name": { "type": "string", "description": "可选，自动选号时限定仅从指定账号分组（大小写不敏感）中优选。" },
+          "exclude_video_cooldown": { "type": "boolean", "description": "可选，为 true 时自动选号严格排除处于视频冷却期内的账号（默认也会自动优先避开冷却号）。" },
           "attachment_paths": {
             "type": "array",
             "items": { "type": "string" },
@@ -987,6 +997,32 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "任务 ID。" }
+        },
+        "required": ["task_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_get_tasks",
+      "description": "按 task_ids 批量查询多个异步任务的最新状态、文本回复与已缓存媒体绝对路径（单次最多 100 个，轻量定向读取）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "要批量查询的 task_id 列表（1~100 个）。"
+          }
+        },
+        "required": ["task_ids"]
+      }
+    }),
+    json!({
+      "name": "diehao_cancel_task",
+      "description": "取消正在执行中的单聊或群聊异步任务（通过 diehao_start_task / diehao_ask_account / diehao_send_group 提交的 task_id）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "要取消的任务 ID。" }
         },
         "required": ["task_id"]
       }
@@ -1113,6 +1149,7 @@ fn sanitize_account_for_mcp(
     "alias": acc.alias,
     "group_name": acc.group_name,
     "auth_state": auth_state,
+    "lightweight_chat": acc.lightweight_chat,
     "quota_summary": quota_summary,
     "quota_percent": acc.quota_percent,
     "quota_detail": quota_detail,
@@ -1133,9 +1170,13 @@ fn list_accounts_for_mcp(
   only_online: bool,
   proxy_pool_id_filter: Option<&str>,
   proxy_pool_name_filter: Option<&str>,
+  group_name_filter: Option<&str>,
+  exclude_video_cooldown: bool,
+  now_ms: u64,
   exclude_key: Option<&crate::storage::AccountKey>,
 ) -> Vec<Value> {
   let pool_name_filter_lower = proxy_pool_name_filter.map(str::to_lowercase);
+  let group_name_filter_lower = group_name_filter.map(str::to_lowercase);
   accounts
     .iter()
     .filter(|a| {
@@ -1150,9 +1191,22 @@ fn list_accounts_for_mcp(
     })
     .filter(|a| !only_online || a.auth_state != AuthState::LoggedOut)
     .filter(|a| {
+      !exclude_video_cooldown
+        || !a.video_quota_cooldown_until_ms.is_some_and(|u| u > now_ms)
+    })
+    .filter(|a| {
       proxy_pool_id_filter
         .map(|pid| a.proxy_pool_id.as_deref() == Some(pid))
         .unwrap_or(true)
+    })
+    .filter(|a| {
+      if let Some(ref target_group) = group_name_filter_lower {
+        a.group_name
+          .as_deref()
+          .is_some_and(|g| g.trim().to_lowercase() == *target_group)
+      } else {
+        true
+      }
     })
     .filter_map(|a| {
       let pool_name = resolve_proxy_pool_name(proxy_pools, a.proxy_pool_id.as_deref());
@@ -1210,11 +1264,18 @@ fn list_proxy_pools_for_mcp(
   })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_target_account<'a>(
   accounts: &'a [AccountRecord],
+  proxy_pools: &[ProxyPool],
   account_uuid: Option<&str>,
   alias: Option<&str>,
   provider_id: Option<&str>,
+  proxy_pool_id: Option<&str>,
+  proxy_pool_name: Option<&str>,
+  group_name: Option<&str>,
+  exclude_video_cooldown: bool,
+  now_ms: u64,
 ) -> Result<&'a AccountRecord, String> {
   if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
     return accounts
@@ -1239,6 +1300,16 @@ fn resolve_target_account<'a>(
       .find(|a| a.alias.to_lowercase().contains(&lower))
       .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"));
   }
+  let pool_id_filter = proxy_pool_id.map(str::trim).filter(|s| !s.is_empty());
+  let pool_name_lower = proxy_pool_name
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_lowercase);
+  let group_name_lower = group_name
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_lowercase);
+
   let mut candidates: Vec<&AccountRecord> = accounts
     .iter()
     .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()))
@@ -1250,14 +1321,50 @@ fn resolve_target_account<'a>(
         .unwrap_or(true)
     })
     .filter(|a| a.auth_state != AuthState::LoggedOut)
+    .filter(|a| {
+      !exclude_video_cooldown
+        || !a.video_quota_cooldown_until_ms.is_some_and(|u| u > now_ms)
+    })
+    .filter(|a| {
+      pool_id_filter
+        .map(|pid| a.proxy_pool_id.as_deref() == Some(pid))
+        .unwrap_or(true)
+    })
+    .filter(|a| {
+      if let Some(ref target_pool) = pool_name_lower {
+        resolve_proxy_pool_name(proxy_pools, a.proxy_pool_id.as_deref())
+          .is_some_and(|n| n.to_lowercase() == *target_pool)
+      } else {
+        true
+      }
+    })
+    .filter(|a| {
+      if let Some(ref target_group) = group_name_lower {
+        a.group_name
+          .as_deref()
+          .is_some_and(|g| g.trim().to_lowercase() == *target_group)
+      } else {
+        true
+      }
+    })
     .collect();
   if candidates.is_empty() {
-    return Err("未找到可用的在线账号，请先在叠号中登录账号".to_string());
+    return Err("未找到符合条件的可用在线账号，请检查账号登录状态或筛选条件".to_string());
   }
   candidates.sort_by_key(|a| {
     let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
-    let used_pct = a.quota_percent.unwrap_or(50);
-    (online_rank, used_pct)
+    let cooled_rank = if a.video_quota_cooldown_until_ms.is_some_and(|u| u > now_ms) {
+      1u8
+    } else {
+      0u8
+    };
+    let remaining_pct = a.quota_percent.unwrap_or(50);
+    (
+      online_rank,
+      cooled_rank,
+      std::cmp::Reverse(remaining_pct),
+      a.created_at_ms,
+    )
   });
   Ok(candidates[0])
 }
@@ -1381,21 +1488,11 @@ async fn snapshot_task_result(
   mgr: &SessionManager,
   rec: &LocalMcpTaskRecord,
 ) -> Value {
-  let snap = mgr.get_snapshot().await;
   if rec.kind == "direct" {
-    let msg_opt = snap
-      .cue_direct_chats
-      .iter()
-      .find(|c| {
-        c.provider_id
-          .as_ref()
-          .map(|p| p.as_str())
-          .unwrap_or("cue")
-          == rec.provider_id
-          && c.account_uuid == rec.account_uuid
-      })
-      .and_then(|c| c.messages.iter().find(|m| m.id == rec.assistant_msg_id));
-    if let Some(m) = msg_opt {
+    if let Some(m) = mgr
+      .get_direct_message_for_mcp(&rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
+      .await
+    {
       let done = !is_reply_in_flight(m.status);
       return json!({
         "task_id": rec.task_id,
@@ -1428,20 +1525,10 @@ async fn snapshot_task_result(
     });
   }
 
-  let group_opt = snap.group_chats.iter().find(|g| g.id == rec.group_id);
-  if let Some(g) = group_opt {
-    let replies: Vec<&crate::storage::GroupChatMessage> = g
-      .messages
-      .iter()
-      .filter(|m| {
-        m.role != "user"
-          && (m.reply_to_id.as_deref() == Some(rec.user_msg_id.as_str())
-            || m
-              .task
-              .as_ref()
-              .is_some_and(|t| t.user_msg_id == rec.user_msg_id))
-      })
-      .collect();
+  if let Some((group_name, replies)) = mgr
+    .get_group_replies_for_mcp(&rec.group_id, &rec.user_msg_id)
+    .await
+  {
     let any_running = replies.is_empty() || replies.iter().any(|m| is_reply_in_flight(m.status));
     let items: Vec<Value> = replies
       .iter()
@@ -1461,8 +1548,8 @@ async fn snapshot_task_result(
     return json!({
       "task_id": rec.task_id,
       "kind": "group",
-      "group_id": g.id,
-      "group_name": g.name,
+      "group_id": rec.group_id,
+      "group_name": group_name,
       "done": !any_running,
       "replies": items,
     });
@@ -1495,7 +1582,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
 ) -> Result<Value, String> {
   match tool_name {
     "diehao_list_accounts" => {
-      let snap = mgr.get_snapshot().await;
+      let (accounts, providers, proxy_pools, external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
       let provider_filter = args
         .get("provider_id")
         .and_then(|v| v.as_str())
@@ -1515,18 +1603,32 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+      let group_name_filter = args
+        .get("group_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let exclude_video_cooldown = args
+        .get("exclude_video_cooldown")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let now_ms = now_epoch_ms();
       let mut items = list_accounts_for_mcp(
-        &snap.accounts,
-        &snap.providers,
-        &snap.proxy_pools,
+        &accounts,
+        &providers,
+        &proxy_pools,
         provider_filter,
         only_online,
         proxy_pool_id_filter,
         proxy_pool_name_filter,
+        group_name_filter,
+        exclude_video_cooldown,
+        now_ms,
         exclude_key,
       );
       let include_ext = proxy_pool_id_filter.is_none()
         && proxy_pool_name_filter.is_none()
+        && group_name_filter.is_none()
         && provider_filter
           .map(|p| {
             p.eq_ignore_ascii_case("api")
@@ -1535,7 +1637,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
           })
           .unwrap_or(true);
       if include_ext {
-        for ext in &snap.external_agents {
+        for ext in &external_agents {
           let ext_key = ext.account_key();
           if crate::storage::is_local_brain_channel_key(&ext_key) {
             continue;
@@ -1561,6 +1663,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "alias": ext.name,
             "group_name": Value::Null,
             "auth_state": "logged_in",
+            "lightweight_chat": true,
             "quota_summary": "",
             "quota_percent": Value::Null,
             "quota_detail": Value::Null,
@@ -1575,15 +1678,16 @@ async fn execute_diehao_mcp_tool_with_exclude(
       Ok(json!({ "count": items.len(), "accounts": items }))
     }
     "diehao_list_proxy_pools" => {
-      let snap = mgr.get_snapshot().await;
+      let (accounts, _providers, proxy_pools, _external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
       let provider_filter = args
         .get("provider_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
       Ok(list_proxy_pools_for_mcp(
-        &snap.proxy_pools,
-        &snap.accounts,
+        &proxy_pools,
+        &accounts,
         provider_filter,
       ))
     }
@@ -1594,10 +1698,21 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
-      let snap_before = mgr.get_snapshot().await;
+      let (accounts, _providers, proxy_pools, external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
       let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
       let alias_arg = args.get("alias").and_then(|v| v.as_str());
       let pid_arg = args.get("provider_id").and_then(|v| v.as_str());
+      let pool_id_arg = args.get("proxy_pool_id").and_then(|v| v.as_str());
+      let pool_name_arg = args.get("proxy_pool_name").and_then(|v| v.as_str());
+      let group_name_arg = args.get("group_name").and_then(|v| v.as_str());
+      let exclude_video_cooldown = args
+        .get("exclude_video_cooldown")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let has_pool_or_group_scope = pool_id_arg.is_some_and(|s| !s.trim().is_empty())
+        || pool_name_arg.is_some_and(|s| !s.trim().is_empty())
+        || group_name_arg.is_some_and(|s| !s.trim().is_empty());
       if uid_arg
         .map(str::trim)
         .is_some_and(|u| u == crate::storage::local_brain_channel_uuid())
@@ -1605,13 +1720,47 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用内置大脑自身".to_string());
       }
       let (pid, target_uuid, target_alias) =
-        if let Some(ext) =
-          resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg)
-        {
-          let ek = ext.account_key();
-          (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
+        if !has_pool_or_group_scope {
+          if let Some(ext) =
+            resolve_external_target_account(&external_agents, uid_arg, alias_arg, pid_arg)
+          {
+            let ek = ext.account_key();
+            (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
+          } else {
+            let acc = resolve_target_account(
+              &accounts,
+              &proxy_pools,
+              uid_arg,
+              alias_arg,
+              pid_arg,
+              pool_id_arg,
+              pool_name_arg,
+              group_name_arg,
+              exclude_video_cooldown,
+              now_epoch_ms(),
+            )?;
+            let ak = crate::storage::AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            };
+            if crate::storage::is_local_brain_channel_key(&ak) {
+              return Err("不能递归调用内置大脑自身".to_string());
+            }
+            (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
+          }
         } else {
-          let acc = resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg)?;
+          let acc = resolve_target_account(
+            &accounts,
+            &proxy_pools,
+            uid_arg,
+            alias_arg,
+            pid_arg,
+            pool_id_arg,
+            pool_name_arg,
+            group_name_arg,
+            exclude_video_cooldown,
+            now_epoch_ms(),
+          )?;
           let ak = crate::storage::AccountKey {
             provider_id: acc.provider_id.clone(),
             uuid: acc.uuid.clone(),
@@ -1625,19 +1774,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
       let attachments = load_local_attachments_for_mcp(args)?;
-      let prev_ids: std::collections::HashSet<String> = snap_before
-        .cue_direct_chats
-        .iter()
-        .find(|c| {
-          c.provider_id
-            .as_ref()
-            .map(|p| p.as_str())
-            .unwrap_or("cue")
-            == pid
-            && c.account_uuid == target_uuid
-        })
-        .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
-        .unwrap_or_default();
+      let prev_ids = mgr
+        .get_direct_chat_message_ids_for_mcp(&pid, &target_uuid)
+        .await;
       let (max_tasks, default_new_session) = {
         let locked = mgr.inner.lock().await;
         let lm = &locked.store.settings.local_mcp;
@@ -1735,6 +1874,91 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
       Ok(snapshot_task_result(app, mgr, &rec).await)
+    }
+    "diehao_get_tasks" => {
+      let raw_ids = args
+        .get("task_ids")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "缺少必填参数 task_ids（数组）".to_string())?;
+      if raw_ids.is_empty() {
+        return Err("task_ids 不能为空".to_string());
+      }
+      if raw_ids.len() > 100 {
+        return Err("单次最多批量查询 100 个任务".to_string());
+      }
+      let mut clean_ids: Vec<String> = Vec::with_capacity(raw_ids.len());
+      for item in raw_ids {
+        let tid = item
+          .as_str()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "task_ids 中包含无效的任务 ID".to_string())?;
+        clean_ids.push(tid.to_string());
+      }
+      let recs: Vec<(String, Option<LocalMcpTaskRecord>)> = {
+        let guard = tasks.lock().await;
+        clean_ids
+          .into_iter()
+          .map(|tid| {
+            let rec = guard.get(&tid).cloned();
+            (tid, rec)
+          })
+          .collect()
+      };
+      let mut results: Vec<Value> = Vec::with_capacity(recs.len());
+      let mut done_count = 0usize;
+      for (tid, rec_opt) in recs {
+        if let Some(rec) = rec_opt {
+          let item = snapshot_task_result(app, mgr, &rec).await;
+          if item.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            done_count += 1;
+          }
+          results.push(item);
+        } else {
+          done_count += 1;
+          results.push(json!({
+            "task_id": tid,
+            "found": false,
+            "done": true,
+            "status": "not_found",
+            "error": format!("未找到任务「{tid}」"),
+          }));
+        }
+      }
+      let total = results.len();
+      Ok(json!({
+        "count": total,
+        "done_count": done_count,
+        "pending_count": total.saturating_sub(done_count),
+        "tasks": results,
+      }))
+    }
+    "diehao_cancel_task" => {
+      let task_id = args
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
+      let rec = tasks
+        .lock()
+        .await
+        .get(task_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
+      if rec.kind == "direct" {
+        let _ = mgr
+          .cancel_direct_message(app, &rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
+          .await?;
+      } else {
+        let _ = mgr.stop_group_relay(app, rec.group_id.clone()).await?;
+      }
+      let updated = snapshot_task_result(app, mgr, &rec).await;
+      Ok(json!({
+        "task_id": task_id,
+        "cancelled": true,
+        "task": updated,
+      }))
     }
     "diehao_list_groups" => {
       let snap = mgr.get_snapshot().await;
@@ -2701,13 +2925,15 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     for expected in [
       "diehao_list_accounts",
       "diehao_list_proxy_pools",
       "diehao_ask_account",
       "diehao_start_task",
       "diehao_get_task",
+      "diehao_get_tasks",
+      "diehao_cancel_task",
       "diehao_list_groups",
       "diehao_send_group",
       "diehao_list_notes",
@@ -2725,6 +2951,19 @@ mod tests {
       .expect("diehao_list_accounts schema");
     assert!(list_acc_tool["inputSchema"]["properties"].get("proxy_pool_id").is_some());
     assert!(list_acc_tool["inputSchema"]["properties"].get("proxy_pool_name").is_some());
+    assert!(list_acc_tool["inputSchema"]["properties"].get("group_name").is_some());
+    assert!(list_acc_tool["inputSchema"]["properties"].get("exclude_video_cooldown").is_some());
+
+    for direct_name in ["diehao_ask_account", "diehao_start_task"] {
+      let t = tools
+        .iter()
+        .find(|t| t["name"] == direct_name)
+        .unwrap_or_else(|| panic!("missing {direct_name}"));
+      assert!(t["inputSchema"]["properties"].get("proxy_pool_id").is_some());
+      assert!(t["inputSchema"]["properties"].get("proxy_pool_name").is_some());
+      assert!(t["inputSchema"]["properties"].get("group_name").is_some());
+      assert!(t["inputSchema"]["properties"].get("exclude_video_cooldown").is_some());
+    }
 
     let list_pool_tool = tools
       .iter()
@@ -2884,25 +3123,74 @@ mod tests {
       make_acc(crate::providers::ProviderId::muse(), "u-5", "a5", AuthState::Authenticated, Some("pool-deleted")),
     ];
 
-    // 1. Default listing preserves backward compatibility and exposes pool metadata
-    let all = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, None, None);
+    // 1. Default listing preserves backward compatibility and exposes pool metadata & lightweight_chat
+    let all = list_accounts_for_mcp(
+      &accounts,
+      &[],
+      &pools,
+      None,
+      false,
+      None,
+      None,
+      None,
+      false,
+      10_000,
+      None,
+    );
     assert_eq!(all.len(), 5);
     assert_eq!(all[0]["proxy_pool_id"], "pool-id-1");
     assert_eq!(all[0]["proxy_pool_name"], "Pool Alpha");
+    assert_eq!(all[0]["lightweight_chat"], false);
     assert!(all[3]["proxy_pool_id"].is_null());
     assert!(all[3]["proxy_pool_name"].is_null());
     assert_eq!(all[4]["proxy_pool_id"], "pool-deleted");
     assert!(all[4]["proxy_pool_name"].is_null());
 
     // 2. Filter by proxy_pool_id + only_online
-    let by_id = list_accounts_for_mcp(&accounts, &[], &pools, None, true, Some("pool-id-1"), None, None);
+    let by_id = list_accounts_for_mcp(
+      &accounts,
+      &[],
+      &pools,
+      None,
+      true,
+      Some("pool-id-1"),
+      None,
+      None,
+      false,
+      10_000,
+      None,
+    );
     assert_eq!(by_id.len(), 1);
     assert_eq!(by_id[0]["account_uuid"], "u-1");
 
     // 3. Filter by proxy_pool_name (case-insensitive exact match)
-    let by_name = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, Some("pool alpha"), None);
+    let by_name = list_accounts_for_mcp(
+      &accounts,
+      &[],
+      &pools,
+      None,
+      false,
+      None,
+      Some("pool alpha"),
+      None,
+      false,
+      10_000,
+      None,
+    );
     assert_eq!(by_name.len(), 2);
-    let partial_miss = list_accounts_for_mcp(&accounts, &[], &pools, None, false, None, Some("alpha"), None);
+    let partial_miss = list_accounts_for_mcp(
+      &accounts,
+      &[],
+      &pools,
+      None,
+      false,
+      None,
+      Some("alpha"),
+      None,
+      false,
+      10_000,
+      None,
+    );
     assert_eq!(partial_miss.len(), 0);
 
     // 4. diehao_list_proxy_pools counts and strict sanitization (all providers)
@@ -2941,6 +3229,173 @@ mod tests {
     assert_eq!(pools_muse["proxy_pools"][0]["account_count"], 2);
     assert_eq!(pools_muse["proxy_pools"][1]["account_count"], 0);
     assert_eq!(pools_muse["unassigned_account_count"], 2);
+  }
+
+  #[test]
+  fn resolve_target_account_prefers_highest_remaining_quota_and_skips_cooled() {
+    let make_muse = |uuid: &str,
+                     alias: &str,
+                     quota_percent: Option<u8>,
+                     cooldown_until: Option<u64>,
+                     pool_id: Option<&str>,
+                     group_name: Option<&str>| AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: uuid.to_string(),
+      alias: alias.to_string(),
+      account_email: None,
+      group_name: group_name.map(ToString::to_string),
+      created_at_ms: 1,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: pool_id.map(ToString::to_string),
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent,
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: true,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: cooldown_until,
+    };
+
+    let pools = vec![
+      ProxyPool {
+        id: "p1".to_string(),
+        name: "Pool One".to_string(),
+        proxies: vec![],
+        timezone: None,
+        subscription_url: None,
+        node_filter: None,
+        subscription_nodes: vec![],
+        subscription_updated_at_ms: None,
+        bypass_tun: true,
+        dynamic_rotating: false,
+        updated_at_ms: 1,
+      },
+      ProxyPool {
+        id: "p2".to_string(),
+        name: "Pool Two".to_string(),
+        proxies: vec![],
+        timezone: None,
+        subscription_url: None,
+        node_filter: None,
+        subscription_nodes: vec![],
+        subscription_updated_at_ms: None,
+        bypass_tun: true,
+        dynamic_rotating: false,
+        updated_at_ms: 2,
+      },
+    ];
+
+    let now = 10_000u64;
+    let accounts = vec![
+      make_muse("u-empty", "Empty", Some(0), None, Some("p1"), Some("GrpA")),
+      make_muse("u-cooled-full", "CooledFull", Some(100), Some(now + 60_000), Some("p1"), Some("GrpA")),
+      make_muse("u-mid", "Mid", Some(60), None, Some("p1"), Some("GrpA")),
+      make_muse("u-high", "High", Some(95), None, Some("p2"), Some("GrpB")),
+    ];
+
+    // 1. Auto-select picks highest remaining quota (95%) and avoids cooled 100% & empty 0%
+    let picked = resolve_target_account(
+      &accounts,
+      &pools,
+      None,
+      None,
+      Some("muse"),
+      None,
+      None,
+      None,
+      false,
+      now,
+    )
+    .expect("pick best muse");
+    assert_eq!(picked.uuid, "u-high");
+
+    // 2. Scoped by proxy_pool_name="pool one" picks u-mid (60%, not cooled) over u-cooled-full (100% cooled) and u-empty (0%)
+    let picked_p1 = resolve_target_account(
+      &accounts,
+      &pools,
+      None,
+      None,
+      Some("muse"),
+      None,
+      Some("pool one"),
+      None,
+      false,
+      now,
+    )
+    .expect("pick best in pool one");
+    assert_eq!(picked_p1.uuid, "u-mid");
+
+    // 3. Scoped by group_name="grpb" picks u-high
+    let picked_grpb = resolve_target_account(
+      &accounts,
+      &pools,
+      None,
+      None,
+      Some("muse"),
+      None,
+      None,
+      Some("grpb"),
+      false,
+      now,
+    )
+    .expect("pick best in GrpB");
+    assert_eq!(picked_grpb.uuid, "u-high");
+
+    // 4. list_accounts_for_mcp filters by group_name and exclude_video_cooldown
+    let grpa_no_cool = list_accounts_for_mcp(
+      &accounts,
+      &[],
+      &pools,
+      Some("muse"),
+      true,
+      None,
+      None,
+      Some("grpa"),
+      true,
+      now,
+      None,
+    );
+    let uuids: Vec<&str> = grpa_no_cool
+      .iter()
+      .filter_map(|v| v["account_uuid"].as_str())
+      .collect();
+    assert_eq!(uuids, vec!["u-empty", "u-mid"]);
+    assert_eq!(grpa_no_cool[0]["lightweight_chat"], true);
+
+    // 5. exclude_video_cooldown=true returns error when only cooled account matches
+    let only_cooled = vec![make_muse(
+      "u-only-cool",
+      "OnlyCool",
+      Some(100),
+      Some(now + 60_000),
+      Some("p1"),
+      Some("OnlyCoolGrp"),
+    )];
+    assert!(resolve_target_account(
+      &only_cooled,
+      &pools,
+      None,
+      None,
+      Some("muse"),
+      None,
+      None,
+      Some("OnlyCoolGrp"),
+      true,
+      now,
+    )
+    .is_err());
   }
 
   #[tokio::test]

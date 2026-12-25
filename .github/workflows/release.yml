@@ -247,10 +247,10 @@ jobs:
           5. **白名单自动更新（仅指向 `Daiobs/maam-oss`）+ 上游只读提醒**：
              - 内置「检查更新」指向 `Daiobs/maam-oss`（提供 `latest.json` 与强制 SHA-256 校验，Rust 底层硬白名单校验 `https://github.com/Daiobs/maam-oss/releases/download/...`），不会下载官方覆盖包或启用官方热更新。
              - 同步保留上游 `ldjx7/multi-agent-account-manager` 最新版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 只读状态提醒。
-          6. **多号（50–100+）与 MCP 运行态可配置参数**（均可在「设置」中随时调整，向下兼容旧版配置与 `.maam`）：
-             - 媒体缓存容量上限（默认 `4096 MB`，可调 `512–32768 MB`）与文件数上限（默认 `2000`，可调 `400–10000`）。
-             - 后台协议探活并发数（默认 `12`，可调 `1–32`）与冷启动自动并发刷新轻量 Muse / Hark 开关（默认开启）。
-             - 本地 MCP：`diehao_list_accounts` 透传脱敏 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `video_quota_cooldown_until_ms`；新增只读 `diehao_list_proxy_pools`；任务缓存上限（默认 `500`，可调 `100–5000`）及独立新会话 `new_session` 默认开关与单次参数。
+          6. **多号（50–100+）与 MCP 运行态可配置参数及 P0/P1 优化**（均可在「设置」中随时调整，向下兼容旧版配置与 `.maam`）：
+             - 媒体缓存容量上限（默认 `4096 MB`，可调 `512–32768 MB`）与文件数上限（默认 `2000`，可调 `400–10000`）；后台协议探活并发数（默认 `12`，可调 `1–32`）与冷启动并发刷新开关。
+             - **修复上游 Bug**：修复本地 MCP `resolve_target_account` 将剩余额度百分比升序反排的问题（现严格优先剩余额度最高且未视频冷却的账号）；修复 Muse 视频冷却标记/清除后发错前端事件名导致 UI 不实时刷新的问题。
+             - **本地 MCP 高并发增强**：`diehao_get_task` / `diehao_list_accounts` / `diehao_list_proxy_pools` 改用定向只读查询（取消全量 Snapshot 深拷贝）；新增批量轮询 `diehao_get_tasks`（单次最多 100 个）与任务取消 `diehao_cancel_task`；`diehao_list_accounts` / `diehao_ask_account` / `diehao_start_task` 支持按 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `exclude_video_cooldown` 筛选与自动优选，并透传 `lightweight_chat`、支持任务上限（100–5000）与独立新会话 `new_session`。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

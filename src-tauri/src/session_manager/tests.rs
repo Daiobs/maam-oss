@@ -3105,3 +3105,92 @@
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[tokio::test]
+  async fn get_direct_message_for_mcp_finds_active_and_archived_messages_directly() {
+    let tmp = std::env::temp_dir().join(format!("maam-mcp-o1-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uuid = "00000000-0000-4000-8000-000000000214";
+
+    let make_msg = |id: &str, content: &str| GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: Some(AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: uuid.to_string(),
+      }),
+      sender_name: "Muse-O1".to_string(),
+      content: content.to_string(),
+      created_at_ms: 100,
+      status: GroupReplyStatus::Done,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    };
+
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![make_test_account(ProviderId::muse(), uuid, "Muse-O1")],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: vec![CueDirectChatRecord {
+        provider_id: Some(ProviderId::muse()),
+        account_uuid: uuid.to_string(),
+        thread_url: None,
+        last_remote_event_id: None,
+        active_topic_id: None,
+        active_topic_title: None,
+        archived_topics: vec![DirectChatTopic {
+          id: "topic-1".to_string(),
+          title: "Archived".to_string(),
+          thread_url: None,
+          last_remote_event_id: None,
+          updated_at_ms: 20,
+          messages: vec![make_msg("msg-archived", "archived reply")],
+        }],
+        messages: vec![make_msg("msg-active", "active reply")],
+      }],
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&tmp.join("accounts.json"), &initial).unwrap();
+
+    let mgr = SessionManager::new(tmp.clone());
+    let active = mgr
+      .get_direct_message_for_mcp("muse", uuid, "msg-active")
+      .await
+      .expect("active message found");
+    assert_eq!(active.content, "active reply");
+
+    let archived = mgr
+      .get_direct_message_for_mcp("muse", uuid, "msg-archived")
+      .await
+      .expect("archived message found");
+    assert_eq!(archived.content, "archived reply");
+
+    assert!(
+      mgr
+        .get_direct_message_for_mcp("muse", uuid, "msg-missing")
+        .await
+        .is_none()
+    );
+
+    let ids = mgr.get_direct_chat_message_ids_for_mcp("muse", uuid).await;
+    assert!(ids.contains("msg-active"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
