@@ -138,6 +138,10 @@ pub fn is_retryable_transport_or_tls_chain(chain: &str, is_connect: bool, is_tim
     "unexpected eof",
     "eof",
     "connection reset",
+    "connection aborted",
+    "forcibly closed",
+    "os error 10054",
+    "os error 10053",
     "broken pipe",
     "http2",
     "goaway",
@@ -153,6 +157,23 @@ pub fn is_retryable_transport_or_tls_chain(chain: &str, is_connect: bool, is_tim
 }
 
 pub fn is_retryable_transport_or_tls_error(err: &reqwest::Error) -> bool {
+  use std::error::Error as _;
+  let mut cur = err.source();
+  while let Some(src) = cur {
+    if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+      if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::ConnectionReset
+          | std::io::ErrorKind::ConnectionAborted
+          | std::io::ErrorKind::UnexpectedEof
+          | std::io::ErrorKind::BrokenPipe
+          | std::io::ErrorKind::TimedOut
+      ) {
+        return true;
+      }
+    }
+    cur = src.source();
+  }
   let chain = format_reqwest_error(err);
   is_retryable_transport_or_tls_chain(
     &chain,
@@ -961,6 +982,13 @@ mod tests {
     ));
     assert!(is_retryable_transport_or_tls_chain(
       "http2 error: GOAWAY",
+      false,
+      false,
+      false,
+      false,
+    ));
+    assert!(is_retryable_transport_or_tls_chain(
+      "远程主机强迫关闭了一个现有的连接。 (os error 10054)",
       false,
       false,
       false,

@@ -258,6 +258,10 @@ jobs:
              - 新增纯内存池级故障协调器 `proxy_failover.rs`：保留 `proxyPoolNodeId` 作为粘性首选节点（不改 `.maam` 与数据库结构、对单节点网关与 `dynamic_rotating` 动态池零介入）；
              - 内置 **1.5s 并发波次防抖 + 连续失败波次阈值（默认 3，可配 2–10）+ 冷却时长（默认 10 分钟，可配 1–60）**，单次抖动与 WebView 并行建连绝不误切 IP；持续故障时按池内实时「首选 + 接管」最小负载自动分散接管，防止多号扎堆制造 `N号同IP`；全池不可用时触发安全保底仍拦截 `502` 绝不直连；
              - WebView、Rust 协议 HTTP 与 Muse/Cue WebSocket 共享同一账号级回环桥并在切换时自动驱逐 `reqwest` 空闲池，实现三通道零重载原子一致；设置页支持开关（关闭即 100% 回归上游严格单节点拦截）、阈值/冷却/回切策略配置与一键重置冷却，UI 侧栏与 MCP（`diehao_list_accounts` / `diehao_list_proxy_pools`）提供严格脱敏运行态展示。
+          8. **Muse 保活探活可靠性修复（消除晚高峰偶发假红标与并发拉包风暴）**：
+             - `protocol_muse.rs:auth_check()` 复用 `post_muse_json_with_retry()`（遇 `EOF` / 连接重置 / 超时 / HTTP `429/502/503/504` 自动驱逐旧 Keep-Alive 连接池并新建干净连接退避重试 2 次，输出真实底层错误原因），同时将后台保活单次外部超时由 `15s` 放宽至 `25s` 以确保重试窗口完整；
+             - 为 `discover_muse_sub_action_id()` 增加全局单飞锁 + 5 分钟冷却，避免多号并发保活时重复下载 `250 KB` 首页与 Next.js JS 包挤爆代理带宽；
+             - `direct_chat.rs` 轻量协议对话与 MCP 回复成功（`Done` 且含内容）时自动清除该账号残留的 `proxy:` 代理异常红标。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

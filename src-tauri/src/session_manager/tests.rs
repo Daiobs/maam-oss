@@ -3194,3 +3194,37 @@
 
     let _ = std::fs::remove_dir_all(&tmp);
   }
+
+  #[test]
+  fn should_clear_proxy_page_error_on_reply_only_clears_proxy_errors_on_done_with_content() {
+    assert!(SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Done,
+      true,
+      Some("proxy:Muse 鉴权请求失败: connection closed"),
+    ));
+    assert!(!SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Done,
+      true,
+      Some("auth:Muse 登录已过期"),
+    ));
+    assert!(!SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Done,
+      true,
+      None,
+    ));
+    assert!(!SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Done,
+      false,
+      Some("proxy:Muse 鉴权请求失败"),
+    ));
+    assert!(!SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Streaming,
+      true,
+      Some("proxy:Muse 鉴权请求失败"),
+    ));
+    assert!(!SessionManager::should_clear_proxy_page_error_on_reply(
+      GroupReplyStatus::Error,
+      true,
+      Some("proxy:Muse 鉴权请求失败"),
+    ));
+  }

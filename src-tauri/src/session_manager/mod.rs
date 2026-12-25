@@ -1506,7 +1506,7 @@ impl SessionManager {
       || key.provider_id.is_muse()
     {
       let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(25),
         self.refresh_lightweight_account_status(app, key.clone(), false),
       )
       .await;
@@ -3669,7 +3669,7 @@ impl SessionManager {
               .await;
             } else {
               let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(25),
                 mgr_item.refresh_lightweight_account_status(&app_item, key, false),
               )
               .await;

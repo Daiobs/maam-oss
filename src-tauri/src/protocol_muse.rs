@@ -30,12 +30,22 @@ const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
+const MUSE_SUB_ACTION_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(300);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static MUSE_SUB_ACTION_DISCOVERY_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static MUSE_SUB_ACTION_LAST_DISCOVERY_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn should_attempt_sub_action_discovery(last_attempt: Option<Instant>, now: Instant) -> bool {
+  match last_attempt {
+    None => true,
+    Some(prev) => now.saturating_duration_since(prev) >= MUSE_SUB_ACTION_DISCOVERY_COOLDOWN,
+  }
+}
 
 fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
   MUSE_SIDE_CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -309,15 +319,19 @@ pub async fn auth_check(
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
-  let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
+  let Ok(client) = build_protocol_http_client(proxy_url, 12) else {
     return ProtocolOutcome::FallbackWebView("初始化 Muse 协议客户端失败".to_string());
   };
-  let resp = match client
-    .post(format!("{MUSE_ORIGIN}/api/auth/check"))
-    .headers(muse_headers(cookie_header))
-    .json(&serde_json::json!({}))
-    .send()
-    .await
+  let url = format!("{MUSE_ORIGIN}/api/auth/check");
+  let resp = match post_muse_json_with_retry(
+    &client,
+    proxy_url,
+    &url,
+    cookie_header,
+    &serde_json::json!({}),
+    12,
+  )
+  .await
   {
     Ok(r) => r,
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权请求失败: {e}")),
@@ -340,6 +354,9 @@ pub async fn auth_check(
       return ProtocolOutcome::FallbackWebView("Muse 鉴权被风控拦截(403)，请检查代理节点".to_string());
     }
     return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if status >= 500 || status == 429 {
+    return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权服务暂不可用 (HTTP {status})"));
   }
   if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
     if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
@@ -689,13 +706,52 @@ pub async fn fetch_account_status(
 
   let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
   if parsed.is_none() {
-    if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
-      if fresh_id != action_id {
-        if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-          *g = Some(fresh_id.clone());
+    let retry_action_id: Option<String> = {
+      let _discovery_guard = MUSE_SUB_ACTION_DISCOVERY_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+      let latest_cached = MUSE_SUB_ACTION_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+      if latest_cached.as_deref().is_some_and(|id| id != action_id) {
+        latest_cached
+      } else {
+        let now = Instant::now();
+        let allow_discovery = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
+          .get_or_init(|| Mutex::new(None))
+          .lock()
+          .ok()
+          .map(|g| should_attempt_sub_action_discovery(*g, now))
+          .unwrap_or(false);
+        if allow_discovery {
+          if let Ok(mut g) = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+          {
+            *g = Some(now);
+          }
+          if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
+            if fresh_id != action_id {
+              if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
+                *g = Some(fresh_id.clone());
+              }
+              Some(fresh_id)
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        } else {
+          None
         }
-        parsed = post_muse_sub_action(&client, cookie_header, &fresh_id).await;
       }
+    };
+    if let Some(ref next_id) = retry_action_id {
+      parsed = post_muse_sub_action(&client, cookie_header, next_id).await;
     }
   }
 
@@ -12354,5 +12410,70 @@ mod tests {
     let (none_old, _) =
       select_matching_pending_approval(&parsed, &ignored_both, &baseline, Some("main-session"), true);
     assert!(none_old.is_none());
+  }
+
+  #[test]
+  fn sub_action_discovery_cooldown_prevents_concurrent_storm() {
+    let t0 = Instant::now();
+    assert!(should_attempt_sub_action_discovery(None, t0));
+    assert!(!should_attempt_sub_action_discovery(
+      Some(t0),
+      t0 + Duration::from_secs(10)
+    ));
+    assert!(!should_attempt_sub_action_discovery(
+      Some(t0),
+      t0 + Duration::from_secs(299)
+    ));
+    assert!(should_attempt_sub_action_discovery(
+      Some(t0),
+      t0 + Duration::from_secs(300)
+    ));
+  }
+
+  #[tokio::test]
+  async fn post_muse_json_with_retry_recovers_from_502_and_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      for attempt in 0..3u8 {
+        let Ok((mut sock, _)) = listener.accept().await else {
+          break;
+        };
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        match attempt {
+          0 => {
+            let _ = sock
+              .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              .await;
+            let _ = sock.shutdown().await;
+          }
+          1 => {
+            // Simulate abrupt EOF / dropped keep-alive connection from proxy node.
+            drop(sock);
+          }
+          _ => {
+            let body = br#"{"ok":true}"#;
+            let resp = format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+              body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+          }
+        }
+      }
+    });
+
+    let client = build_protocol_http_client(None, 5).unwrap();
+    let url = format!("http://{addr}/api/auth/check");
+    let resp = post_muse_json_with_retry(&client, None, &url, "hatch_sess=test", &serde_json::json!({}), 5)
+      .await
+      .expect("should recover on 3rd attempt after 502 and EOF");
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("\"ok\":true"));
   }
 }

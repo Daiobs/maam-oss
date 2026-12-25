@@ -663,7 +663,7 @@ impl SessionManager {
             return;
           };
           let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(25),
             mgr_lw.refresh_lightweight_account_status(&app_lw, key, false),
           )
           .await;
@@ -871,7 +871,7 @@ impl SessionManager {
               return;
             };
             let _ = tokio::time::timeout(
-              std::time::Duration::from_secs(15),
+              std::time::Duration::from_secs(25),
               mgr_lw.refresh_lightweight_account_status(&app_lw, key, false),
             )
             .await;

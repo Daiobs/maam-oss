@@ -940,6 +940,16 @@ impl SessionManager {
     }
   }
 
+  pub(crate) fn should_clear_proxy_page_error_on_reply(
+    status: GroupReplyStatus,
+    has_content: bool,
+    existing_error: Option<&str>,
+  ) -> bool {
+    status == GroupReplyStatus::Done
+      && has_content
+      && existing_error.is_some_and(|e| e.starts_with("proxy:"))
+  }
+
   pub async fn refresh_lightweight_account_status(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1761,6 +1771,19 @@ impl SessionManager {
       } else {
         None
       };
+      if status == GroupReplyStatus::Done && has_content {
+        let acct_key = AccountKey {
+          provider_id: provider_id.clone(),
+          uuid: account_uuid.to_string(),
+        };
+        if Self::should_clear_proxy_page_error_on_reply(
+          status,
+          has_content,
+          locked.account_page_errors.get(&acct_key).map(String::as_str),
+        ) {
+          locked.account_page_errors.remove(&acct_key);
+        }
+      }
       if persist {
         if let Err(error) = locked.persist_message(msg_id) {
           let target = format!("{}:{account_uuid}", provider_id.as_str());
