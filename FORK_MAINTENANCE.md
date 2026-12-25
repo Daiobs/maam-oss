@@ -23,9 +23,11 @@
      - 自动更新清单切换到 `Daiobs/maam-oss` `latest.json`（支持 `-oss.<N>` 修订号比较），Rust 底层硬白名单限制仅允许 `https://github.com/Daiobs/maam-oss/releases/download/...` 且**强制 64 位十六进制 SHA-256 校验**，彻底禁用官方覆盖安装、最低版本锁屏与官方前端热更新。
      - 保留对上游 `ldjx7/multi-agent-account-manager` 最新 Release 与 **Issue #129 状态**的只读检查及一键跳转。
 
-5. **补丁 4（本地 MCP 通用脱敏元数据与多号可配置运行参数）**
+5. **补丁 4（本地 MCP 通用脱敏元数据、P0/P1 修复与多号可配置运行参数）**
    - 100% 业务中立，全部新增配置带 `#[serde(default)]` 向下兼容官方与历史 `.maam`：
-     - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `video_quota_cooldown_until_ms`，新增可选筛选参数 `proxy_pool_id` / `proxy_pool_name`；新增只读工具 `diehao_list_proxy_pools`。
+     - 修复 `mcp_bridge.rs` 自动选号将 `quota_percent`（剩余百分比）反排的 Bug，并默认优先避开视频冷却账号；修复 `accounts_proxy.rs` 视频冷却标记/清除误发 `"manager-state"` 事件导致前端不实时刷新的 Bug。
+     - `diehao_get_task` / `diehao_list_accounts` / `diehao_list_proxy_pools` 改用定向只读读取，避免高频轮询时深拷贝全量 `ManagerSnapshot`；新增 `diehao_get_tasks`（批量查最多 100 个任务）与 `diehao_cancel_task`（取消执行中任务）。
+     - `diehao_list_accounts` 透传脱敏字段 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `lightweight_chat` / `video_quota_cooldown_until_ms`，支持 `proxy_pool_id` / `proxy_pool_name` / `group_name` / `exclude_video_cooldown` 过滤（`diehao_ask_account` / `diehao_start_task` 自动选号同样支持上述筛选）；新增只读工具 `diehao_list_proxy_pools`。
      - 可配置媒体缓存上限（`mediaCacheMaxMb` 默认 `4096`，范围 `512–32768`；`mediaCacheMaxFiles` 默认 `2000`，范围 `400–10000`）、后台协议探活并发数（`protocolProbeConcurrency` 默认 `12`，范围 `1–32`）与冷启动并发刷新轻量 Muse / Hark 开关（`startupRefreshLightweightMuse` 默认开启）。
      - 本地 MCP 支持配置异步任务缓存上限（`maxTasks` 默认 `500`，范围 `100–5000`）与独立新会话模式（`defaultNewSession` 默认关闭，同时在 `diehao_ask_account` / `diehao_start_task` 支持按次传 `new_session: boolean`）。
 
