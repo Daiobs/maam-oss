@@ -1,6 +1,6 @@
 # Daiobs/maam-oss — 临时维护 Fork 说明
 
-本仓库是开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)（Apache-2.0，当前基线 `v0.9.14`）的**极简临时维护 Fork**，仅用于在上游尚未合入修复前解决以下痛点；**待上游官方正式修复 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 后，推荐切回官方长期稳定版**。
+本仓库是开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager)（Apache-2.0，当前基线 `v0.9.15`）的**极简临时维护 Fork**，仅用于在上游尚未合入修复前解决以下痛点；**待上游官方正式修复 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 后，推荐切回官方长期稳定版**。
 
 ---
 

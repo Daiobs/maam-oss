@@ -235,7 +235,7 @@ jobs:
           cat > "$pub_dir/release-notes.txt" <<'EOF'
           ## 叠号 OSS 临时维护构建 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`），已同步上游 `v__CFG_VERSION__` 账号分组、批量删除、Muse 视频冷却自动切号等新能力。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`），已同步上游 `v__CFG_VERSION__` 全部能力（含 Muse 审核匹配与防误重载修复、遥测默认关闭与按日轮换匿名 salt、同步防已登录账号重载、同 IP 告警开关与分档、订阅列表滚位保持与附件类型嗅探、账号分组、批量删除及 Muse 视频冷却自动切号）。
 
           ### 本版新增与核心补丁
           1. **数据目录与安装路径 100% 隔离**：独立标识 `com.daiobs.maam-oss`（Windows 默认安装目录 `DiehaoOSS`，独立数据目录 `%APPDATA%\com.daiobs.maam-oss`），绝不读取或修改官方版数据。

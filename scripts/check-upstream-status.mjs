@@ -2,7 +2,7 @@
 /**
  * Read-only upstream tracker for Daiobs/maam-oss.
  * Checks ldjx7/multi-agent-account-manager latest release, Issue #129 status,
- * and commits ahead of the fork base (v0.9.14 / 19abed8).
+ * and commits ahead of the fork base (v0.9.15 / eee11f1).
  *
  * Usage:
  *   node scripts/check-upstream-status.mjs
@@ -13,15 +13,15 @@ import { resolve } from "node:path";
 
 const UPSTREAM_REPO = "ldjx7/multi-agent-account-manager";
 const ISSUE_NUMBER = 129;
-const BASE_TAG = "v0.9.14";
+const BASE_TAG = "v0.9.15";
 
 function getLocalVersion() {
   try {
     const raw = readFileSync(resolve(process.cwd(), "src-tauri/tauri.conf.json"), "utf8");
     const cfg = JSON.parse(raw);
-    return cfg.version || "0.9.14";
+    return cfg.version || "0.9.15";
   } catch {
-    return "0.9.14";
+    return "0.9.15";
   }
 }
 
