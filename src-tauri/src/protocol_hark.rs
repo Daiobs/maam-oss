@@ -551,10 +551,23 @@ fn extract_hark_pending_approval_inner(
                     || low.contains("decline")
                     || low.contains("block")
                     || low.contains("cancel")
+                    || low.contains("refuse")
+                    || low.contains("forbid")
+                    || low.contains("disallow")
+                    || low.contains("disapprove")
+                    || low.contains("disagree")
+                    || low.contains("don't allow")
+                    || low.contains("do not allow")
+                    || low.contains("not_allow")
+                    || low.contains("allow_not")
+                    || low.contains("abort")
                     || low.contains("never")
+                    || low == "no"
                     || s.contains("拒绝")
+                    || s.contains("不同意")
                     || s.contains("不允许")
                     || s.contains("不批准")
+                    || s.contains("不予")
                     || s.contains("禁止")
                     || s.contains("取消");
                   options.push(DirectApprovalOption {
@@ -1730,6 +1743,29 @@ pub async fn send_and_poll_reply(
   .await
 }
 
+fn hark_approval_400_422_fallbacks(raw_decision: &str) -> &'static [&'static str] {
+  match raw_decision.trim().to_ascii_lowercase().as_str() {
+    "allow_always"
+    | "allow_always_scoped"
+    | "always_allow"
+    | "approve_always"
+    | "always_approve"
+    | "allow_forever"
+    | "allow_permanent"
+    | "permit_always"
+    | "allow_session"
+    | "approve_session"
+    | "allow_conversation"
+    | "allow_once"
+    | "approve_once"
+    | "allow_this_time"
+    | "grant"
+    | "accept"
+    | "confirm" => &["allow", "approve"],
+    _ => &[],
+  }
+}
+
 pub async fn resolve_approval_and_resume(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1905,13 +1941,8 @@ pub async fn resolve_approval_and_resume_with_ignored(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark 提交审批失败: {e}")),
   };
   let mut status = resp.status().as_u16();
-  let dec_low = decision_value.trim().to_ascii_lowercase();
-  let is_negative = dec_low.contains("deny")
-    || dec_low.contains("reject")
-    || dec_low.contains("cancel")
-    || dec_low.contains("decline");
-  if matches!(status, 400 | 422) && !is_negative && dec_low != "allow" && dec_low != "approve" {
-    for fallback_val in ["allow", "approve"] {
+  if matches!(status, 400 | 422) {
+    for &fallback_val in hark_approval_400_422_fallbacks(decision_value) {
       if let Ok(r2) = submit_decision(&client, fallback_val).await {
         status = r2.status().as_u16();
         resp = r2;
@@ -2873,5 +2904,39 @@ mod tests {
     assert!(
       matches!(res_multi, Some(HarkPollDecision::Complete(ref t, _)) if t == "本轮准确回复\n\n第二段工具结论")
     );
+  }
+
+  #[test]
+  fn hark_approval_fallbacks_never_invert_negative_or_unknown_to_allow() {
+    for fail_closed in [
+      "deny",
+      "deny_always",
+      "always_deny",
+      "reject",
+      "cancel",
+      "decline",
+      "always_block",
+      "block",
+      "refuse",
+      "disallow",
+      "no",
+      "never",
+      "denny",
+      "拒绝",
+      "allow",
+      "approve",
+      "",
+    ] {
+      assert!(
+        hark_approval_400_422_fallbacks(fail_closed).is_empty(),
+        "Hark decision {fail_closed:?} must not fallback to allow/approve"
+      );
+    }
+    for allow_variant in ["allow_once", "allow_always", "allow_session", "approve_once"] {
+      assert_eq!(
+        hark_approval_400_422_fallbacks(allow_variant),
+        &["allow", "approve"]
+      );
+    }
   }
 }

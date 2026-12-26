@@ -2071,6 +2071,7 @@ impl MuseNoiseConn {
     let clean_decision = match raw_decision.trim().to_ascii_lowercase().as_str() {
       "allow" | "approve" | "approve_once" | "allow_this_time" => "allow_once".to_string(),
       "allow_always_scoped" => "allow_always".to_string(),
+      "deny_always_scoped" | "always_deny" => "deny_always".to_string(),
       other => other.to_string(),
     };
     self
@@ -2094,8 +2095,98 @@ enum MuseDecideOutcome {
 }
 
 fn is_muse_negative_decision(raw: &str) -> bool {
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return false;
+  }
+  if clean.starts_with('{') {
+    if let Ok(val) = serde_json::from_str::<Value>(clean) {
+      if val.get("approved").and_then(|v| v.as_bool()) == Some(false) {
+        return true;
+      }
+    }
+  }
+  let low = clean.to_ascii_lowercase();
+  low.contains("deny")
+    || low.contains("reject")
+    || low.contains("cancel")
+    || low.contains("decline")
+    || low.contains("block")
+    || low.contains("refuse")
+    || low.contains("forbid")
+    || low.contains("disallow")
+    || low.contains("disapprove")
+    || low.contains("disagree")
+    || low.contains("don't allow")
+    || low.contains("do not allow")
+    || low.contains("not_allow")
+    || low.contains("allow_not")
+    || low.contains("abort")
+    || low.contains("never")
+    || low == "no"
+    || clean.contains("拒绝")
+    || clean.contains("取消")
+    || clean.contains("不同意")
+    || clean.contains("不允许")
+    || clean.contains("不批准")
+    || clean.contains("不予")
+    || clean.contains("禁止")
+}
+
+fn is_muse_explicit_allow_decision(raw: &str) -> bool {
   let low = raw.trim().to_ascii_lowercase();
-  low.contains("deny") || low.contains("reject") || low.contains("cancel") || low.contains("decline")
+  if low.is_empty() || is_muse_negative_decision(&low) {
+    return false;
+  }
+  matches!(
+    low.as_str(),
+    "allow_always"
+      | "allow_always_scoped"
+      | "always_allow"
+      | "approve_always"
+      | "always_approve"
+      | "allow_forever"
+      | "allow_permanent"
+      | "permit_always"
+      | "allow_session"
+      | "approve_session"
+      | "allow_conversation"
+      | "allow_once"
+      | "approve_once"
+      | "allow_this_time"
+      | "allow"
+      | "approve"
+      | "grant"
+      | "accept"
+      | "confirm"
+  )
+}
+
+fn is_muse_explicit_deny_always_decision(raw: &str) -> bool {
+  matches!(
+    raw.trim().to_ascii_lowercase().as_str(),
+    "deny_always"
+      | "deny_always_scoped"
+      | "always_deny"
+      | "reject_always"
+      | "always_reject"
+      | "deny_forever"
+      | "deny_permanent"
+  )
+}
+
+fn muse_approval_400_422_fallbacks(raw_decision: &str) -> &'static [&'static str] {
+  if is_muse_explicit_allow_decision(raw_decision) {
+    if raw_decision.trim().eq_ignore_ascii_case("allow_once") {
+      &["allow"]
+    } else {
+      &["allow_once", "allow"]
+    }
+  } else if is_muse_explicit_deny_always_decision(raw_decision) {
+    &["deny"]
+  } else {
+    &[]
+  }
 }
 
 async fn decide_muse_approval_reliable(
@@ -2143,25 +2234,27 @@ async fn decide_muse_approval_reliable(
   }
 
   if let Ok((st, _)) = &res {
-    if matches!(*st, 400 | 422) && !is_muse_negative_decision(raw_decision) {
+    if matches!(*st, 400 | 422) {
       let norm = raw_decision.trim().to_ascii_lowercase();
-      if norm != "allow_once" {
+      if norm == "allow_once" && expected_message_revision.is_some() {
         res = conn
-          .decide_approval_wire(clean_aid, "allow_once", expected_message_revision, None, timeout)
+          .decide_approval_wire(clean_aid, "allow_once", None, None, timeout)
+          .await;
+      }
+      for &fallback_wire in muse_approval_400_422_fallbacks(raw_decision) {
+        let should_try = matches!(&res, Ok((code, _)) if matches!(*code, 400 | 422));
+        if !should_try {
+          break;
+        }
+        res = conn
+          .decide_approval_wire(clean_aid, fallback_wire, expected_message_revision, None, timeout)
           .await;
         if let Ok((st2, _)) = &res {
-          if matches!(*st2, 400 | 409 | 422) {
+          if matches!(*st2, 400 | 409 | 422) && expected_message_revision.is_some() {
             res = conn
-              .decide_approval_wire(clean_aid, "allow_once", None, None, timeout)
+              .decide_approval_wire(clean_aid, fallback_wire, None, None, timeout)
               .await;
           }
-        }
-      }
-      if let Ok((st3, _)) = &res {
-        if matches!(*st3, 400 | 422) {
-          res = conn
-            .decide_approval_wire(clean_aid, "allow", None, None, timeout)
-            .await;
         }
       }
     }
@@ -2398,7 +2491,7 @@ fn map_muse_decision_option(raw: &str) -> DirectApprovalOption {
     "allow_always" | "allow_always_scoped" => ("始终允许", "allow_always".to_string(), false),
     "deny" => ("拒绝", "deny".to_string(), true),
     "deny_always" => ("始终拒绝", "deny_always".to_string(), true),
-    _ => (raw.trim(), clean.clone(), clean.contains("deny")),
+    _ => (raw.trim(), clean.clone(), is_muse_negative_decision(&clean)),
   };
   DirectApprovalOption {
     label: label.to_string(),
@@ -10060,20 +10153,10 @@ pub(crate) async fn create_isolated_muse_session(
 }
 
 fn default_studio_approval_picker(approval: &DirectApprovalRequest) -> Option<String> {
-  for want in ["allow_always", "allow_session", "allow_once", "allow", "approve"] {
-    if let Some(opt) = approval
-      .options
-      .iter()
-      .find(|o| !o.destructive && o.decision.eq_ignore_ascii_case(want))
-    {
-      return Some(opt.decision.clone());
-    }
-  }
-  approval
-    .options
-    .iter()
-    .find(|o| !o.destructive)
-    .map(|o| o.decision.clone())
+  crate::session_manager::pick_protocol_auto_approve_decision(
+    &crate::providers::ProviderId::muse(),
+    approval,
+  )
 }
 
 async fn resolve_studio_single_candidate(
@@ -10774,54 +10857,39 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     };
   }
 
-  let mut used_decision = decision.to_string();
-  let mut res = conn
-    .decide_approval(
-      clean_aid,
-      &used_decision,
-      expected_message_revision,
-      allow_always_scope,
-      Duration::from_secs(15),
-    )
-    .await;
-  if let Ok((st, _)) = &res {
-    if matches!(*st, 400 | 422) && used_decision.to_ascii_lowercase().contains("always") {
-      used_decision = "allow_once".to_string();
-      res = conn
-        .decide_approval(
-          clean_aid,
-          &used_decision,
-          expected_message_revision,
-          None,
-          Duration::from_secs(15),
-        )
-        .await;
-    }
-  }
-  match res {
-    Ok((st, _)) if st == 401 || st == 403 => {
+  match decide_muse_approval_reliable(
+    &mut conn,
+    clean_aid,
+    decision,
+    expected_message_revision,
+    allow_always_scope,
+    Duration::from_secs(15),
+  )
+  .await
+  {
+    MuseDecideOutcome::Resolved(_) | MuseDecideOutcome::AlreadyResolved(_) => {}
+    MuseDecideOutcome::NeedsAuth => {
       return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
     }
-    Ok((st, val)) if !(200..300).contains(&st) && !matches!(st, 404 | 409 | 410) => {
+    MuseDecideOutcome::HttpError(st, val) => {
       return MuseStudioOutcome::NeedsVerify {
         session_id: clean_sid.to_string(),
         request_node_id: request_node_id.to_string(),
         reason: format!("Muse 审批提交返回 HTTP {st}: {val}"),
       };
     }
-    Err(e) => {
+    MuseDecideOutcome::TransportError(e) => {
       return MuseStudioOutcome::NeedsVerify {
         session_id: clean_sid.to_string(),
         request_node_id: request_node_id.to_string(),
         reason: format!("Muse 提交审批失败: {e}"),
       };
     }
-    Ok(_) => {}
   }
 
   let mut ignored = HashSet::new();
   ignored.insert(clean_aid.to_string());
-  let (outcome, cands) = stream_muse_reply_core(
+  let (outcome, cands) = Box::pin(stream_muse_reply_core_ext(
     &mut conn,
     proxy_url,
     cookie_header,
@@ -10834,7 +10902,11 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     hard_timeout_secs,
     !allow_thumbnail_fallback,
     expected_media_kind,
-  )
+    None,
+    is_muse_negative_decision(decision),
+    None,
+    None,
+  ))
   .await;
 
   match outcome {
@@ -12698,5 +12770,184 @@ mod tests {
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
     assert!(body.contains("\"ok\":true"));
+  }
+
+  #[test]
+  fn muse_approval_fallbacks_never_invert_deny_or_unknown_to_allow() {
+    // Permanent deny variants may ONLY degrade within DENY polarity to "deny".
+    for perm_deny in [
+      "deny_always",
+      "DENY_ALWAYS",
+      "  deny_always_scoped  ",
+      "always_deny",
+      "reject_always",
+      "always_reject",
+      "deny_forever",
+      "deny_permanent",
+    ] {
+      let fb = muse_approval_400_422_fallbacks(perm_deny);
+      assert_eq!(fb, &["deny"], "permanent deny {perm_deny} must degrade only to deny");
+      assert!(!fb.iter().any(|d| d.contains("allow") || d.contains("approve")));
+      assert!(is_muse_negative_decision(perm_deny));
+    }
+
+    // Single deny, unlisted negative variants, Chinese rejections, typos, and unknown strings MUST fail closed (&[]).
+    for fail_closed in [
+      "deny",
+      "reject",
+      "cancel",
+      "decline",
+      "always_block",
+      "block",
+      "refuse",
+      "forbid",
+      "disallow",
+      "disapprove",
+      "disagree",
+      "abort",
+      "never",
+      "no",
+      "denny",
+      "not_allow",
+      "allow_not",
+      "don't allow",
+      "do not allow",
+      r#"{"approved":false}"#,
+      "拒绝",
+      "始终拒绝",
+      "不同意",
+      "不允许",
+      "禁止",
+      "",
+      "   ",
+    ] {
+      let fb = muse_approval_400_422_fallbacks(fail_closed);
+      assert!(
+        fb.is_empty(),
+        "decision {fail_closed:?} must fail closed on 400/422, got {fb:?}"
+      );
+    }
+
+    // Only explicit positive allow decisions may degrade to allow_once / allow.
+    for allow_broad in [
+      "allow_always",
+      "allow_always_scoped",
+      "always_allow",
+      "allow_session",
+      "allow",
+      "approve",
+    ] {
+      assert_eq!(
+        muse_approval_400_422_fallbacks(allow_broad),
+        &["allow_once", "allow"]
+      );
+    }
+    assert_eq!(muse_approval_400_422_fallbacks("allow_once"), &["allow"]);
+
+    // map_muse_decision_option must mark broader negative options as destructive.
+    assert!(map_muse_decision_option("deny_always").destructive);
+    assert!(map_muse_decision_option("always_block").destructive);
+    assert!(map_muse_decision_option("reject").destructive);
+    assert!(!map_muse_decision_option("allow_once").destructive);
+  }
+
+  #[test]
+  fn default_studio_approval_picker_never_picks_negative_or_dangerous_options() {
+    let neg_only = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-neg".to_string(),
+      conversation_id: Some("sid-1".to_string()),
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: Some(1),
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Execute shell command".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "始终拦截".to_string(),
+          decision: "always_block".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "不同意".to_string(),
+          decision: "disagree".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "Always forbid".to_string(),
+          decision: "forbid_always".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "Don't allow".to_string(),
+          decision: "allow_not".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "拒绝".to_string(),
+          decision: "deny_always".to_string(),
+          destructive: true,
+        },
+      ],
+    };
+    assert_eq!(default_studio_approval_picker(&neg_only), None);
+    assert!(is_muse_negative_decision(r#"{"approved":false}"#));
+
+    let dangerous = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-pay".to_string(),
+      conversation_id: Some("sid-1".to_string()),
+      dispatch_id: None,
+      display_hint: Some("payment_checkout".to_string()),
+      message_revision: Some(1),
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Confirm payment checkout".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "允许一次".to_string(),
+          decision: "allow_once".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "拒绝".to_string(),
+          decision: "deny".to_string(),
+          destructive: true,
+        },
+      ],
+    };
+    assert_eq!(default_studio_approval_picker(&dangerous), None);
+
+    let safe = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-safe".to_string(),
+      conversation_id: Some("sid-1".to_string()),
+      dispatch_id: None,
+      display_hint: Some("egress".to_string()),
+      message_revision: Some(1),
+      allow_always_scope: Some("destination_domain".to_string()),
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Allow read access to docs.example.com".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "允许一次".to_string(),
+          decision: "allow_once".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "始终拒绝".to_string(),
+          decision: "deny_always".to_string(),
+          destructive: true,
+        },
+      ],
+    };
+    assert_eq!(
+      default_studio_approval_picker(&safe).as_deref(),
+      Some("allow_once")
+    );
   }
 }

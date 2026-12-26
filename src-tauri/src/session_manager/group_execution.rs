@@ -2558,7 +2558,7 @@ impl SessionManager {
             }
             match wait_res {
               Ok(Ok((decision, input_text))) => {
-                if kind == "webview_input" && decision == "deny" {
+                if kind == "webview_input" && !decision.trim().eq_ignore_ascii_case("submit") {
                   self
                     .update_group_message_state(
                       app,

@@ -818,6 +818,13 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
   if clean.is_empty() {
     return false;
   }
+  if clean.starts_with('{') {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
+      if val.get("approved").and_then(|v| v.as_bool()) == Some(false) {
+        return true;
+      }
+    }
+  }
   let low = clean.to_ascii_lowercase();
   low.contains("deny")
     || low.contains("reject")
@@ -825,13 +832,27 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
     || low.contains("decline")
     || low.contains("block")
     || low.contains("refuse")
+    || low.contains("forbid")
+    || low.contains("disallow")
+    || low.contains("disapprove")
+    || low.contains("disagree")
+    || low.contains("don't allow")
+    || low.contains("do not allow")
+    || low.contains("not_allow")
+    || low.contains("allow_not")
+    || low.contains("abort")
+    || low.contains("never")
+    || low == "no"
     || clean.contains("拒绝")
     || clean.contains("取消")
+    || clean.contains("不同意")
     || clean.contains("不允许")
     || clean.contains("不批准")
+    || clean.contains("不予")
+    || clean.contains("禁止")
 }
 
-fn pick_protocol_auto_approve_decision(
+pub(crate) fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
 ) -> Option<String> {
@@ -859,31 +880,29 @@ fn pick_protocol_auto_approve_decision(
       return Some(opt.decision.clone());
     }
   }
-  let is_negative_text = |raw: &str| {
-    let low = raw.to_ascii_lowercase();
-    low.contains("deny")
-      || low.contains("reject")
-      || low.contains("block")
-      || low.contains("decline")
-      || low.contains("cancel")
-      || low.contains("never")
-      || raw.contains("拒绝")
-      || raw.contains("不允许")
-      || raw.contains("不批准")
-      || raw.contains("禁止")
-      || raw.contains("取消")
-  };
   if let Some(opt) = approval.options.iter().find(|o| {
-    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
+    if o.destructive
+      || is_negative_approval_decision(&o.label)
+      || is_negative_approval_decision(&o.decision)
+    {
       return false;
     }
     let lbl = o.label.to_ascii_lowercase();
-    o.label.contains("永久")
+    let has_always = o.label.contains("永久")
       || o.label.contains("始终")
       || o.label.contains("总是")
       || lbl.contains("always")
       || lbl.contains("forever")
-      || lbl.contains("permanent")
+      || lbl.contains("permanent");
+    let has_positive = o.label.contains("允许")
+      || o.label.contains("批准")
+      || o.label.contains("同意")
+      || o.label.contains("信任")
+      || lbl.contains("allow")
+      || lbl.contains("approve")
+      || lbl.contains("permit")
+      || lbl.contains("trust");
+    has_always && has_positive
   }) {
     return Some(opt.decision.clone());
   }
@@ -909,13 +928,18 @@ fn pick_protocol_auto_approve_decision(
     }
   }
   if let Some(opt) = approval.options.iter().find(|o| {
-    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
+    if o.destructive
+      || is_negative_approval_decision(&o.label)
+      || is_negative_approval_decision(&o.decision)
+    {
       return false;
     }
     let dec_low = o.decision.trim().to_ascii_lowercase();
     let lbl_low = o.label.trim().to_ascii_lowercase();
-    dec_low.starts_with("allow")
-      || dec_low.starts_with("approve")
+    (dec_low == "allow"
+      || dec_low.starts_with("allow_")
+      || dec_low == "approve"
+      || dec_low.starts_with("approve_")
       || matches!(dec_low.as_str(), "yes" | "ok" | "continue" | "confirm" | "accept")
       || o.label.contains("允许")
       || o.label.contains("同意")
@@ -924,7 +948,7 @@ fn pick_protocol_auto_approve_decision(
       || o.label.contains("批准")
       || lbl_low == "yes"
       || lbl_low == "ok"
-      || lbl_low == "continue"
+      || lbl_low == "continue")
   }) {
     return Some(opt.decision.clone());
   }

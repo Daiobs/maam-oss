@@ -1620,14 +1620,14 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                             let chosenVal = null;
                             if (Array.isArray(req.choices) && req.choices.length > 0) {
                               const validChoices = req.choices.filter((c) => typeof c === 'string' && c.trim());
-                              const isNeg = (s) => /deny|reject|decline|block|cancel|never|拒绝|不允许|不批准|禁止|取消/i.test(s);
+                              const isNeg = (s) => /deny|reject|decline|block|cancel|refuse|forbid|disallow|disapprove|disagree|abort|never|don't\s+allow|do\s+not\s+allow|not[_ -]?allow|allow[_ -]?not|^no$|拒绝|不同意|不允许|不批准|不予|禁止|取消/i.test(s);
                               const nonNeg = validChoices.map((c) => c.trim()).filter((s) => !isNeg(s));
                               chosenVal =
                                 nonNeg.find((s) => /^(allow_always|always_allow|approve_always|always_approve|allow_forever|allow_permanent)$/i.test(s)) ||
-                                nonNeg.find((s) => /永久|始终|总是|always|forever|permanent/i.test(s)) ||
+                                nonNeg.find((s) => /(永久|始终|总是|always|forever|permanent)/i.test(s) && /(允许|批准|同意|信任|\ballow\b|\bapprove\b|\bpermit\b|\btrust\b)/i.test(s)) ||
                                 nonNeg.find((s) => /^(allow_session|approve_session|allow_conversation)$/i.test(s)) ||
                                 nonNeg.find((s) => /^(allow_once|approve|allow|approve_once|grant|accept|confirm|yes|ok|continue|允许|同意|确认|继续|批准)$/i.test(s)) ||
-                                nonNeg.find((s) => /允许|同意|确认|继续|allow|approve/i.test(s)) ||
+                                nonNeg.find((s) => /(允许|同意|确认|继续|批准|\ballow\b|\bapprove\b)/i.test(s)) ||
                                 null;
                             } else {
                               chosenVal = 'approve';
@@ -4344,7 +4344,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         if (!/授权|允许|始终允许|批准|请求访问|权限|确认继续|approve|authorize|permission/i.test(txt)) continue;
         const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter((b) => isVisibleEl(b, 20, 16) && !b.disabled);
         const allowRe = /^(允许|始终允许|本次允许|批准|确认授权|同意|继续|确认|allow|allow once|always allow|approve|authorize|confirm|continue)$/i;
-        const denyRe = /^(拒绝|取消|不同意|deny|reject|cancel|decline)$/i;
+        const denyRe = /^(拒绝|取消|不同意|不允许|不批准|禁止|deny|reject|cancel|decline|block|refuse)$/i;
         const opts = [];
         for (const b of btns) {
           const label = ((b.innerText || b.getAttribute('aria-label') || '') + '').trim();
@@ -5228,6 +5228,9 @@ pub(super) fn build_webview_interaction_js(
       return r.width >= 16 && r.height >= 12;
     };
     if (kind === 'webview_input') {
+      if (String(decision || '').trim().toLowerCase() !== 'submit') {
+        return JSON.stringify({ ok: false, reason: 'cancelled' });
+      }
       const secretRe = /密码|口令|sudo|password|passphrase|验证码|otp|2fa|pin|token|密匙|密钥/i;
       const inputs = Array.from(document.querySelectorAll('input')).filter((inp) => {
         if (inp.disabled || inp.readOnly || !isVisibleEl(inp)) return false;
@@ -5263,9 +5266,10 @@ pub(super) fn build_webview_interaction_js(
       return JSON.stringify({ ok: true });
     }
     const wantLabel = decision.startsWith('click:') ? decision.slice(6).trim() : decision;
-    const isDeny = /deny|reject|cancel|拒绝|取消/i.test(wantLabel);
     const allowRe = /^(允许|始终允许|本次允许|批准|确认授权|同意|继续|确认|allow|allow once|always allow|approve|authorize|confirm|continue)$/i;
-    const denyRe = /^(拒绝|取消|不同意|deny|reject|cancel|decline)$/i;
+    const denyRe = /^(拒绝|取消|不同意|不允许|不批准|禁止|deny|reject|cancel|decline|block|refuse)$/i;
+    const isDeny = /deny|reject|cancel|decline|block|refuse|forbid|disallow|disapprove|disagree|abort|never|don't\s+allow|do\s+not\s+allow|not[_ -]?allow|allow[_ -]?not|^no$|拒绝|取消|不同意|不允许|不批准|不予|禁止/i.test(wantLabel);
+    const isAllow = !isDeny && allowRe.test(wantLabel);
     const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i], [class*="consent" i]');
     const candidates = [];
     for (const box of containers) {
@@ -5275,7 +5279,11 @@ pub(super) fn build_webview_interaction_js(
       }
     }
     const exact = candidates.find((b) => ((b.innerText || b.getAttribute('aria-label') || '') + '').trim() === wantLabel);
-    const fallback = candidates.find((b) => (isDeny ? denyRe : allowRe).test(((b.innerText || b.getAttribute('aria-label') || '') + '').trim()));
+    const fallback = isDeny
+      ? candidates.find((b) => denyRe.test(((b.innerText || b.getAttribute('aria-label') || '') + '').trim()))
+      : isAllow
+        ? candidates.find((b) => allowRe.test(((b.innerText || b.getAttribute('aria-label') || '') + '').trim()))
+        : null;
     const btn = exact || fallback;
     if (!btn) return JSON.stringify({ ok: false, reason: 'button_not_found' });
     btn.click();
