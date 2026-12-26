@@ -4374,10 +4374,12 @@ impl SessionManager {
                 {
                   m.pending_approval = None;
                   m.status = GroupReplyStatus::Streaming;
-                  m.stage_label = Some(if decision.to_ascii_lowercase().contains("deny") {
+                  m.stage_label = Some(if is_negative_approval_decision(&decision) {
                     "远程已拒绝，继续处理…".to_string()
-                  } else {
+                  } else if is_positive_approval_decision(&decision) {
                     "远程已授权，继续执行…".to_string()
+                  } else {
+                    "已提交远程审批，继续处理…".to_string()
                   });
                   changed = true;
                 }

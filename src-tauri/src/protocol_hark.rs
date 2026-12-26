@@ -545,31 +545,7 @@ fn extract_hark_pending_approval_inner(
             if let Some(choices) = req_obj.get("choices").and_then(|v| v.as_array()) {
               for ch in choices {
                 if let Some(s) = ch.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                  let low = s.to_ascii_lowercase();
-                  let destructive = low.contains("deny")
-                    || low.contains("reject")
-                    || low.contains("decline")
-                    || low.contains("block")
-                    || low.contains("cancel")
-                    || low.contains("refuse")
-                    || low.contains("forbid")
-                    || low.contains("disallow")
-                    || low.contains("disapprove")
-                    || low.contains("disagree")
-                    || low.contains("don't allow")
-                    || low.contains("do not allow")
-                    || low.contains("not_allow")
-                    || low.contains("allow_not")
-                    || low.contains("abort")
-                    || low.contains("never")
-                    || low == "no"
-                    || s.contains("拒绝")
-                    || s.contains("不同意")
-                    || s.contains("不允许")
-                    || s.contains("不批准")
-                    || s.contains("不予")
-                    || s.contains("禁止")
-                    || s.contains("取消");
+                  let destructive = crate::session_manager::is_negative_approval_decision(s);
                   options.push(DirectApprovalOption {
                     label: s.to_string(),
                     decision: s.to_string(),

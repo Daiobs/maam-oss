@@ -813,19 +813,56 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     .any(|t| contains_ascii_word_phrase(&lower, t))
 }
 
-pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
+pub(crate) fn is_negative_approval_decision(raw: &str) -> bool {
   let clean = raw.trim();
   if clean.is_empty() {
     return false;
   }
   if clean.starts_with('{') {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
-      if val.get("approved").and_then(|v| v.as_bool()) == Some(false) {
-        return true;
+      if let Some(approved) = val.get("approved").and_then(|v| v.as_bool()) {
+        return !approved;
       }
     }
   }
   let low = clean.to_ascii_lowercase();
+  let norm: String = low
+    .chars()
+    .map(|c| match c {
+      '_' | '-' => ' ',
+      '\u{2019}' => '\'',
+      _ => c,
+    })
+    .collect::<String>()
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+  let tokens: Vec<&str> = norm
+    .split_whitespace()
+    .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
+    .filter(|t| !t.is_empty())
+    .collect();
+  let has_negated_positive_verb = tokens.iter().enumerate().any(|(i, tok)| {
+    let is_neg_tok = matches!(
+      *tok,
+      "not" | "don't" | "dont" | "cannot" | "can't" | "cant" | "won't" | "wont"
+    );
+    if !is_neg_tok {
+      return false;
+    }
+    let mut j = i + 1;
+    while j < tokens.len()
+      && matches!(tokens[j], "always" | "ever" | "forever" | "permanently" | "really")
+    {
+      j += 1;
+    }
+    tokens.get(j).is_some_and(|next| {
+      next.starts_with("allow")
+        || next.starts_with("approv")
+        || next.starts_with("permit")
+        || next.starts_with("trust")
+    })
+  });
   low.contains("deny")
     || low.contains("reject")
     || low.contains("cancel")
@@ -836,13 +873,15 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
     || low.contains("disallow")
     || low.contains("disapprove")
     || low.contains("disagree")
-    || low.contains("don't allow")
-    || low.contains("do not allow")
-    || low.contains("not_allow")
-    || low.contains("allow_not")
+    || low.contains("notallow")
+    || low.contains("notapprove")
     || low.contains("abort")
     || low.contains("never")
-    || low == "no"
+    || norm == "no"
+    || has_negated_positive_verb
+    || contains_ascii_word_phrase(&norm, "allow not")
+    || contains_ascii_word_phrase(&norm, "approve not")
+    || contains_ascii_word_phrase(&norm, "permit not")
     || clean.contains("拒绝")
     || clean.contains("取消")
     || clean.contains("不同意")
@@ -850,6 +889,113 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
     || clean.contains("不批准")
     || clean.contains("不予")
     || clean.contains("禁止")
+    || clean.contains("不要")
+    || clean.contains("不可")
+    || clean.contains("否决")
+    || clean.contains("不再允许")
+    || clean.contains("不再批准")
+    || clean.contains("不再同意")
+    || clean.contains("不信任")
+    || clean.contains("不确认")
+    || clean.contains("不继续")
+    || clean.contains("不提交")
+    || clean.contains("不授权")
+    || clean.contains("未允许")
+    || clean.contains("未经允许")
+    || clean.contains("未批准")
+    || clean.contains("别允许")
+    || clean.contains("勿允许")
+}
+
+pub(crate) fn is_positive_approval_decision(raw: &str) -> bool {
+  let clean = raw.trim();
+  if clean.is_empty() || is_negative_approval_decision(clean) {
+    return false;
+  }
+  if clean.starts_with('{') {
+    return serde_json::from_str::<serde_json::Value>(clean)
+      .ok()
+      .and_then(|val| val.get("approved").and_then(|v| v.as_bool()))
+      == Some(true);
+  }
+  let stripped = if clean
+    .get(..6)
+    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("click:"))
+  {
+    clean[6..].trim()
+  } else {
+    clean
+  };
+  if stripped.is_empty() || is_negative_approval_decision(stripped) {
+    return false;
+  }
+  let low = stripped.to_ascii_lowercase();
+  let norm: String = low
+    .chars()
+    .map(|c| match c {
+      '_' | '-' => ' ',
+      '\u{2019}' => '\'',
+      _ => c,
+    })
+    .collect::<String>()
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+  if matches!(
+    norm.as_str(),
+    "allow"
+      | "allow once"
+      | "allow always"
+      | "allow always scoped"
+      | "always allow"
+      | "allow session"
+      | "allow conversation"
+      | "allow forever"
+      | "allow permanent"
+      | "allow this time"
+      | "approve"
+      | "approve once"
+      | "approve always"
+      | "always approve"
+      | "approve session"
+      | "authorize"
+      | "authorize once"
+      | "authorize always"
+      | "always authorize"
+      | "permit"
+      | "permit always"
+      | "grant"
+      | "accept"
+      | "confirm"
+      | "continue"
+      | "continue more"
+      | "submit"
+      | "yes"
+      | "ok"
+  ) {
+    return true;
+  }
+  let has_neg_word = norm
+    .split_whitespace()
+    .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\''))
+    .any(|w| matches!(w, "not" | "no" | "never" | "none" | "nothing"));
+  if !has_neg_word
+    && (norm.starts_with("allow ")
+      || norm.starts_with("approve ")
+      || norm.starts_with("authorize ")
+      || norm.starts_with("always allow")
+      || norm.starts_with("always approve")
+      || norm.starts_with("always authorize"))
+  {
+    return true;
+  }
+  stripped.contains("允许")
+    || stripped.contains("同意")
+    || stripped.contains("批准")
+    || stripped.contains("授权")
+    || stripped.contains("确认")
+    || stripped.contains("继续")
+    || stripped.contains("提交")
 }
 
 pub(crate) fn pick_protocol_auto_approve_decision(

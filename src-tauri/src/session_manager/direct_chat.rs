@@ -4551,8 +4551,10 @@ impl SessionManager {
                 msg_mut.error = None;
                 msg_mut.stage_label = Some(if is_negative_approval_decision(&clean_decision) {
                   "已拒绝，继续处理…".to_string()
-                } else {
+                } else if is_positive_approval_decision(&clean_decision) {
                   "已授权，继续执行…".to_string()
+                } else {
+                  "已提交审批决策，继续处理…".to_string()
                 });
               } else {
                 msg_mut.status = GroupReplyStatus::Error;
@@ -4654,10 +4656,12 @@ impl SessionManager {
       let msg_mut = &mut locked.store.cue_direct_chats[pos].messages[msg_idx];
       msg_mut.status = GroupReplyStatus::Streaming;
       msg_mut.error = None;
-      msg_mut.stage_label = Some(if clean_decision.to_ascii_lowercase().contains("deny") {
+      msg_mut.stage_label = Some(if is_negative_approval_decision(&clean_decision) {
         "已拒绝，等待回复…".to_string()
-      } else {
+      } else if is_positive_approval_decision(&clean_decision) {
         "已授权，继续执行…".to_string()
+      } else {
+        "已提交审批决策，等待回复…".to_string()
       });
       locked.persist()?;
       let snap = Self::snapshot_from_locked(&locked);
@@ -4804,7 +4808,7 @@ impl SessionManager {
                 approval.message_revision,
                 approval.allow_always_scope.as_deref(),
                 Some(prog_tx.clone()),
-                !is_negative_approval_decision(&clean_decision),
+                is_positive_approval_decision(&clean_decision),
               )
               .await
           } else {
@@ -4816,7 +4820,7 @@ impl SessionManager {
             &cookie_header,
             bound_thread_url.as_deref(),
             &mgr.auto_approve,
-            !is_negative_approval_decision(&clean_decision),
+            is_positive_approval_decision(&clean_decision),
             initial_outcome,
             Some(prog_tx),
           )
@@ -5272,7 +5276,7 @@ impl SessionManager {
           approval.message_revision,
           approval.allow_always_scope.as_deref(),
           Some(prog_tx.clone()),
-          !is_negative_approval_decision(&clean_decision),
+          is_positive_approval_decision(&clean_decision),
         ))
         .await
       } else {
@@ -5285,7 +5289,7 @@ impl SessionManager {
         &cookie_header,
         bound_thread_url.as_deref(),
         &mgr.auto_approve,
-        !is_negative_approval_decision(&clean_decision),
+        is_positive_approval_decision(&clean_decision),
         initial_outcome,
         Some(prog_tx),
       ))
@@ -5334,7 +5338,7 @@ impl SessionManager {
             return;
           }
           if member_key.provider_id.is_muse()
-            && !is_negative_approval_decision(&clean_decision)
+            && is_positive_approval_decision(&clean_decision)
             && crate::desktop_tools::parse_desktop_action_blocks(&final_text).is_empty()
           {
       let muse_sid = if muse_session_mode == "main" {

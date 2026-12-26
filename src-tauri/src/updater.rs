@@ -17,7 +17,7 @@ const FORK_ALLOWED_DOWNLOAD_PREFIX: &str =
   "https://github.com/daiobs/maam-oss/releases/download/";
 const UPSTREAM_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const FALLBACK_FORK_VERSION: &str = "0.9.15-oss.4";
+const FALLBACK_FORK_VERSION: &str = "0.9.15-oss.5";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",

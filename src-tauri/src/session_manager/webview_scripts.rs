@@ -1620,7 +1620,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                             let chosenVal = null;
                             if (Array.isArray(req.choices) && req.choices.length > 0) {
                               const validChoices = req.choices.filter((c) => typeof c === 'string' && c.trim());
-                              const isNeg = (s) => /deny|reject|decline|block|cancel|refuse|forbid|disallow|disapprove|disagree|abort|never|don't\s+allow|do\s+not\s+allow|not[_ -]?allow|allow[_ -]?not|^no$|拒绝|不同意|不允许|不批准|不予|禁止|取消/i.test(s);
+                              const isNeg = (s) => /deny|reject|decline|block|cancel|refuse|forbid|disallow|disapprove|disagree|notallow|notapprove|abort|never|(?:^|[^a-z0-9])(?:not|don['’]?t|do[\s_-]+not|cannot|can['’]?t|won['’]?t)(?:[\s_-]+(?:always|ever|forever|permanently))?[\s_-]+(?:allow|approv|permit|trust)|(?:allow|approve|permit)[\s_-]+not(?![a-z0-9])|^no$|拒绝|不同意|不允许|不批准|不予|禁止|不要|不可|否决|不再允许|不再批准|不再同意|不信任|不确认|不继续|不提交|不授权|未允许|未经允许|未批准|别允许|勿允许|取消/i.test(s);
                               const nonNeg = validChoices.map((c) => c.trim()).filter((s) => !isNeg(s));
                               chosenVal =
                                 nonNeg.find((s) => /^(allow_always|always_allow|approve_always|always_approve|allow_forever|allow_permanent)$/i.test(s)) ||
@@ -5268,7 +5268,7 @@ pub(super) fn build_webview_interaction_js(
     const wantLabel = decision.startsWith('click:') ? decision.slice(6).trim() : decision;
     const allowRe = /^(允许|始终允许|本次允许|批准|确认授权|同意|继续|确认|allow|allow once|always allow|approve|authorize|confirm|continue)$/i;
     const denyRe = /^(拒绝|取消|不同意|不允许|不批准|禁止|deny|reject|cancel|decline|block|refuse)$/i;
-    const isDeny = /deny|reject|cancel|decline|block|refuse|forbid|disallow|disapprove|disagree|abort|never|don't\s+allow|do\s+not\s+allow|not[_ -]?allow|allow[_ -]?not|^no$|拒绝|取消|不同意|不允许|不批准|不予|禁止/i.test(wantLabel);
+    const isDeny = /deny|reject|cancel|decline|block|refuse|forbid|disallow|disapprove|disagree|notallow|notapprove|abort|never|(?:^|[^a-z0-9])(?:not|don['’]?t|do[\s_-]+not|cannot|can['’]?t|won['’]?t)(?:[\s_-]+(?:always|ever|forever|permanently))?[\s_-]+(?:allow|approv|permit|trust)|(?:allow|approve|permit)[\s_-]+not(?![a-z0-9])|^no$|拒绝|取消|不同意|不允许|不批准|不予|禁止|不要|不可|否决|不再允许|不再批准|不再同意|不信任|不确认|不继续|不提交|不授权|未允许|未经允许|未批准|别允许|勿允许/i.test(wantLabel);
     const isAllow = !isDeny && allowRe.test(wantLabel);
     const containers = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="authorize" i], [class*="consent" i]');
     const candidates = [];
