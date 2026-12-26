@@ -1834,13 +1834,16 @@ async fn find_existing_isolated_session_task(
       .collect()
   };
   for rec in candidates {
-    if let Some(ref st_arc) = rec.isolated_state {
+    let should_dedup = if let Some(ref st_arc) = rec.isolated_state {
       let st = st_arc.lock().await;
       // Deduplicate if the turn is still in-flight, already submitted, or in needs_verify uncertainty.
       // Only allow fresh retry when we proved it failed BEFORE leaving the client (submitted == Some(false)).
-      if !st.done || st.submitted == Some(true) || st.needs_verify {
-        return Some(rec);
-      }
+      !st.done || st.submitted == Some(true) || st.needs_verify
+    } else {
+      false
+    };
+    if should_dedup {
+      return Some(rec);
     }
   }
   None
