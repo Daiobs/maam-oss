@@ -95,6 +95,7 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
+mod mcp_headless_bridge;
 mod notes_desktop_tools;
 mod webview_lifecycle;
 
@@ -1122,13 +1123,6 @@ pub struct DirectSendOptions {
   pub new_session: bool,
   pub raw_prompt: bool,
   pub disable_auto_switch: bool,
-}
-
-pub(crate) struct MuseProtocolContext {
-  pub account: AccountRecord,
-  pub proxy_url: Option<Url>,
-  pub cookie_header: String,
-  pub default_auto_approve: bool,
 }
 
 pub struct SessionManager {
@@ -3374,125 +3368,6 @@ impl SessionManager {
     let mut locked = self.inner.lock().await;
     locked.self_hosted_sync_status = self.self_hosted_rt.status();
     Self::snapshot_from_locked(&locked)
-  }
-
-  pub async fn get_accounts_and_pools_for_mcp(
-    &self,
-  ) -> (
-    Vec<AccountRecord>,
-    Vec<crate::providers::ProviderInfo>,
-    Vec<ProxyPool>,
-    Vec<ExternalAgentRecord>,
-  ) {
-    let locked = self.inner.lock().await;
-    (
-      locked.store.accounts.clone(),
-      all_provider_infos(),
-      locked.store.proxy_pools.clone(),
-      locked.store.external_agents.clone(),
-    )
-  }
-
-  pub async fn get_direct_chat_message_ids_for_mcp(
-    &self,
-    provider_id: &str,
-    account_uuid: &str,
-  ) -> HashSet<String> {
-    let locked = self.inner.lock().await;
-    locked
-      .store
-      .cue_direct_chats
-      .iter()
-      .find(|c| {
-        c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == provider_id
-          && c.account_uuid == account_uuid
-      })
-      .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
-      .unwrap_or_default()
-  }
-
-  pub async fn get_direct_message_for_mcp(
-    &self,
-    provider_id: &str,
-    account_uuid: &str,
-    assistant_msg_id: &str,
-  ) -> Option<GroupChatMessage> {
-    let locked = self.inner.lock().await;
-    let chat = locked.store.cue_direct_chats.iter().find(|c| {
-      c.provider_id.as_ref().map(|p| p.as_str()).unwrap_or("cue") == provider_id
-        && c.account_uuid == account_uuid
-    })?;
-    chat
-      .messages
-      .iter()
-      .find(|m| m.id == assistant_msg_id)
-      .or_else(|| {
-        chat
-          .archived_topics
-          .iter()
-          .find_map(|t| t.messages.iter().find(|m| m.id == assistant_msg_id))
-      })
-      .cloned()
-  }
-
-  pub async fn get_group_replies_for_mcp(
-    &self,
-    group_id: &str,
-    user_msg_id: &str,
-  ) -> Option<(String, Vec<GroupChatMessage>)> {
-    let locked = self.inner.lock().await;
-    let g = locked.store.group_chats.iter().find(|g| g.id == group_id)?;
-    let replies = g
-      .messages
-      .iter()
-      .filter(|m| {
-        m.role != "user"
-          && (m.reply_to_id.as_deref() == Some(user_msg_id)
-            || m
-              .task
-              .as_ref()
-              .is_some_and(|t| t.user_msg_id == user_msg_id))
-      })
-      .cloned()
-      .collect();
-    Some((g.name.clone(), replies))
-  }
-
-  pub(crate) async fn resolve_muse_protocol_context_for_mcp(
-    &self,
-    app: &AppHandle,
-    account_uuid: &str,
-  ) -> Result<MuseProtocolContext, String> {
-    let clean_uuid = account_uuid.trim();
-    if clean_uuid.is_empty() {
-      return Err("缺少目标账号 UUID".to_string());
-    }
-    let (account, proxy_url, default_auto_approve) = {
-      let locked = self.inner.lock().await;
-      let acc = locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id.is_muse() && a.uuid == clean_uuid)
-        .ok_or_else(|| format!("未找到 UUID 为「{clean_uuid}」的 Muse 账号"))?
-        .clone();
-      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
-      (acc, proxy_url, self.auto_approve.load(Ordering::SeqCst))
-    };
-    let key = AccountKey {
-      provider_id: account.provider_id.clone(),
-      uuid: account.uuid.clone(),
-    };
-    let cookie_header = self
-      .read_protocol_cookie_header_for_key(app, &key)
-      .await
-      .unwrap_or_default();
-    Ok(MuseProtocolContext {
-      account,
-      proxy_url,
-      cookie_header,
-      default_auto_approve,
-    })
   }
 
   pub(crate) async fn emit_current_snapshot(&self, app: &AppHandle) {

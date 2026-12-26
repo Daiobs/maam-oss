@@ -4160,7 +4160,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 OSS · 临时维护版")
+          .tooltip("叠号 OSS")
           .show_menu_on_left_click(false)
           .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

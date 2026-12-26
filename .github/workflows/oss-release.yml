@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Optional release tag when running workflow_dispatch (default v<version>-oss.1)
+        description: Optional release tag when running workflow_dispatch (default v<version>-oss.4)
         type: string
         default: ""
         required: false
@@ -52,7 +52,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             tag="${{ inputs.release_tag }}"
           else
-            tag="v${cfg_version}-oss.1"
+            tag="v${cfg_version}-oss.4"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -102,7 +102,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             tag="${{ inputs.release_tag }}"
           else
-            tag="v${cfg_version}-oss.1"
+            tag="v${cfg_version}-oss.4"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -224,7 +224,7 @@ jobs:
           elif [ -n "${{ inputs.release_tag }}" ]; then
             tag="${{ inputs.release_tag }}"
           else
-            tag="v${cfg_version}-oss.1"
+            tag="v${cfg_version}-oss.4"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -233,40 +233,35 @@ jobs:
           win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
-          ## 叠号 OSS 临时维护构建 (__TAG__)
+          ## 叠号 OSS 独立长期演进构建 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的干净开源桌面构建（不启用 `.pro-overlay`），已同步上游 `v__CFG_VERSION__` 全部能力（含 Muse 审核匹配与防误重载修复、遥测默认关闭与按日轮换匿名 salt、同步防已登录账号重载、同 IP 告警开关与分档、订阅列表滚位保持与附件类型嗅探、账号分组、批量删除及 Muse 视频冷却自动切号）。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），聚焦 **「按需同步上游底层协议 + 业务中立的高并发 Headless MCP 网关层」**。
 
-          ### 本版新增与核心补丁
-          1. **数据目录与安装路径 100% 隔离**：独立标识 `com.daiobs.maam-oss`（Windows 默认安装目录 `DiehaoOSS`，独立数据目录 `%APPDATA%\com.daiobs.maam-oss`），绝不读取或修改官方版数据。
-          2. **修复上游 Issue #129 & 重启后延迟 Cookie 读取**：`webview_lifecycle.rs` 清理 `.deferred-sync-cookies.json` 前校验 `view_instance_id > 0`，并补齐 Windows 多域名协议对延迟 Cookie 的冷启动读取，导入 `.maam` 后无需切网页模式即可直接跑 MCP / 轻聊 / 群聊。
-          3. **批量导入灰号（`AuthState::Unknown`）自动恢复**：
-             - 定时保活与顶栏手动刷新（`trigger_silent_sync`）及冷启动并发刷新均放宽轻量账号探活条件为 `auth_state != LoggedOut`，不再永久忽略待检测灰号。
-             - `.maam` 批量导入后后台探活若首次 15s 超时或仍为 `Unknown`，延迟 2 秒自动重试 1 次，降低集中导入时的偶发代理抖动残留。
-          4. **修复导入 `.maam` 漏勾代理池坑**：加载 `.maam` 文件且用户未手动取消时，若包内含代理池则默认合并导入。
-          5. **白名单自动更新（仅指向 `Daiobs/maam-oss`）+ 上游只读提醒**：
-             - 内置「检查更新」指向 `Daiobs/maam-oss`（提供 `latest.json` 与强制 SHA-256 校验，Rust 底层硬白名单校验 `https://github.com/Daiobs/maam-oss/releases/download/...`），不会下载官方覆盖包或启用官方热更新。
-             - 同步保留上游 `ldjx7/multi-agent-account-manager` 最新版本与 [Issue #129](https://github.com/ldjx7/multi-agent-account-manager/issues/129) 只读状态提醒。
-          6. **多号（50–100+）与 MCP 运行态可配置参数及 P0/P1 优化**（均可在「设置」中随时调整，向下兼容旧版配置与 `.maam`）：
-             - 媒体缓存容量上限（默认 `4096 MB`，可调 `512–32768 MB`）与文件数上限（默认 `2000`，可调 `400–10000`）；后台协议探活并发数（默认 `12`，可调 `1–32`）与冷启动并发刷新开关。
-             - **修复上游 Bug**：修复本地 MCP `resolve_target_account` 将剩余额度百分比升序反排的问题（现严格优先剩余额度最高且未视频冷却的账号）；修复 Muse 视频冷却标记/清除后发错前端事件名导致 UI 不实时刷新的问题。
-             - **本地 MCP 高并发与隔离增强**：
-               - `new_session: true` 现已接通 Muse 底层 Hatch `origin="fresh"` 真正独立远端会话；
-               - `diehao_ask_account` / `diehao_start_task` 默认启用 `raw_prompt: true`（跳过笔记/桌面控制/画布系统提示词前缀与后置动作执行，避免污染提示词或误触发宿主机动作），且显式指定账号时默认 `disable_auto_switch: true`（避免静默切号造成账本错位），发生切号时在 `diehao_get_task` 如实回传 `actual_account_uuid` 与 `switched_from_account_uuid`；
-               - `diehao_get_task` / `diehao_get_tasks` / `diehao_cancel_task` 走定向 O(1) 只读查询，新增结构化 `error_kind`（含识别 Muse `status=done` 下的 `video_quota_exhausted`）与媒体原子落盘非空校验。
-          7. **静态代理池弹性调度与故障自愈（粘性保活 + 池内最小负载自动接管）**：
-             - 新增纯内存池级故障协调器 `proxy_failover.rs`：保留 `proxyPoolNodeId` 作为粘性首选节点（不改 `.maam` 与数据库结构、对单节点网关与 `dynamic_rotating` 动态池零介入）；
-             - 内置 **1.5s 并发波次防抖 + 连续失败波次阈值（默认 3，可配 2–10）+ 冷却时长（默认 10 分钟，可配 1–60）**，单次抖动与 WebView 并行建连绝不误切 IP；持续故障时按池内实时「首选 + 接管」最小负载自动分散接管，防止多号扎堆制造 `N号同IP`；全池不可用时触发安全保底仍拦截 `502` 绝不直连；
-             - WebView、Rust 协议 HTTP 与 Muse/Cue WebSocket 共享同一账号级回环桥并在切换时自动驱逐 `reqwest` 空闲池，实现三通道零重载原子一致；设置页支持开关（关闭即 100% 回归上游严格单节点拦截）、阈值/冷却/回切策略配置与一键重置冷却，UI 侧栏与 MCP（`diehao_list_accounts` / `diehao_list_proxy_pools`）提供严格脱敏运行态展示。
-          8. **Muse 保活探活可靠性修复（消除晚高峰偶发假红标与并发拉包风暴）**：
-             - `protocol_muse.rs:auth_check()` 复用 `post_muse_json_with_retry()`（遇 `EOF` / 连接重置 / 超时 / HTTP `429/502/503/504` 自动驱逐旧 Keep-Alive 连接池并新建干净连接退避重试 2 次，输出真实底层错误原因），同时将后台保活单次外部超时由 `15s` 放宽至 `25s` 以确保重试窗口完整；
-             - 为 `discover_muse_sub_action_id()` 增加全局单飞锁 + 5 分钟冷却，避免多号并发保活时重复下载 `250 KB` 首页与 Next.js JS 包挤爆代理带宽；
-             - `direct_chat.rs` 轻量协议对话与 MCP 回复成功（`Done` 且含内容）时自动清除该账号残留的 `proxy:` 代理异常红标。
-          9. **本地 MCP Headless 隔离会话通道与断流精确原单回查（多轮连续对话 + 防重交恢复）**：
-             - 新增 `diehao_create_session`、`diehao_get_session_turn`、`diehao_resolve_session_approval`，并在 `diehao_ask_account` / `diehao_start_task` 扩展可选 `session_id`、`request_node_id`、`auto_approve`；
-             - 传入 `session_id` 或 `request_node_id` 时走独立 Headless Muse 会话通道（原生持久化会话连续性、零桌面窗口污染、禁止静默建聊或换号，失效/跨号前检直接 Fail-Closed 报 `session_not_found`，进程内按 `(account_uuid, session_id, request_node_id)` 自动防重）；
-             - `diehao_get_session_turn` 无状态跨重启只读核查远端会话历史，严格精确匹配 `request_node_id`（绝不兜底同会话其他轮次回复）；
-             - 全面透出 `pending_approval` 结构化审批信息，补齐高置信度 `content_refused` 分类及 CSV/文档 MIME 映射。
+          ### 本版新增与核心升级（__TAG__）
+          1. **长期 Rebase 友好模块解耦 & 清理临时分支残留**：
+             - 默认主分支正式切换为 `oss-main`，CI 发版流水线独立迁移至 `.github/workflows/oss-release.yml`（消除与上游 `release.yml` 合并冲突）；
+             - 拆出 `src-tauri/src/mcp_bridge/headless.rs`、`src-tauri/src/protocol_muse/headless.rs` 与 `src-tauri/src/session_manager/mcp_headless_bridge.rs` 独立子模块，显著缩小对上游核心文件的入侵面；
+             - 清理更新弹窗、托盘提示与巡检脚本中的早期过渡按钮、多余 API 轮询与旧版文案，保留只读上游 `Releases` 版本参考。
+          2. **Headless MCP 200MB 流式分片附件直传（P0-1）**：
+             - Headless Muse 通道传入 `attachment_paths` 不再将整文件读入内存并做 base64 膨胀，直接传递 `local_path` 支持单文件最大 `200 MB`；
+             - `upload_muse_local_file` 底层 256 KB 分片读取与编码迁至 `tokio::task::spawn_blocking`，杜绝阻塞异步工作线程与大文件峰值内存飙升。
+          3. **跳过外链 `.html`/`.htm` 网页 180s 盲下（P0-2）**：
+             - 联网检索引用等外部网页链接不再触发 `fetch_muse_http_bytes` 180s×2 阻塞拉取，保留 `url`、`name` 与 `mime_type="text/html"` 零延迟直接返回，第一方 Muse 产物与 PDF/CSV/图片下载保持不变。
+          4. **同账号多隔离会话真并发 + 投递前 Noise WS 断线自动重连（P0-3）**：
+             - Headless 隔离会话锁由账号级细化为 `(account_uuid, session_id)` 会话级 `Weak<Mutex>`（自动回收，零内存泄漏），同一账号下多条不同 `session_id` 可真正并发执行；
+             - 投递前（`/chat/subscribe` 与附件上传阶段）遇连接瞬断自动驱逐凭证缓存并重连一次，且绝不跨越 `/chat/stream` 导致双提交。
+          5. **任务淘汰保护、事件驱动唤醒与热路径减锁（P1-1 / P1-2）**：
+             - `store_mcp_task` 淘汰时优先淘汰已完成任务，保护未完成（`!done`）长任务不被高频短任务提前挤掉；
+             - `IsolatedSessionTaskState` 引入 `tokio::sync::Notify` 立即唤醒，替代同步等待 250ms 忙轮询；
+             - `snapshot_session_task` 释放异步锁后再执行磁盘 `metadata` 校验；`cache_studio_media_items_for_mcp` 目录清理改为 30s 防抖 + `spawn_blocking` 后台执行；显式 `account_uuid` 调用改用 O(1) 单账号定向查找。
+          6. **回环 HTTP/1.1 Keep-Alive + 零密钥结构化 MCP 审计日志（P2-1）**：
+             - 本地 `:19732` MCP 服务支持 HTTP/1.1 长连接复用（30s 空闲超时，单连接最多 64 请求，兼容 `Connection: close`）；
+             - 每次 `tools/call` 写入脱敏 `diagnostics.log` 结构化审计条目（仅含 `tool`、`ms`、`ok`、`err_kind` 与 8 位 ID 前缀，零 Prompt/Cookie/Token 泄露）。
+
+          ### 既有核心能力基线
+          - 独立标识 `com.daiobs.maam-oss` 与 100% 数据目录隔离、延迟 Cookie 冷启动修复与批量导入灰号自动补探、`.maam` 导入默认合并代理池、`Daiobs/maam-oss` 白名单 SHA-256 自动更新；
+          - 静态代理池粘性保活与池内最小负载自动故障接管（`proxy_failover.rs`）、Muse 保活探活退避重试与并发拉包防风暴；
+          - 完整 Headless 隔离会话工具族（`diehao_create_session`、`diehao_get_session_turn`、`diehao_resolve_session_approval`、`diehao_ask_account`/`diehao_start_task` 支持 `session_id`/`request_node_id`/`auto_approve`、跨重启精确原单回查与进程内防重）。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

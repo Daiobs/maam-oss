@@ -462,7 +462,7 @@ impl Drop for HotUpdateLockGuard {
 pub async fn apply_frontend_hot_update(
   _app: &AppHandle,
 ) -> Result<crate::updater::InstallUpdateOutcome, String> {
-  Err("当前为临时维护 Fork（叠号 OSS），已禁用官方前端增量热更新，防止覆盖本地补丁。".to_string())
+  Err("当前为独立演进开源构建（叠号 OSS），已禁用官方前端增量热更新，请通过 Daiobs/maam-oss Release 更新。".to_string())
 }
 
 pub fn rollback_frontend_hot_update(app: &AppHandle) -> Result<(), String> {

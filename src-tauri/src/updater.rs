@@ -17,9 +17,7 @@ const FORK_ALLOWED_DOWNLOAD_PREFIX: &str =
   "https://github.com/daiobs/maam-oss/releases/download/";
 const UPSTREAM_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const UPSTREAM_ISSUE_129_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/issues/129";
-const FALLBACK_FORK_VERSION: &str = "0.9.15-oss.3";
+const FALLBACK_FORK_VERSION: &str = "0.9.15-oss.4";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
@@ -518,30 +516,14 @@ async fn fetch_server_min_version_policy(
   Some((min_ver, enforce_at, notice))
 }
 
-#[derive(Debug, Deserialize)]
-struct GithubIssueStatus {
-  state: String,
-  #[serde(default)]
-  comments: usize,
-  #[serde(default)]
-  state_reason: Option<String>,
-}
-
 async fn fetch_upstream_reminder_banner(app: &AppHandle, user_agent: &str) -> String {
-  let (upstream_rel_res, issue_res) = tokio::join!(
-    fetch_text_with_status(
-      app,
-      UPSTREAM_LATEST_API_URL,
-      user_agent,
-      Some("application/vnd.github+json"),
-    ),
-    fetch_text_with_status(
-      app,
-      UPSTREAM_ISSUE_129_API_URL,
-      user_agent,
-      Some("application/vnd.github+json"),
-    )
-  );
+  let upstream_rel_res = fetch_text_with_status(
+    app,
+    UPSTREAM_LATEST_API_URL,
+    user_agent,
+    Some("application/vnd.github+json"),
+  )
+  .await;
 
   let upstream_version = match upstream_rel_res {
     Ok((200..=299, body)) => serde_json::from_str::<GithubRelease>(&body)
@@ -551,43 +533,16 @@ async fn fetch_upstream_reminder_banner(app: &AppHandle, user_agent: &str) -> St
     _ => None,
   };
 
-  let issue_status = match issue_res {
-    Ok((200..=299, body)) => serde_json::from_str::<GithubIssueStatus>(&body).ok(),
-    _ => None,
-  };
-
   let up_ver_label = upstream_version
     .as_deref()
     .map(|v| format!("v{v}"))
     .unwrap_or_else(|| "暂未获取".to_string());
 
-  match issue_status {
-    Some(st) if st.state.eq_ignore_ascii_case("closed") => {
-      let reason = st.state_reason.as_deref().unwrap_or("completed");
-      format!(
-        "【叠号 OSS · Daiobs/maam-oss 白名单更新 + 上游迁回提醒】\n\
-         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
-         • 上游 ldjx7 最新正式版：{up_ver_label} ｜ Issue #129 已关闭（{reason}，评论 {} 条），建议确认修复后迁回官方稳定版。",
-        st.comments
-      )
-    }
-    Some(st) => {
-      format!(
-        "【叠号 OSS · Daiobs/maam-oss 白名单更新】\n\
-         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
-         • 上游只读检查：ldjx7 最新正式版 {up_ver_label} ｜ Issue #129 状态 {}（评论 {} 条，尚未修复）。",
-        st.state.to_ascii_uppercase(),
-        st.comments
-      )
-    }
-    None => {
-      format!(
-        "【叠号 OSS · Daiobs/maam-oss 白名单更新】\n\
-         • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
-         • 上游只读检查：ldjx7 最新正式版 {up_ver_label} ｜ Issue #129 状态暂未获取（可点击下方按钮直达查看）。"
-      )
-    }
-  }
+  format!(
+    "【叠号 OSS · Daiobs/maam-oss 独立长期演进版】\n\
+     • 一键更新仅信任 Daiobs/maam-oss Release（强制 SHA-256 校验）；已禁用官方自动覆盖与热更新。\n\
+     • 上游只读检查：ldjx7/multi-agent-account-manager 最新正式版 {up_ver_label}（供按需同步底层协议参考）。"
+  )
 }
 
 async fn enrich_update_result(
@@ -595,10 +550,10 @@ async fn enrich_update_result(
   user_agent: &str,
   mut res: UpdateCheckResult,
 ) -> UpdateCheckResult {
-  // Temporary OSS fork (Daiobs/maam-oss):
+  // Long-term OSS fork (Daiobs/maam-oss):
   // 1) Allow one-click auto-update ONLY for whitelisted Daiobs/maam-oss Release assets with valid SHA-256.
   // 2) Keep min-version lockouts and official frontend hot-updates hard-disabled.
-  // 3) Prepend read-only upstream ldjx7 release & Issue #129 status reminder.
+  // 3) Prepend read-only upstream ldjx7 latest release version reminder.
   let valid_sha = extract_sha256_digest(res.sha256.as_deref());
   let valid_url = res
     .download_url

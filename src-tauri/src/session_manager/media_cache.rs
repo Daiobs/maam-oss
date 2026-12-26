@@ -509,7 +509,7 @@ impl SessionManager {
     crate::protocol_client::is_provider_first_party_media_url(provider_id, target_url)
   }
 
-  fn write_media_bytes_atomic(cache_dir: &Path, cache_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+  pub(super) fn write_media_bytes_atomic(cache_dir: &Path, cache_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let part_path = cache_dir.join(format!(".part-{}.tmp", Uuid::new_v4().simple()));
     if let Err(err) = std::fs::write(&part_path, bytes) {
       let _ = std::fs::remove_file(&part_path);
@@ -818,84 +818,6 @@ impl SessionManager {
       }
 
       out.push(item);
-    }
-    if wrote_file {
-      Self::prune_media_cache_dir(&cache_dir);
-    }
-    out
-  }
-
-  pub(crate) async fn cache_studio_media_items_for_mcp(
-    &self,
-    items: Vec<crate::protocol_muse::MuseStudioMediaItem>,
-  ) -> Vec<GroupMediaAttachment> {
-    if items.is_empty() {
-      return Vec::new();
-    }
-    let app_data_dir = {
-      let locked = self.inner.lock().await;
-      locked.app_data_dir.clone()
-    };
-    let cache_dir = app_data_dir.join("media_cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let mut out = Vec::with_capacity(items.len().min(12));
-    let mut wrote_file = false;
-    for item in items.into_iter().take(12) {
-      let url_or_path = item
-        .remote_url
-        .as_deref()
-        .or(item.remote_path.as_deref())
-        .unwrap_or("");
-      let mut mime = item.mime_type.clone();
-      let name = item.name.clone();
-      let mut local_path: Option<String> = None;
-      let mut size_bytes: Option<u64> = None;
-      let mut text_preview: Option<String> = None;
-      if let Some(bytes) = item.bytes.filter(|b| !b.is_empty()) {
-        if mime
-          .as_deref()
-          .map(str::trim)
-          .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("application/octet-stream"))
-        {
-          if let Some(ref n) = name {
-            let guessed = Self::mime_from_cache_filename(n);
-            if guessed != "application/octet-stream" {
-              mime = Some(guessed.split(';').next().unwrap_or(guessed).trim().to_string());
-            }
-          }
-        }
-        let ext = Self::safe_media_cache_ext(mime.as_deref(), name.as_deref(), url_or_path);
-        let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-        let cache_path = cache_dir.join(&cache_name);
-        if Self::write_media_bytes_atomic(&cache_dir, &cache_path, &bytes).is_ok() {
-          wrote_file = true;
-          size_bytes = Some(bytes.len() as u64);
-          text_preview = Self::extract_utf8_text_preview(
-            &bytes,
-            mime.as_deref(),
-            name.as_deref(),
-            url_or_path,
-          );
-          local_path = Some(cache_name);
-        }
-      }
-      let refined_kind =
-        crate::protocol_client::classify_media_kind(url_or_path, mime.as_deref(), name.as_deref());
-      let kind = if item.kind == "file" || refined_kind != "file" {
-        refined_kind.to_string()
-      } else {
-        item.kind
-      };
-      out.push(GroupMediaAttachment {
-        kind,
-        url: item.remote_url.unwrap_or_default(),
-        mime_type: mime,
-        name,
-        local_path,
-        text_preview,
-        size_bytes,
-        sync_blob_sha256: None,
-      });
     }
     if wrote_file {
       Self::prune_media_cache_dir(&cache_dir);
