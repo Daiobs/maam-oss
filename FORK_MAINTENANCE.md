@@ -32,6 +32,7 @@
      - 本地 MCP 支持配置异步任务缓存上限（`maxTasks` 默认 `500`，范围 `100–5000`）与独立新会话模式（`defaultNewSession` 默认关闭，同时在 `diehao_ask_account` / `diehao_start_task` 支持按次传 `new_session: boolean` 并接通 Muse 远端 `origin="fresh"` 独立会话）；默认启用 `raw_prompt: true`（跳过全局提示词注入与后置动作副作用）与显式指派账号不静默换号（`disable_auto_switch`），`diehao_get_task` / `diehao_get_tasks` 透传 `actual_account_uuid`、`switched_from_account_uuid` 与结构化 `error_kind`，媒体缓存落盘全面原子化。
      - 静态代理池故障自愈（`src-tauri/src/proxy_failover.rs`）：平时严格粘性走账号首选节点（`proxyPoolNodeId`），具备 1.5s 并发波次防抖与可配置连续失败阈值/冷却时长/回切策略（`poolAutoFailoverEnabled` / `poolFailoverThreshold` / `poolFailoverCooldownMins` / `poolFailoverRecoveryMode`），单节点持续故障时在同池内按实时最小负载分散自动接管（WebView / 协议 HTTP / WebSocket 三通道同步生效、全池故障仍 `502` 不直连），UI 与 MCP 均仅暴露严格脱敏运行态且支持一键重置冷却。
      - Muse 保活探活可靠性修复（`protocol_muse.rs`、`direct_chat.rs`、`mod.rs`、`webview_lifecycle.rs`）：`auth_check()` 复用 `post_muse_json_with_retry()`（遇 `EOF`/重置/超时/502-504 自动驱逐旧连接池并退避重试 2 次 + 透出真实错误原因）、`discover_muse_sub_action_id()` 增加全局单飞锁与 5 分钟冷却杜绝并发拉包风暴、轻量对话/MCP 成功回包自动清除残留 `proxy:` 红标。
+     - 本地 MCP Headless 隔离会话通道（`protocol_muse.rs`、`mcp_bridge.rs`、`session_manager/{mod,media_cache}.rs`）：新增 `diehao_create_session`、`diehao_get_session_turn`、`diehao_resolve_session_approval` 并扩展 `diehao_ask_account` / `diehao_start_task` 支持 `session_id` / `request_node_id` / `auto_approve`；支持零桌面窗口污染的原生 Muse 多轮续接、失效/跨号 Fail-Closed `session_not_found`、跨重启无状态精确 `request_node_id` 回查（绝不兜底 `latest_turn`）、同单号进程内防重，以及 `pending_approval`、`content_refused` 与 CSV/文档 MIME 透出。
 
 ---
 

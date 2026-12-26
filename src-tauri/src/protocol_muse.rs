@@ -3495,6 +3495,17 @@ fn infer_mime_from_ext(name_or_path: &str) -> Option<&'static str> {
     "ogg" => Some("audio/ogg"),
     "m4a" => Some("audio/mp4"),
     "pdf" => Some("application/pdf"),
+    "csv" => Some("text/csv"),
+    "txt" => Some("text/plain"),
+    "md" | "markdown" => Some("text/markdown"),
+    "json" => Some("application/json"),
+    "xml" => Some("application/xml"),
+    "yaml" | "yml" => Some("text/yaml"),
+    "html" | "htm" => Some("text/html"),
+    "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    "zip" => Some("application/zip"),
     _ => None,
   }
 }
@@ -4318,7 +4329,27 @@ fn collect_plain_daemon_media_paths(text: &str) -> Vec<MuseMediaCandidate> {
       .map(|(_, e)| e.to_ascii_lowercase());
     if !matches!(
       ext.as_deref(),
-      Some("mp4" | "mov" | "webm" | "m4v" | "png" | "jpg" | "jpeg" | "webp" | "gif")
+      Some(
+        "mp4"
+          | "mov"
+          | "webm"
+          | "m4v"
+          | "png"
+          | "jpg"
+          | "jpeg"
+          | "webp"
+          | "gif"
+          | "pdf"
+          | "csv"
+          | "xlsx"
+          | "docx"
+          | "pptx"
+          | "zip"
+          | "mp3"
+          | "wav"
+          | "ogg"
+          | "m4a"
+      )
     ) {
       continue;
     }
@@ -4680,10 +4711,10 @@ fn muse_history_entries_sorted<'a>(hist_val: &'a Value) -> Vec<&'a Value> {
   entries
 }
 
-fn muse_history_turn_window<'a>(
+fn muse_history_turn_window_with_meta<'a>(
   hist_val: &'a Value,
   node: &str,
-) -> Option<(&'a Value, Vec<&'a Value>)> {
+) -> Option<(&'a Value, Vec<&'a Value>, bool)> {
   let entries = muse_history_entries_sorted(hist_val);
   if entries.is_empty() {
     return None;
@@ -4698,7 +4729,15 @@ fn muse_history_turn_window<'a>(
     .iter()
     .position(|e| history_entry_role(e) == "user")
     .unwrap_or(entries.len() - (idx + 1));
-  Some((user, entries[idx + 1..idx + 1 + end_rel].to_vec()))
+  let is_latest_turn = idx + 1 + end_rel == entries.len();
+  Some((user, entries[idx + 1..idx + 1 + end_rel].to_vec(), is_latest_turn))
+}
+
+fn muse_history_turn_window<'a>(
+  hist_val: &'a Value,
+  node: &str,
+) -> Option<(&'a Value, Vec<&'a Value>)> {
+  muse_history_turn_window_with_meta(hist_val, node).map(|(user, window, _)| (user, window))
 }
 
 fn muse_history_turn<'a>(
@@ -8774,7 +8813,7 @@ fn attach_muse_thread_url(
   }
 }
 
-fn is_muse_session_not_found_error(msg: &str) -> bool {
+pub(crate) fn is_muse_session_not_found_error(msg: &str) -> bool {
   let lower = msg.to_ascii_lowercase();
   lower.contains("http 404")
     || lower.contains("status 404")
@@ -9902,8 +9941,43 @@ pub(crate) enum MuseStudioOutcome {
     request_node_id: String,
     reason: String,
   },
+  SessionNotFound(String),
   NeedsAuth(String),
   FailedBeforeSubmit(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MuseStrictTurnStatus {
+  InProgress,
+  WaitingApproval,
+  Done,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MuseStrictTurnOutcome {
+  Found {
+    status: MuseStrictTurnStatus,
+    session_id: String,
+    request_node_id: String,
+    text: String,
+    media: Vec<MuseStudioMediaItem>,
+    pending_approval: Option<DirectApprovalRequest>,
+    history_event_count: usize,
+    history_truncated: bool,
+  },
+  NotFound {
+    session_id: String,
+    request_node_id: String,
+    history_event_count: usize,
+    history_truncated: bool,
+  },
+  SessionNotFound {
+    session_id: String,
+    request_node_id: String,
+    reason: String,
+  },
+  NeedsAuth(String),
+  TransportError(String),
 }
 
 fn format_isolated_session_start_body() -> String {
@@ -10306,6 +10380,58 @@ fn collect_studio_latest_turn_candidates_and_text(
   collect_studio_candidates_and_text_from_entries(entries)
 }
 
+fn muse_session_list_contains(list_val: &Value, target_sid: &str) -> Option<bool> {
+  let clean_target = target_sid.trim();
+  if clean_target.is_empty() {
+    return Some(false);
+  }
+  let root = unwrap_muse_api_result(list_val).ok()?;
+  let rows = root
+    .get("sessions")
+    .or_else(|| root.get("data").and_then(|d| d.get("sessions")))
+    .and_then(|v| v.as_array())
+    .or_else(|| root.as_array())?;
+  let found_active = rows.iter().any(|row| {
+    let is_deleted = row.get("deleted").and_then(|v| v.as_bool()) == Some(true);
+    !is_deleted
+      && extract_muse_session_id(row).is_some_and(|sid| sid.trim() == clean_target)
+  });
+  if found_active {
+    return Some(true);
+  }
+  let has_more = root
+    .get("has_more")
+    .or_else(|| root.get("hasMore"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+    || root
+      .get("next_cursor")
+      .or_else(|| root.get("nextCursor"))
+      .and_then(|v| v.as_str())
+      .is_some_and(|s| !s.trim().is_empty());
+  if has_more {
+    None
+  } else {
+    Some(false)
+  }
+}
+
+async fn verify_muse_session_exists_in_list(
+  conn: &mut MuseNoiseConn,
+  session_id: &str,
+) -> Result<Option<bool>, String> {
+  let (st, list_val) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/api/session/list", &[], Duration::from_secs(10))
+    .await?;
+  if st == 401 || st == 403 {
+    return Err("auth_expired".to_string());
+  }
+  if !(200..300).contains(&st) {
+    return Ok(None);
+  }
+  Ok(muse_session_list_contains(&list_val, session_id))
+}
+
 #[allow(dead_code)]
 pub(crate) async fn send_studio_muse_request<F, Fut>(
   params: MuseStudioSendParams,
@@ -10342,7 +10468,65 @@ where
     .map(str::trim)
     .filter(|s| !s.is_empty())
   {
-    Some(existing) => existing.to_string(),
+    Some(existing) => {
+      // Fail-closed pre-check: ensure the explicit session exists on this account's VM
+      // before subscribing or streaming, so deleted/foreign sessions never silently create or cross-bind.
+      let probe_path = muse_history_path_with_limit(Some(existing), 1);
+      match conn
+        .unary_json(SERVICE_DAEMON, "GET", &probe_path, &[], Duration::from_secs(8))
+        .await
+      {
+        Ok((st, _)) if st == 401 || st == 403 => {
+          return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
+        }
+        Ok((st, val)) if st == 404 => {
+          let detail = format_muse_fs_error_detail(&val);
+          return MuseStudioOutcome::SessionNotFound(if detail.is_empty() {
+            format!("指定 Muse 会话不存在或不属于当前账号 (session_id={existing}, HTTP 404)")
+          } else {
+            format!("指定 Muse 会话不存在或不属于当前账号 (HTTP 404): {detail}")
+          });
+        }
+        Ok((st, val)) if !(200..300).contains(&st) => {
+          let detail = format_muse_fs_error_detail(&val);
+          let msg = if detail.is_empty() {
+            format!("校验 Muse 会话失败 (HTTP {st})")
+          } else {
+            format!("校验 Muse 会话失败 (HTTP {st}): {detail}")
+          };
+          if is_muse_session_not_found_error(&msg) {
+            return MuseStudioOutcome::SessionNotFound(msg);
+          }
+          return MuseStudioOutcome::FailedBeforeSubmit(msg);
+        }
+        Ok((_, val)) => {
+          if let Err(detail) = unwrap_muse_api_result(&val) {
+            if is_muse_session_not_found_error(&detail) {
+              return MuseStudioOutcome::SessionNotFound(format!(
+                "指定 Muse 会话不存在或已失效: {detail}"
+              ));
+            }
+          }
+          if muse_history_entries_sorted(&val).is_empty() {
+            match verify_muse_session_exists_in_list(&mut conn, existing).await {
+              Ok(Some(false)) => {
+                return MuseStudioOutcome::SessionNotFound(format!(
+                  "指定 Muse 会话不存在、已删除或不属于当前账号 (session_id={existing})"
+                ));
+              }
+              Err(e) if e == "auth_expired" => {
+                return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
+              }
+              _ => {}
+            }
+          }
+        }
+        Err(e) => {
+          return MuseStudioOutcome::FailedBeforeSubmit(format!("校验 Muse 会话失败: {e}"));
+        }
+      }
+      existing.to_string()
+    }
     None => match start_isolated_muse_session_on_conn(&mut conn, &params.session_title).await {
       Ok(created) => created,
       Err(err) => return MuseStudioOutcome::FailedBeforeSubmit(err),
@@ -10357,6 +10541,9 @@ where
     return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 发送失败: {e}"));
   }
   if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
+    if is_muse_session_not_found_error(&e) {
+      return MuseStudioOutcome::SessionNotFound(format!("指定 Muse 会话不存在或已失效: {e}"));
+    }
     return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.subscribe 连接中断: {e}"));
   }
 
@@ -10404,15 +10591,27 @@ where
   let mut startup_retries = 0usize;
   let (outcome, cands) = loop {
     let stream_sid = conn.alloc_stream_id();
-    if let Err(e) = conn
-      .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
+    match conn
+      .send_request_with_id_checked(
+        stream_sid,
+        SERVICE_DAEMON,
+        "POST",
+        "/chat/stream",
+        chat_body.as_bytes(),
+      )
       .await
     {
-      return MuseStudioOutcome::NeedsVerify {
-        session_id: sid,
-        request_node_id,
-        reason: format!("Muse chat.stream 写入中断（需核实是否已提交）: {e}"),
-      };
+      Ok(()) => {}
+      Err((false, e)) => {
+        return MuseStudioOutcome::FailedBeforeSubmit(format!("Muse chat.stream 发送失败: {e}"));
+      }
+      Err((true, e)) => {
+        return MuseStudioOutcome::NeedsVerify {
+          session_id: sid,
+          request_node_id,
+          reason: format!("Muse chat.stream 写入中断（需核实是否已提交）: {e}"),
+        };
+      }
     }
 
     let (res, cands) = stream_muse_reply_core(
@@ -10472,11 +10671,19 @@ where
       approval,
     },
     ProtocolOutcome::NeedsAuth(m) => MuseStudioOutcome::NeedsAuth(m),
-    ProtocolOutcome::FallbackWebView(reason) => MuseStudioOutcome::NeedsVerify {
-      session_id: sid,
-      request_node_id,
-      reason,
-    },
+    ProtocolOutcome::FallbackWebView(reason) => {
+      if is_muse_session_not_found_error(&reason) {
+        MuseStudioOutcome::SessionNotFound(reason)
+      } else if is_muse_chat_stream_explicit_http_rejection(&reason) {
+        MuseStudioOutcome::FailedBeforeSubmit(reason)
+      } else {
+        MuseStudioOutcome::NeedsVerify {
+          session_id: sid,
+          request_node_id,
+          reason,
+        }
+      }
+    }
   }
 }
 
@@ -10544,6 +10751,9 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     };
   }
   if let Err(e) = conn.await_subscribe_ack(Duration::from_secs(2)).await {
+    if is_muse_session_not_found_error(&e) {
+      return MuseStudioOutcome::SessionNotFound(format!("指定 Muse 会话不存在或已失效: {e}"));
+    }
     return MuseStudioOutcome::NeedsVerify {
       session_id: clean_sid.to_string(),
       request_node_id: request_node_id.to_string(),
@@ -10644,6 +10854,237 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
       request_node_id: request_node_id.to_string(),
       reason,
     },
+  }
+}
+
+struct StrictTurnAnalysis {
+  found: bool,
+  is_latest_turn: bool,
+  still_in_progress: bool,
+  text: String,
+  cands: Vec<MuseMediaCandidate>,
+  history_event_count: usize,
+  history_truncated: bool,
+}
+
+fn analyze_strict_muse_history_turn(
+  hist_val: &Value,
+  request_node_id: &str,
+  history_limit: usize,
+) -> StrictTurnAnalysis {
+  let all_entries = muse_history_entries_sorted(hist_val);
+  let history_event_count = all_entries.len();
+  let history_truncated = history_event_count >= history_limit;
+  let clean_nid = request_node_id.trim();
+  let Some((_, turn_entries, is_latest_turn)) =
+    muse_history_turn_window_with_meta(hist_val, clean_nid)
+  else {
+    return StrictTurnAnalysis {
+      found: false,
+      is_latest_turn: false,
+      still_in_progress: false,
+      text: String::new(),
+      cands: Vec::new(),
+      history_event_count,
+      history_truncated,
+    };
+  };
+  let last_asst_in_progress = is_latest_turn
+    && turn_entries
+      .iter()
+      .rev()
+      .find(|ev| {
+        let payload = ev.get("payload").unwrap_or(ev);
+        history_entry_role(ev) == "assistant" && !is_muse_subagent_event(ev, payload)
+      })
+      .is_some_and(|ev| {
+        let payload = ev.get("payload").unwrap_or(ev);
+        let status_low = payload
+          .get("status")
+          .or_else(|| ev.get("status"))
+          .and_then(|v| v.as_str())
+          .map(|s| s.trim().to_ascii_lowercase())
+          .unwrap_or_default();
+        matches!(
+          status_low.as_str(),
+          "streaming" | "pending" | "in_progress" | "running" | "generating"
+        ) || muse_message_done_has_pending_work(payload)
+      });
+  let (raw_text, cands) = collect_studio_candidates_and_text_from_entries(turn_entries);
+  let text = strip_muse_sandbox_markdown_placeholders(&raw_text);
+  let still_in_progress =
+    is_latest_turn && (last_asst_in_progress || (text.trim().is_empty() && cands.is_empty()));
+  StrictTurnAnalysis {
+    found: true,
+    is_latest_turn,
+    still_in_progress,
+    text,
+    cands,
+    history_event_count,
+    history_truncated,
+  }
+}
+
+pub(crate) async fn inspect_isolated_muse_session_turn(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: &str,
+  request_node_id: &str,
+  history_limit: usize,
+  max_media_bytes: usize,
+) -> MuseStrictTurnOutcome {
+  if cookie_header.trim().is_empty() {
+    return MuseStrictTurnOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let clean_sid = session_id.trim();
+  let clean_nid = request_node_id.trim();
+  if clean_sid.is_empty() || clean_nid.is_empty() {
+    return MuseStrictTurnOutcome::TransportError(
+      "缺少 session_id 或 request_node_id，无法核对远端回合".to_string(),
+    );
+  }
+  let clamped_limit = history_limit.clamp(10, 200);
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return MuseStrictTurnOutcome::TransportError(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return MuseStrictTurnOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return MuseStrictTurnOutcome::TransportError(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+
+  let hist_path = muse_history_path_with_limit(Some(clean_sid), clamped_limit);
+  let hist_val = match conn
+    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+    .await
+  {
+    Ok((st, _)) if st == 401 || st == 403 => {
+      return MuseStrictTurnOutcome::NeedsAuth("Muse 登录已过期".to_string());
+    }
+    Ok((st, val)) if st == 404 => {
+      let detail = format_muse_fs_error_detail(&val);
+      return MuseStrictTurnOutcome::SessionNotFound {
+        session_id: clean_sid.to_string(),
+        request_node_id: clean_nid.to_string(),
+        reason: if detail.is_empty() {
+          format!("指定 Muse 会话不存在或不属于当前账号 (session_id={clean_sid}, HTTP 404)")
+        } else {
+          format!("指定 Muse 会话不存在或不属于当前账号 (HTTP 404): {detail}")
+        },
+      };
+    }
+    Ok((st, val)) if (200..300).contains(&st) => {
+      if let Err(detail) = unwrap_muse_api_result(&val) {
+        if is_muse_session_not_found_error(&detail) {
+          return MuseStrictTurnOutcome::SessionNotFound {
+            session_id: clean_sid.to_string(),
+            request_node_id: clean_nid.to_string(),
+            reason: format!("指定 Muse 会话不存在或已失效: {detail}"),
+          };
+        }
+      }
+      val
+    }
+    Ok((st, val)) => {
+      let detail = format_muse_fs_error_detail(&val);
+      let msg = format!("查询 Muse 会话历史返回 HTTP {st}: {detail}");
+      if is_muse_session_not_found_error(&msg) {
+        return MuseStrictTurnOutcome::SessionNotFound {
+          session_id: clean_sid.to_string(),
+          request_node_id: clean_nid.to_string(),
+          reason: msg,
+        };
+      }
+      return MuseStrictTurnOutcome::TransportError(msg);
+    }
+    Err(e) => {
+      return MuseStrictTurnOutcome::TransportError(format!("查询 Muse 会话历史失败: {e}"));
+    }
+  };
+
+  // Strict node lookup: NEVER fall back to latest_turn when request_node_id is absent.
+  let analysis = analyze_strict_muse_history_turn(&hist_val, clean_nid, clamped_limit);
+  if !analysis.found {
+    if analysis.history_event_count == 0 {
+      match verify_muse_session_exists_in_list(&mut conn, clean_sid).await {
+        Ok(Some(false)) => {
+          return MuseStrictTurnOutcome::SessionNotFound {
+            session_id: clean_sid.to_string(),
+            request_node_id: clean_nid.to_string(),
+            reason: format!(
+              "指定 Muse 会话不存在、已删除或不属于当前账号 (session_id={clean_sid})"
+            ),
+          };
+        }
+        Err(e) if e == "auth_expired" => {
+          return MuseStrictTurnOutcome::NeedsAuth("Muse 登录已过期".to_string());
+        }
+        _ => {}
+      }
+    }
+    return MuseStrictTurnOutcome::NotFound {
+      session_id: clean_sid.to_string(),
+      request_node_id: clean_nid.to_string(),
+      history_event_count: analysis.history_event_count,
+      history_truncated: analysis.history_truncated,
+    };
+  }
+
+  if analysis.is_latest_turn {
+    if let Some(approval) =
+      fetch_matching_pending_approval_strict(&mut conn, &HashSet::new(), Some(clean_sid)).await
+    {
+      return MuseStrictTurnOutcome::Found {
+        status: MuseStrictTurnStatus::WaitingApproval,
+        session_id: clean_sid.to_string(),
+        request_node_id: clean_nid.to_string(),
+        text: analysis.text,
+        media: Vec::new(),
+        pending_approval: Some(approval),
+        history_event_count: analysis.history_event_count,
+        history_truncated: analysis.history_truncated,
+      };
+    }
+  }
+
+  if analysis.still_in_progress {
+    return MuseStrictTurnOutcome::Found {
+      status: MuseStrictTurnStatus::InProgress,
+      session_id: clean_sid.to_string(),
+      request_node_id: clean_nid.to_string(),
+      text: analysis.text,
+      media: Vec::new(),
+      pending_approval: None,
+      history_event_count: analysis.history_event_count,
+      history_truncated: analysis.history_truncated,
+    };
+  }
+
+  let media = if analysis.cands.is_empty() {
+    Vec::new()
+  } else {
+    collect_studio_media_items(
+      &mut conn,
+      proxy_url,
+      cookie_header,
+      &analysis.cands,
+      true,
+      max_media_bytes,
+    )
+    .await
+  };
+
+  MuseStrictTurnOutcome::Found {
+    status: MuseStrictTurnStatus::Done,
+    session_id: clean_sid.to_string(),
+    request_node_id: clean_nid.to_string(),
+    text: analysis.text,
+    media,
+    pending_approval: None,
+    history_event_count: analysis.history_event_count,
+    history_truncated: analysis.history_truncated,
   }
 }
 
@@ -12475,5 +12916,72 @@ mod tests {
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
     assert!(body.contains("\"ok\":true"));
+  }
+
+  #[test]
+  fn strict_history_turn_never_falls_back_to_latest_turn_and_detects_in_progress() {
+    let hist = serde_json::json!({
+      "chat_events": [
+        { "seq": 1, "event": "message.user", "payload": { "node_id": "turn-1", "content": "first" } },
+        { "seq": 2, "event": "message.assistant", "payload": { "message_id": "a1", "status": "completed", "display_text": "reply-1" } },
+        { "seq": 3, "event": "message.user", "payload": { "node_id": "turn-2", "content": "second" } },
+        { "seq": 4, "event": "message.assistant", "payload": { "message_id": "a2", "status": "streaming", "display_text": "partial-2" } }
+      ]
+    });
+
+    // Missing node_id MUST return found=false and NEVER fall back to turn-2 or turn-1.
+    let missing = analyze_strict_muse_history_turn(&hist, "turn-missing", 60);
+    assert!(!missing.found);
+    assert!(missing.text.is_empty());
+    assert_eq!(missing.history_event_count, 4);
+    assert!(!missing.history_truncated);
+
+    // Earlier turn-1 is completed and not the latest turn.
+    let t1 = analyze_strict_muse_history_turn(&hist, "turn-1", 60);
+    assert!(t1.found);
+    assert!(!t1.is_latest_turn);
+    assert!(!t1.still_in_progress);
+    assert_eq!(t1.text, "reply-1");
+
+    // Latest turn-2 with status=streaming is reported still_in_progress=true.
+    let t2 = analyze_strict_muse_history_turn(&hist, "turn-2", 60);
+    assert!(t2.found);
+    assert!(t2.is_latest_turn);
+    assert!(t2.still_in_progress);
+    assert_eq!(t2.text, "partial-2");
+
+    // Latest turn where user landed with zero assistant output yet is also still_in_progress=true.
+    let landed_only = serde_json::json!({
+      "chat_events": [
+        { "seq": 1, "event": "message.user", "payload": { "node_id": "turn-pending", "content": "go" } }
+      ]
+    });
+    let tp = analyze_strict_muse_history_turn(&landed_only, "turn-pending", 1);
+    assert!(tp.found);
+    assert!(tp.is_latest_turn);
+    assert!(tp.still_in_progress);
+    assert!(tp.history_truncated);
+
+    assert_eq!(infer_mime_from_ext("sample_metrics.csv"), Some("text/csv"));
+    assert_eq!(infer_mime_from_ext("notes.md"), Some("text/markdown"));
+    assert_eq!(infer_mime_from_ext("data.json"), Some("application/json"));
+
+    let sess_list = serde_json::json!({
+      "ok": true,
+      "result": {
+        "sessions": [
+          { "session_id": "sid-alive", "deleted": false },
+          { "session_id": "sid-deleted", "deleted": true }
+        ]
+      }
+    });
+    assert_eq!(muse_session_list_contains(&sess_list, "sid-alive"), Some(true));
+    assert_eq!(muse_session_list_contains(&sess_list, "sid-deleted"), Some(false));
+    assert_eq!(muse_session_list_contains(&sess_list, "sid-foreign"), Some(false));
+    let paginated = serde_json::json!({
+      "ok": true,
+      "result": { "sessions": [{ "session_id": "sid-1" }], "has_more": true }
+    });
+    assert_eq!(muse_session_list_contains(&paginated, "sid-other"), None);
   }
 }

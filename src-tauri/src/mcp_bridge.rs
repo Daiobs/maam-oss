@@ -812,6 +812,21 @@ pub fn desktop_tools_to_mcp_list() -> Vec<Value> {
 }
 
 #[derive(Debug, Clone)]
+struct IsolatedSessionTaskState {
+  session_id: Option<String>,
+  request_node_id: String,
+  status: GroupReplyStatus,
+  done: bool,
+  content: String,
+  media: Vec<crate::storage::GroupMediaAttachment>,
+  pending_approval: Option<crate::storage::DirectApprovalRequest>,
+  error: Option<String>,
+  error_kind_override: Option<&'static str>,
+  submitted: Option<bool>,
+  needs_verify: bool,
+}
+
+#[derive(Debug, Clone)]
 struct LocalMcpTaskRecord {
   task_id: String,
   kind: String,
@@ -821,6 +836,10 @@ struct LocalMcpTaskRecord {
   group_id: String,
   user_msg_id: String,
   assistant_msg_id: String,
+  session_id: Option<String>,
+  request_node_id: Option<String>,
+  isolated_state: Option<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>,
+  cancel_tx: Option<Arc<StdMutex<Option<oneshot::Sender<()>>>>>,
   created_at_ms: u64,
 }
 
@@ -956,7 +975,19 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "new_session": {
             "type": "boolean",
-            "description": "可选，设为 true 时本次调用以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+            "description": "可选，设为 true 时本次调用以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。不可与 session_id 同时为 true。"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "可选，显式指定要续接的远端持久化隔离会话 ID（例如 diehao_create_session 返回值）。传入后走 Headless 隔离会话通道（零桌面窗口污染、不拼本地历史、禁用自动换号），且必须同时指定 account_uuid 或 alias；若会话不存在或跨号不匹配直接返回 error_kind=session_not_found（绝不静默建聊或换号）。"
+          },
+          "request_node_id": {
+            "type": "string",
+            "description": "可选，调用方生成的请求关联/防重幂等键（建议 UUID，不超过 128 字符），透传至远端会话 node_id。配合 session_id（或 new_session=true）使用 Headless 隔离会话通道；断流或重启后可凭 (account_uuid, session_id, request_node_id) 调用 diehao_get_session_turn 只读核查原单结果。省略时隔离通道自动生成 UUID 并在回执中返回。"
+          },
+          "auto_approve": {
+            "type": "boolean",
+            "description": "可选，仅 Headless 隔离会话通道生效：控制遇到远端审批挂起时是否自动放行非破坏性操作；省略时跟随叠号全局自动审批开关；设为 false 可立即以 status=waiting_approval 及 pending_approval 返回交由调用方处理。"
           },
           "raw_prompt": {
             "type": "boolean",
@@ -992,7 +1023,19 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "new_session": {
             "type": "boolean",
-            "description": "可选，设为 true 时本次异步任务以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。"
+            "description": "可选，设为 true 时本次异步任务以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。不可与 session_id 同时为 true。"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "可选，显式指定要续接的远端持久化隔离会话 ID（例如 diehao_create_session 返回值）。传入后走 Headless 隔离会话通道（零桌面窗口污染、不拼本地历史、禁用自动换号），且必须同时指定 account_uuid 或 alias；若会话不存在或跨号不匹配直接返回 error_kind=session_not_found（绝不静默建聊或换号）。"
+          },
+          "request_node_id": {
+            "type": "string",
+            "description": "可选，调用方生成的请求关联/防重幂等键（建议 UUID，不超过 128 字符），透传至远端会话 node_id。配合 session_id（或 new_session=true）使用 Headless 隔离会话通道；断流或重启后可凭 (account_uuid, session_id, request_node_id) 调用 diehao_get_session_turn 只读核查原单结果。省略时隔离通道自动生成 UUID 并在回执中返回。"
+          },
+          "auto_approve": {
+            "type": "boolean",
+            "description": "可选，仅 Headless 隔离会话通道生效：控制遇到远端审批挂起时是否自动放行非破坏性操作；省略时跟随叠号全局自动审批开关；设为 false 可立即以 status=waiting_approval 及 pending_approval 返回交由调用方处理。"
           },
           "raw_prompt": {
             "type": "boolean",
@@ -1034,13 +1077,66 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
     }),
     json!({
       "name": "diehao_cancel_task",
-      "description": "取消正在执行中的单聊或群聊异步任务（通过 diehao_start_task / diehao_ask_account / diehao_send_group 提交的 task_id）。",
+      "description": "取消正在执行中的单聊、隔离会话或群聊异步任务（通过 diehao_start_task / diehao_ask_account / diehao_resolve_session_approval / diehao_send_group 提交的 task_id）。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "task_id": { "type": "string", "description": "要取消的任务 ID。" }
         },
         "required": ["task_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_create_session",
+      "description": "在指定账号（当前支持 muse）上创建一个原生持久化独立会话（Headless，不触碰桌面聊天窗口），返回可长期复用的 session_id，供后续多轮续接与原单回查使用。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID（建议显式指定）。" },
+          "alias": { "type": "string", "description": "可选，按账号别名匹配。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "proxy_pool_id": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池 ID 中优选。" },
+          "proxy_pool_name": { "type": "string", "description": "可选，自动选号时限定仅从指定代理池名称中优选。" },
+          "group_name": { "type": "string", "description": "可选，自动选号时限定仅从指定账号分组中优选。" },
+          "exclude_video_cooldown": { "type": "boolean", "description": "可选，为 true 时自动选号排除视频冷却账号。" },
+          "title": { "type": "string", "description": "可选，远端会话标题。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_get_session_turn",
+      "description": "无状态只读核查指定账号、指定远端会话中某一精确 request_node_id 的落单与执行结果（跨重启、不依赖本地内存任务表、绝不兜底返回同会话其他轮次回复），用于断流/重启后的防重交与安全恢复。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "目标账号 UUID（与 alias 至少必填其一，严禁自动选号）。" },
+          "alias": { "type": "string", "description": "目标账号别名（与 account_uuid 至少必填其一）。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "session_id": { "type": "string", "description": "必填，远端持久化会话 ID。" },
+          "request_node_id": { "type": "string", "description": "必填，要精确核查的请求关联 node_id。" },
+          "history_limit": { "type": "number", "description": "可选，拉取远端会话历史事件条数上限（默认 60，范围 10~200）。" }
+        },
+        "required": ["session_id", "request_node_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_resolve_session_approval",
+      "description": "对 Headless 隔离会话中处于 waiting_approval 状态的远端审批请求提交决策（如 allow_once / allow_always / deny）并继续接收该轮回复（不触碰桌面聊天窗）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "目标账号 UUID（与 alias 至少必填其一）。" },
+          "alias": { "type": "string", "description": "目标账号别名（与 account_uuid 至少必填其一）。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "session_id": { "type": "string", "description": "必填，远端会话 ID。" },
+          "request_node_id": { "type": "string", "description": "必填，原请求关联 node_id。" },
+          "approval_id": { "type": "string", "description": "必填，pending_approval.approval_id。" },
+          "decision": { "type": "string", "description": "必填，审批决策值（如 pending_approval.options[].decision 中的 allow_once / deny）。" },
+          "message_revision": { "type": "number", "description": "可选，透传 pending_approval.message_revision。" },
+          "allow_always_scope": { "type": "string", "description": "可选，透传 pending_approval.allow_always_scope。" },
+          "wait_timeout_secs": { "type": "number", "description": "可选，同步等待恢复完成的超时秒数（默认 90，范围 0~600；0 表示立即异步返回 task_id）。" }
+        },
+        "required": ["session_id", "request_node_id", "approval_id", "decision"]
       }
     }),
     json!({
@@ -1495,6 +1591,111 @@ fn media_items_to_mcp_json(
     .collect()
 }
 
+fn approval_to_mcp_json(ap: &crate::storage::DirectApprovalRequest) -> Value {
+  let opts: Vec<Value> = ap
+    .options
+    .iter()
+    .map(|o| {
+      json!({
+        "label": o.label,
+        "decision": o.decision,
+        "destructive": o.destructive,
+      })
+    })
+    .collect();
+  json!({
+    "provider": ap.provider,
+    "approval_id": ap.approval_id,
+    "conversation_id": ap.conversation_id,
+    "summary": ap.summary,
+    "display_hint": ap.display_hint,
+    "message_revision": ap.message_revision,
+    "allow_always_scope": ap.allow_always_scope,
+    "input_mode": ap.input_mode,
+    "input_placeholder": ap.input_placeholder,
+    "options": opts,
+  })
+}
+
+fn normalize_mcp_request_node_id(raw: Option<&str>) -> Result<Option<String>, String> {
+  let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    return Ok(None);
+  };
+  if trimmed.len() > 128 {
+    return Err("request_node_id 长度不能超过 128 个字符".to_string());
+  }
+  if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    return Err("request_node_id 不能包含控制字符".to_string());
+  }
+  Ok(Some(trimmed.to_string()))
+}
+
+fn is_high_precision_content_refusal(content: &str) -> bool {
+  let trimmed = content.trim();
+  if trimmed.is_empty() || trimmed.chars().count() > 600 {
+    return false;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  [
+    "violates our content policy",
+    "violates content policy",
+    "against our usage policy",
+    "against our safety policy",
+    "against our content policy",
+    "safety guidelines",
+    "cannot fulfill this request",
+    "can't fulfill this request",
+    "cannot assist with this request",
+    "cannot generate this content",
+    "unable to generate this content",
+    "i cannot help with that request",
+    "content moderation",
+    "harmful or illegal",
+    "违反内容政策",
+    "违反安全政策",
+    "违反使用规范",
+    "不符合安全规范",
+    "安全政策限制",
+    "内容安全限制",
+    "涉及违规内容",
+    "无法生成此类内容",
+    "无法协助处理此类请求",
+    "拒绝生成此类内容",
+  ]
+  .iter()
+  .any(|kw| low.contains(kw))
+}
+
+fn validate_isolated_session_args(
+  provider_id: &str,
+  explicit_account: bool,
+  session_id: Option<&str>,
+  request_node_id: Option<&str>,
+  explicit_new_session: Option<bool>,
+  effective_new_session: bool,
+) -> Result<bool, String> {
+  let has_sid = session_id.is_some_and(|s| !s.trim().is_empty());
+  let has_nid = request_node_id.is_some_and(|s| !s.trim().is_empty());
+  if has_sid && explicit_new_session == Some(true) {
+    return Err("session_id 与 new_session=true 不能同时指定".to_string());
+  }
+  if has_sid && !explicit_account {
+    return Err("指定 session_id 时必须同时指定 account_uuid 或 alias，防止跨账号误续".to_string());
+  }
+  if (has_sid || has_nid) && !provider_id.eq_ignore_ascii_case("muse") {
+    return Err(format!(
+      "平台「{provider_id}」暂不支持显式 session_id / request_node_id 隔离会话通道（当前支持 muse）"
+    ));
+  }
+  if has_nid && !has_sid && !effective_new_session {
+    return Err(
+      "传入 request_node_id 时必须同时指定 session_id（续接已有会话）或 new_session=true（创建新隔离会话）"
+        .to_string(),
+    );
+  }
+  Ok(has_sid || has_nid)
+}
+
 fn classify_mcp_error_kind(
   provider_id: &str,
   status: GroupReplyStatus,
@@ -1511,10 +1712,22 @@ fn classify_mcp_error_kind(
   }
   match status {
     GroupReplyStatus::NeedsAuth => return Some("auth_expired"),
+    GroupReplyStatus::Done => {
+      if media.is_empty() && is_high_precision_content_refusal(content) {
+        return Some("content_refused");
+      }
+      return None;
+    }
     GroupReplyStatus::Error => {}
     _ => return None,
   }
-  let err_low = error.unwrap_or("").trim().to_ascii_lowercase();
+  let raw_err = error.unwrap_or("");
+  let err_low = raw_err.trim().to_ascii_lowercase();
+  if err_low.contains("session_not_found")
+    || crate::protocol_muse::is_muse_session_not_found_error(raw_err)
+  {
+    return Some("session_not_found");
+  }
   if err_low.contains("已取消")
     || err_low.contains("已手动停止")
     || err_low.contains("cancelled")
@@ -1601,11 +1814,304 @@ async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_ta
   }
 }
 
+async fn find_existing_isolated_session_task(
+  tasks: &LocalMcpTaskMap,
+  account_uuid: &str,
+  session_id: &str,
+  request_node_id: &str,
+) -> Option<LocalMcpTaskRecord> {
+  let candidates: Vec<LocalMcpTaskRecord> = {
+    let guard = tasks.lock().await;
+    guard
+      .values()
+      .filter(|rec| {
+        rec.kind == "session"
+          && rec.account_uuid == account_uuid
+          && rec.session_id.as_deref() == Some(session_id)
+          && rec.request_node_id.as_deref() == Some(request_node_id)
+      })
+      .cloned()
+      .collect()
+  };
+  for rec in candidates {
+    if let Some(ref st_arc) = rec.isolated_state {
+      let st = st_arc.lock().await;
+      // Deduplicate if the turn is still in-flight, already submitted, or in needs_verify uncertainty.
+      // Only allow fresh retry when we proved it failed BEFORE leaving the client (submitted == Some(false)).
+      if !st.done || st.submitted == Some(true) || st.needs_verify {
+        return Some(rec);
+      }
+    }
+  }
+  None
+}
+
+async fn apply_studio_outcome_to_isolated_state(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  account_uuid: &str,
+  state_arc: &Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  outcome: crate::protocol_muse::MuseStudioOutcome,
+) {
+  match outcome {
+    crate::protocol_muse::MuseStudioOutcome::Completed {
+      session_id,
+      request_node_id,
+      text,
+      media,
+    } => {
+      let cached = mgr.cache_studio_media_items_for_mcp(media).await;
+      if !cached.iter().any(|m| m.kind == "video")
+        && crate::protocol_muse::detect_muse_video_quota_exhausted(&text)
+      {
+        mgr.mark_muse_video_quota_cooldown(app, account_uuid).await;
+      }
+      let mut st = state_arc.lock().await;
+      st.session_id = Some(session_id);
+      st.request_node_id = request_node_id;
+      st.status = GroupReplyStatus::Done;
+      st.done = true;
+      st.content = text;
+      st.media = cached;
+      st.pending_approval = None;
+      st.error = None;
+      st.error_kind_override = None;
+      st.submitted = Some(true);
+      st.needs_verify = false;
+    }
+    crate::protocol_muse::MuseStudioOutcome::NeedsApproval {
+      session_id,
+      request_node_id,
+      approval,
+    } => {
+      let mut st = state_arc.lock().await;
+      st.session_id = Some(session_id);
+      st.request_node_id = request_node_id;
+      st.status = GroupReplyStatus::WaitingApproval;
+      st.done = true;
+      st.pending_approval = Some(approval);
+      st.error = None;
+      st.error_kind_override = None;
+      st.submitted = Some(true);
+      st.needs_verify = false;
+    }
+    crate::protocol_muse::MuseStudioOutcome::SessionNotFound(msg) => {
+      let mut st = state_arc.lock().await;
+      st.status = GroupReplyStatus::Error;
+      st.done = true;
+      st.error = Some(msg);
+      st.error_kind_override = Some("session_not_found");
+      st.submitted = Some(false);
+      st.needs_verify = false;
+    }
+    crate::protocol_muse::MuseStudioOutcome::NeedsAuth(msg) => {
+      let mut st = state_arc.lock().await;
+      st.status = GroupReplyStatus::NeedsAuth;
+      st.done = true;
+      st.error = Some(msg);
+      st.error_kind_override = Some("auth_expired");
+      st.submitted = Some(false);
+      st.needs_verify = false;
+    }
+    crate::protocol_muse::MuseStudioOutcome::FailedBeforeSubmit(msg) => {
+      let mut st = state_arc.lock().await;
+      st.status = GroupReplyStatus::Error;
+      st.done = true;
+      st.error = Some(msg);
+      st.error_kind_override = None;
+      st.submitted = Some(false);
+      st.needs_verify = false;
+    }
+    crate::protocol_muse::MuseStudioOutcome::NeedsVerify {
+      session_id,
+      request_node_id,
+      reason,
+    } => {
+      let mut st = state_arc.lock().await;
+      st.session_id = Some(session_id);
+      st.request_node_id = request_node_id;
+      st.status = GroupReplyStatus::Error;
+      st.done = true;
+      st.error = Some(reason);
+      st.error_kind_override = None;
+      st.submitted = None;
+      st.needs_verify = true;
+    }
+  }
+}
+
+fn spawn_isolated_progress_forwarder(
+  state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  mut prog_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> tauri::async_runtime::JoinHandle<()> {
+  tauri::async_runtime::spawn(async move {
+    let mut last_emit = std::time::Instant::now()
+      .checked_sub(Duration::from_secs(1))
+      .unwrap_or_else(std::time::Instant::now);
+    let mut latest_text: Option<String> = None;
+    while let Some(partial) = prog_rx.recv().await {
+      latest_text = Some(partial);
+      if last_emit.elapsed() >= Duration::from_millis(120) {
+        if let Some(txt) = latest_text.take() {
+          last_emit = std::time::Instant::now();
+          let mut st = state_arc.lock().await;
+          if !st.done {
+            st.status = GroupReplyStatus::Streaming;
+            st.content = txt;
+          }
+        }
+      }
+    }
+    if let Some(txt) = latest_text {
+      let mut st = state_arc.lock().await;
+      if !st.done {
+        st.status = GroupReplyStatus::Streaming;
+        st.content = txt;
+      }
+    }
+  })
+}
+
+fn spawn_isolated_muse_session_task(
+  app: AppHandle,
+  mgr: Arc<SessionManager>,
+  params: crate::protocol_muse::MuseStudioSendParams,
+  state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  mut cancel_rx: oneshot::Receiver<()>,
+) {
+  let account_uuid = params.account_uuid.clone();
+  tauri::async_runtime::spawn(async move {
+    let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let fwd_handle = spawn_isolated_progress_forwarder(Arc::clone(&state_arc), prog_rx);
+    let st_before = Arc::clone(&state_arc);
+    let on_before_send = move |resolved_sid: String, resolved_nid: String| async move {
+      let mut st = st_before.lock().await;
+      st.session_id = Some(resolved_sid);
+      st.request_node_id = resolved_nid;
+      st.submitted = Some(true);
+      Ok(())
+    };
+    let outcome_opt = tokio::select! {
+      _ = &mut cancel_rx => None,
+      res = crate::protocol_muse::send_studio_muse_request(
+        params,
+        Some(prog_tx.clone()),
+        on_before_send,
+      ) => Some(res),
+    };
+    drop(prog_tx);
+    let Some(outcome) = outcome_opt else {
+      fwd_handle.abort();
+      let mut st = state_arc.lock().await;
+      if !st.done {
+        st.status = GroupReplyStatus::Error;
+        st.done = true;
+        st.error = Some("已手动停止".to_string());
+        st.error_kind_override = Some("cancelled");
+      }
+      return;
+    };
+    let _ = fwd_handle.await;
+    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, outcome).await;
+  });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_isolated_muse_approval_resume_task(
+  app: AppHandle,
+  mgr: Arc<SessionManager>,
+  account_uuid: String,
+  proxy_url: Option<url::Url>,
+  cookie_header: String,
+  session_id: String,
+  request_node_id: String,
+  approval_id: String,
+  decision: String,
+  message_revision: Option<i64>,
+  allow_always_scope: Option<String>,
+  state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  mut cancel_rx: oneshot::Receiver<()>,
+) {
+  tauri::async_runtime::spawn(async move {
+    let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let fwd_handle = spawn_isolated_progress_forwarder(Arc::clone(&state_arc), prog_rx);
+    let outcome_opt = tokio::select! {
+      _ = &mut cancel_rx => None,
+      res = crate::protocol_muse::resolve_studio_muse_approval_and_resume(
+        proxy_url.as_ref(),
+        &cookie_header,
+        &session_id,
+        &request_node_id,
+        &approval_id,
+        &decision,
+        message_revision,
+        allow_always_scope.as_deref(),
+        480,
+        true,
+        200 * 1024 * 1024,
+        None,
+        Some(prog_tx.clone()),
+      ) => Some(res),
+    };
+    drop(prog_tx);
+    let Some(outcome) = outcome_opt else {
+      fwd_handle.abort();
+      let mut st = state_arc.lock().await;
+      if !st.done {
+        st.status = GroupReplyStatus::Error;
+        st.done = true;
+        st.error = Some("已手动停止".to_string());
+        st.error_kind_override = Some("cancelled");
+      }
+      return;
+    };
+    let _ = fwd_handle.await;
+    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, outcome).await;
+  });
+}
+
 async fn snapshot_task_result(
   app: &AppHandle,
   mgr: &SessionManager,
   rec: &LocalMcpTaskRecord,
 ) -> Value {
+  if rec.kind == "session" {
+    if let Some(ref st_arc) = rec.isolated_state {
+      let st = st_arc.lock().await;
+      let error_kind = st.error_kind_override.or_else(|| {
+        classify_mcp_error_kind(
+          &rec.provider_id,
+          st.status,
+          st.error.as_deref(),
+          &st.content,
+          &st.media,
+        )
+      });
+      return json!({
+        "task_id": rec.task_id,
+        "kind": "session",
+        "done": st.done,
+        "status": status_to_str(st.status),
+        "session_id": st.session_id.as_deref().or(rec.session_id.as_deref()),
+        "request_node_id": st.request_node_id,
+        "submitted": st.submitted,
+        "needs_verify": st.needs_verify,
+        "account": {
+          "provider_id": rec.provider_id,
+          "account_uuid": rec.account_uuid,
+          "alias": rec.account_alias,
+        },
+        "actual_account_uuid": rec.account_uuid,
+        "actual_account_alias": rec.account_alias,
+        "switched_from_account_uuid": Value::Null,
+        "content": st.content,
+        "media": media_items_to_mcp_json(app, &st.media),
+        "pending_approval": st.pending_approval.as_ref().map(approval_to_mcp_json),
+        "error": st.error,
+        "error_kind": error_kind,
+      });
+    }
+  }
   if rec.kind == "direct" {
     if let Some(m) = mgr
       .get_direct_message_for_mcp(&rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
@@ -1647,6 +2153,7 @@ async fn snapshot_task_result(
         "switched_from_account_uuid": switched_from_uuid,
         "content": m.content,
         "media": media_items_to_mcp_json(app, &m.media),
+        "pending_approval": m.pending_approval.as_ref().map(approval_to_mcp_json),
         "error": m.error,
         "error_kind": error_kind,
       });
@@ -1666,6 +2173,7 @@ async fn snapshot_task_result(
       "switched_from_account_uuid": Value::Null,
       "content": "",
       "media": [],
+      "pending_approval": Value::Null,
       "error": Value::Null,
       "error_kind": Value::Null,
     });
@@ -1848,6 +2356,444 @@ async fn execute_diehao_mcp_tool_with_exclude(
         provider_filter,
       ))
     }
+    "diehao_create_session" => {
+      let (accounts, _providers, proxy_pools, _external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
+      let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+      let alias_arg = args.get("alias").and_then(|v| v.as_str());
+      let pid_arg = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("muse"));
+      let pool_id_arg = args.get("proxy_pool_id").and_then(|v| v.as_str());
+      let pool_name_arg = args.get("proxy_pool_name").and_then(|v| v.as_str());
+      let group_name_arg = args.get("group_name").and_then(|v| v.as_str());
+      let exclude_video_cooldown = args
+        .get("exclude_video_cooldown")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+      let acc = resolve_target_account(
+        &accounts,
+        &proxy_pools,
+        uid_arg,
+        alias_arg,
+        pid_arg,
+        pool_id_arg,
+        pool_name_arg,
+        group_name_arg,
+        exclude_video_cooldown,
+        now_epoch_ms(),
+      )?;
+      if !acc.provider_id.is_muse() {
+        return Err(format!(
+          "平台「{}」暂不支持 diehao_create_session 原生隔离会话（当前支持 muse）",
+          acc.provider_id.as_str()
+        ));
+      }
+      if exclude_key
+        .is_some_and(|ex| ex.provider_id == acc.provider_id && ex.uuid == acc.uuid)
+      {
+        return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
+      }
+      let ctx = mgr
+        .resolve_muse_protocol_context_for_mcp(app, &acc.uuid)
+        .await?;
+      if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+        return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
+      }
+      let sid = crate::protocol_muse::create_isolated_muse_session(
+        ctx.proxy_url.as_ref(),
+        &ctx.cookie_header,
+        title,
+      )
+      .await?;
+      Ok(json!({
+        "ok": true,
+        "session_id": sid,
+        "title": if title.is_empty() { Value::Null } else { Value::String(title.to_string()) },
+        "provider_id": "muse",
+        "account_uuid": ctx.account.uuid,
+        "alias": ctx.account.alias,
+        "account": {
+          "provider_id": "muse",
+          "account_uuid": ctx.account.uuid,
+          "alias": ctx.account.alias,
+        }
+      }))
+    }
+    "diehao_get_session_turn" => {
+      let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+      let alias_arg = args.get("alias").and_then(|v| v.as_str());
+      let pid_arg = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("muse"));
+      let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+        || alias_arg.is_some_and(|s| !s.trim().is_empty());
+      if !explicit_account {
+        return Err("diehao_get_session_turn 必须显式指定 account_uuid 或 alias".to_string());
+      }
+      let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 session_id".to_string())?;
+      let request_node_id = normalize_mcp_request_node_id(
+        args.get("request_node_id").and_then(|v| v.as_str()),
+      )?
+      .ok_or_else(|| "缺少必填参数 request_node_id".to_string())?;
+      let history_limit = args
+        .get("history_limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60)
+        .clamp(10, 200) as usize;
+      let (accounts, _providers, proxy_pools, _external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
+      let acc = resolve_target_account(
+        &accounts,
+        &proxy_pools,
+        uid_arg,
+        alias_arg,
+        pid_arg,
+        None,
+        None,
+        None,
+        false,
+        now_epoch_ms(),
+      )?;
+      if !acc.provider_id.is_muse() {
+        return Err(format!(
+          "平台「{}」暂不支持 diehao_get_session_turn（当前支持 muse）",
+          acc.provider_id.as_str()
+        ));
+      }
+      let ctx = mgr
+        .resolve_muse_protocol_context_for_mcp(app, &acc.uuid)
+        .await?;
+      let account_json = json!({
+        "provider_id": "muse",
+        "account_uuid": ctx.account.uuid,
+        "alias": ctx.account.alias,
+      });
+      if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+        return Ok(json!({
+          "kind": "session_turn",
+          "session_id": session_id,
+          "request_node_id": request_node_id,
+          "account": account_json,
+          "found": false,
+          "submitted": Value::Null,
+          "done": true,
+          "status": "needs_auth",
+          "content": "",
+          "media": [],
+          "pending_approval": Value::Null,
+          "error": "目标 Muse 账号未登录或缺少登录 Cookie",
+          "error_kind": "auth_expired",
+          "history_event_count": 0,
+          "history_truncated": false,
+        }));
+      }
+      let inspect_res = crate::protocol_muse::inspect_isolated_muse_session_turn(
+        ctx.proxy_url.as_ref(),
+        &ctx.cookie_header,
+        session_id,
+        &request_node_id,
+        history_limit,
+        200 * 1024 * 1024,
+      )
+      .await;
+      match inspect_res {
+        crate::protocol_muse::MuseStrictTurnOutcome::Found {
+          status,
+          session_id: sid,
+          request_node_id: nid,
+          text,
+          media,
+          pending_approval,
+          history_event_count,
+          history_truncated,
+        } => {
+          let (status_str, reply_status, done) = match status {
+            crate::protocol_muse::MuseStrictTurnStatus::InProgress => {
+              ("in_progress", GroupReplyStatus::Streaming, false)
+            }
+            crate::protocol_muse::MuseStrictTurnStatus::WaitingApproval => {
+              ("waiting_approval", GroupReplyStatus::WaitingApproval, true)
+            }
+            crate::protocol_muse::MuseStrictTurnStatus::Done => {
+              ("done", GroupReplyStatus::Done, true)
+            }
+          };
+          let cached_media = if done && reply_status == GroupReplyStatus::Done {
+            mgr.cache_studio_media_items_for_mcp(media).await
+          } else {
+            Vec::new()
+          };
+          let error_kind = classify_mcp_error_kind("muse", reply_status, None, &text, &cached_media);
+          Ok(json!({
+            "kind": "session_turn",
+            "session_id": sid,
+            "request_node_id": nid,
+            "account": account_json,
+            "found": true,
+            "submitted": true,
+            "done": done,
+            "status": status_str,
+            "content": text,
+            "media": media_items_to_mcp_json(app, &cached_media),
+            "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
+            "error": Value::Null,
+            "error_kind": error_kind,
+            "history_event_count": history_event_count,
+            "history_truncated": history_truncated,
+          }))
+        }
+        crate::protocol_muse::MuseStrictTurnOutcome::NotFound {
+          session_id: sid,
+          request_node_id: nid,
+          history_event_count,
+          history_truncated,
+        } => Ok(json!({
+          "kind": "session_turn",
+          "session_id": sid,
+          "request_node_id": nid,
+          "account": account_json,
+          "found": false,
+          "submitted": false,
+          "done": true,
+          "status": "not_found",
+          "content": "",
+          "media": [],
+          "pending_approval": Value::Null,
+          "error": Value::Null,
+          "error_kind": "turn_not_found",
+          "history_event_count": history_event_count,
+          "history_truncated": history_truncated,
+        })),
+        crate::protocol_muse::MuseStrictTurnOutcome::SessionNotFound {
+          session_id: sid,
+          request_node_id: nid,
+          reason,
+        } => Ok(json!({
+          "kind": "session_turn",
+          "session_id": sid,
+          "request_node_id": nid,
+          "account": account_json,
+          "found": false,
+          "submitted": false,
+          "done": true,
+          "status": "session_not_found",
+          "content": "",
+          "media": [],
+          "pending_approval": Value::Null,
+          "error": reason,
+          "error_kind": "session_not_found",
+          "history_event_count": 0,
+          "history_truncated": false,
+        })),
+        crate::protocol_muse::MuseStrictTurnOutcome::NeedsAuth(msg) => Ok(json!({
+          "kind": "session_turn",
+          "session_id": session_id,
+          "request_node_id": request_node_id,
+          "account": account_json,
+          "found": false,
+          "submitted": Value::Null,
+          "done": true,
+          "status": "needs_auth",
+          "content": "",
+          "media": [],
+          "pending_approval": Value::Null,
+          "error": msg,
+          "error_kind": "auth_expired",
+          "history_event_count": 0,
+          "history_truncated": false,
+        })),
+        crate::protocol_muse::MuseStrictTurnOutcome::TransportError(msg) => {
+          let error_kind = classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&msg), "", &[]);
+          Ok(json!({
+            "kind": "session_turn",
+            "session_id": session_id,
+            "request_node_id": request_node_id,
+            "account": account_json,
+            "found": false,
+            "submitted": Value::Null,
+            "done": false,
+            "status": "error",
+            "content": "",
+            "media": [],
+            "pending_approval": Value::Null,
+            "error": msg,
+            "error_kind": error_kind,
+            "history_event_count": 0,
+            "history_truncated": false,
+          }))
+        }
+      }
+    }
+    "diehao_resolve_session_approval" => {
+      let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+      let alias_arg = args.get("alias").and_then(|v| v.as_str());
+      let pid_arg = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some("muse"));
+      let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+        || alias_arg.is_some_and(|s| !s.trim().is_empty());
+      if !explicit_account {
+        return Err("diehao_resolve_session_approval 必须显式指定 account_uuid 或 alias".to_string());
+      }
+      let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 session_id".to_string())?
+        .to_string();
+      let request_node_id = normalize_mcp_request_node_id(
+        args.get("request_node_id").and_then(|v| v.as_str()),
+      )?
+      .ok_or_else(|| "缺少必填参数 request_node_id".to_string())?;
+      let approval_id = args
+        .get("approval_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 approval_id".to_string())?
+        .to_string();
+      let decision = args
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 decision".to_string())?
+        .to_string();
+      let message_revision = args.get("message_revision").and_then(|v| v.as_i64());
+      let allow_always_scope = args
+        .get("allow_always_scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let (accounts, _providers, proxy_pools, _external_agents) =
+        mgr.get_accounts_and_pools_for_mcp().await;
+      let acc = resolve_target_account(
+        &accounts,
+        &proxy_pools,
+        uid_arg,
+        alias_arg,
+        pid_arg,
+        None,
+        None,
+        None,
+        false,
+        now_epoch_ms(),
+      )?;
+      if !acc.provider_id.is_muse() {
+        return Err(format!(
+          "平台「{}」暂不支持 diehao_resolve_session_approval（当前支持 muse）",
+          acc.provider_id.as_str()
+        ));
+      }
+      let ctx = mgr
+        .resolve_muse_protocol_context_for_mcp(app, &acc.uuid)
+        .await?;
+      if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+        return Err("目标 Muse 账号未登录或缺少登录 Cookie".to_string());
+      }
+      let max_tasks = {
+        let locked = mgr.inner.lock().await;
+        crate::storage::normalize_local_mcp_max_tasks(locked.store.settings.local_mcp.max_tasks)
+          as usize
+      };
+      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState {
+        session_id: Some(session_id.clone()),
+        request_node_id: request_node_id.clone(),
+        status: GroupReplyStatus::Sending,
+        done: false,
+        content: String::new(),
+        media: Vec::new(),
+        pending_approval: None,
+        error: None,
+        error_kind_override: None,
+        submitted: Some(true),
+        needs_verify: false,
+      }));
+      let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+      let rec = LocalMcpTaskRecord {
+        task_id: task_id.clone(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: ctx.account.uuid.clone(),
+        account_alias: ctx.account.alias.clone(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some(session_id.clone()),
+        request_node_id: Some(request_node_id.clone()),
+        isolated_state: Some(Arc::clone(&state_arc)),
+        cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
+        created_at_ms: now_epoch_ms(),
+      };
+      store_mcp_task(tasks, rec.clone(), max_tasks).await;
+      spawn_isolated_muse_approval_resume_task(
+        app.clone(),
+        Arc::clone(mgr),
+        ctx.account.uuid.clone(),
+        ctx.proxy_url,
+        ctx.cookie_header,
+        session_id.clone(),
+        request_node_id.clone(),
+        approval_id,
+        decision,
+        message_revision,
+        allow_always_scope,
+        state_arc,
+        cancel_rx,
+      );
+      let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(90)
+        .min(600);
+      if wait_secs == 0 {
+        return Ok(json!({
+          "task_id": task_id,
+          "kind": "session",
+          "status": "submitted",
+          "session_id": session_id,
+          "request_node_id": request_node_id,
+          "account": {
+            "provider_id": "muse",
+            "account_uuid": rec.account_uuid,
+            "alias": rec.account_alias,
+          }
+        }));
+      }
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+      loop {
+        let cur = snapshot_task_result(app, mgr, &rec).await;
+        if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+          || tokio::time::Instant::now() >= deadline
+        {
+          return Ok(cur);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+      }
+    }
     "diehao_ask_account" | "diehao_start_task" => {
       let prompt = args
         .get("prompt")
@@ -1931,9 +2877,6 @@ async fn execute_diehao_mcp_tool_with_exclude(
         return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
       }
       let attachments = load_local_attachments_for_mcp(args)?;
-      let prev_ids = mgr
-        .get_direct_chat_message_ids_for_mcp(&pid, &target_uuid)
-        .await;
       let (max_tasks, default_new_session) = {
         let locked = mgr.inner.lock().await;
         let lm = &locked.store.settings.local_mcp;
@@ -1942,12 +2885,183 @@ async fn execute_diehao_mcp_tool_with_exclude(
           lm.default_new_session,
         )
       };
-      let new_session = args
-        .get("new_session")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(default_new_session);
+      let explicit_new_session = args.get("new_session").and_then(|v| v.as_bool());
+      let new_session = explicit_new_session.unwrap_or(default_new_session);
       let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
         || alias_arg.is_some_and(|s| !s.trim().is_empty());
+      let session_id_arg = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let request_node_id_arg =
+        normalize_mcp_request_node_id(args.get("request_node_id").and_then(|v| v.as_str()))?;
+      let use_isolated_muse_lane = validate_isolated_session_args(
+        &pid,
+        explicit_account,
+        session_id_arg.as_deref(),
+        request_node_id_arg.as_deref(),
+        explicit_new_session,
+        new_session,
+      )?;
+      if use_isolated_muse_lane {
+        let ctx = mgr
+          .resolve_muse_protocol_context_for_mcp(app, &target_uuid)
+          .await?;
+        if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+          return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
+        }
+        let effective_session_id = match session_id_arg {
+          Some(existing) => existing,
+          None => {
+            crate::protocol_muse::create_isolated_muse_session(
+              ctx.proxy_url.as_ref(),
+              &ctx.cookie_header,
+              "",
+            )
+            .await?
+          }
+        };
+        let effective_node_id = request_node_id_arg
+          .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
+
+        if let Some(existing_rec) = find_existing_isolated_session_task(
+          tasks,
+          &target_uuid,
+          &effective_session_id,
+          &effective_node_id,
+        )
+        .await
+        {
+          if tool_name == "diehao_start_task" {
+            return Ok(json!({
+              "task_id": existing_rec.task_id,
+              "kind": "session",
+              "status": "deduplicated",
+              "deduplicated": true,
+              "session_id": effective_session_id,
+              "request_node_id": effective_node_id,
+              "account": {
+                "provider_id": existing_rec.provider_id,
+                "account_uuid": existing_rec.account_uuid,
+                "alias": existing_rec.account_alias,
+              }
+            }));
+          }
+          let wait_secs = args
+            .get("wait_timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(90)
+            .clamp(5, 600);
+          let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+          loop {
+            let mut cur = snapshot_task_result(app, mgr, &existing_rec).await;
+            if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+              || tokio::time::Instant::now() >= deadline
+            {
+              if let Some(obj) = cur.as_object_mut() {
+                obj.insert("deduplicated".to_string(), Value::Bool(true));
+              }
+              return Ok(cur);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+          }
+        }
+
+        let auto_approve = args
+          .get("auto_approve")
+          .and_then(|v| v.as_bool())
+          .unwrap_or(ctx.default_auto_approve);
+        let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+        let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState {
+          session_id: Some(effective_session_id.clone()),
+          request_node_id: effective_node_id.clone(),
+          status: GroupReplyStatus::Sending,
+          done: false,
+          content: String::new(),
+          media: Vec::new(),
+          pending_approval: None,
+          error: None,
+          error_kind_override: None,
+          submitted: None,
+          needs_verify: false,
+        }));
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let rec = LocalMcpTaskRecord {
+          task_id: task_id.clone(),
+          kind: "session".to_string(),
+          provider_id: pid,
+          account_uuid: target_uuid.clone(),
+          account_alias: target_alias,
+          group_id: String::new(),
+          user_msg_id: String::new(),
+          assistant_msg_id: String::new(),
+          session_id: Some(effective_session_id.clone()),
+          request_node_id: Some(effective_node_id.clone()),
+          isolated_state: Some(Arc::clone(&state_arc)),
+          cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
+          created_at_ms: now_epoch_ms(),
+        };
+        store_mcp_task(tasks, rec.clone(), max_tasks).await;
+        let params = crate::protocol_muse::MuseStudioSendParams {
+          account_uuid: target_uuid,
+          proxy_url: ctx.proxy_url,
+          cookie_header: ctx.cookie_header,
+          session_id: Some(effective_session_id.clone()),
+          session_title: String::new(),
+          request_node_id: effective_node_id.clone(),
+          prompt: prompt.to_string(),
+          attachments: attachments.unwrap_or_default(),
+          hard_timeout_secs: 480,
+          allow_thumbnail_fallback: true,
+          max_media_bytes: 200 * 1024 * 1024,
+          auto_approve,
+          expected_media_kind: None,
+        };
+        spawn_isolated_muse_session_task(
+          app.clone(),
+          Arc::clone(mgr),
+          params,
+          state_arc,
+          cancel_rx,
+        );
+
+        if tool_name == "diehao_start_task" {
+          return Ok(json!({
+            "task_id": task_id,
+            "kind": "session",
+            "status": "submitted",
+            "deduplicated": false,
+            "session_id": effective_session_id,
+            "request_node_id": effective_node_id,
+            "account": {
+              "provider_id": rec.provider_id,
+              "account_uuid": rec.account_uuid,
+              "alias": rec.account_alias,
+            }
+          }));
+        }
+        let wait_secs = args
+          .get("wait_timeout_secs")
+          .and_then(|v| v.as_u64())
+          .unwrap_or(90)
+          .clamp(5, 600);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+          let cur = snapshot_task_result(app, mgr, &rec).await;
+          if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+            || tokio::time::Instant::now() >= deadline
+          {
+            return Ok(cur);
+          }
+          tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+      }
+
+      let prev_ids = mgr
+        .get_direct_chat_message_ids_for_mcp(&pid, &target_uuid)
+        .await;
       let raw_prompt = args
         .get("raw_prompt")
         .and_then(|v| v.as_bool())
@@ -2000,6 +3114,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         group_id: String::new(),
         user_msg_id: String::new(),
         assistant_msg_id,
+        session_id: None,
+        request_node_id: None,
+        isolated_state: None,
+        cancel_tx: None,
         created_at_ms: now_epoch_ms(),
       };
       store_mcp_task(tasks, rec.clone(), max_tasks).await;
@@ -2118,7 +3236,24 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .get(task_id)
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-      if rec.kind == "direct" {
+      if rec.kind == "session" {
+        if let Some(ref cancel_holder) = rec.cancel_tx {
+          if let Ok(mut guard) = cancel_holder.lock() {
+            if let Some(tx) = guard.take() {
+              let _ = tx.send(());
+            }
+          }
+        }
+        if let Some(ref st_arc) = rec.isolated_state {
+          let mut st = st_arc.lock().await;
+          if !st.done {
+            st.status = GroupReplyStatus::Error;
+            st.done = true;
+            st.error = Some("已手动停止".to_string());
+            st.error_kind_override = Some("cancelled");
+          }
+        }
+      } else if rec.kind == "direct" {
         let _ = mgr
           .cancel_direct_message(app, &rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
           .await?;
@@ -2234,6 +3369,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
         group_id: group_id.clone(),
         user_msg_id,
         assistant_msg_id: String::new(),
+        session_id: None,
+        request_node_id: None,
+        isolated_state: None,
+        cancel_tx: None,
         created_at_ms: now_epoch_ms(),
       };
       let max_tasks = {
@@ -3097,7 +4236,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 18);
     for expected in [
       "diehao_list_accounts",
       "diehao_list_proxy_pools",
@@ -3106,6 +4245,9 @@ mod tests {
       "diehao_get_task",
       "diehao_get_tasks",
       "diehao_cancel_task",
+      "diehao_create_session",
+      "diehao_get_session_turn",
+      "diehao_resolve_session_approval",
       "diehao_list_groups",
       "diehao_send_group",
       "diehao_list_notes",
@@ -3585,6 +4727,10 @@ mod tests {
       group_id: String::new(),
       user_msg_id: String::new(),
       assistant_msg_id: format!("msg_{idx}"),
+      session_id: None,
+      request_node_id: None,
+      isolated_state: None,
+      cancel_tx: None,
       created_at_ms: idx,
     };
 
@@ -3623,14 +4769,139 @@ mod tests {
         .iter()
         .find(|t| t["name"] == name)
         .unwrap_or_else(|| panic!("missing tool {name}"));
-      for prop in ["new_session", "raw_prompt", "disable_auto_switch"] {
+      for prop in ["new_session", "raw_prompt", "disable_auto_switch", "auto_approve"] {
         assert_eq!(
           tool["inputSchema"]["properties"][prop]["type"],
           json!("boolean"),
           "{name} must expose boolean {prop} option"
         );
       }
+      for prop in ["session_id", "request_node_id"] {
+        assert_eq!(
+          tool["inputSchema"]["properties"][prop]["type"],
+          json!("string"),
+          "{name} must expose string {prop} option"
+        );
+      }
     }
+  }
+
+  #[test]
+  fn validate_isolated_session_args_enforces_fail_closed_invariants() {
+    // Legacy path (no session_id, no request_node_id) -> false
+    assert_eq!(
+      validate_isolated_session_args("muse", false, None, None, None, false),
+      Ok(false)
+    );
+    assert_eq!(
+      validate_isolated_session_args("muse", false, None, None, Some(true), true),
+      Ok(false)
+    );
+    // Explicit session_id + explicit account -> true
+    assert_eq!(
+      validate_isolated_session_args("muse", true, Some("sid-1"), Some("nid-1"), None, false),
+      Ok(true)
+    );
+    // Explicit session_id + new_session=true -> conflict error
+    assert!(
+      validate_isolated_session_args("muse", true, Some("sid-1"), None, Some(true), true).is_err()
+    );
+    // Explicit session_id without explicit account -> error (prevent cross-account misuse)
+    assert!(
+      validate_isolated_session_args("muse", false, Some("sid-1"), None, None, false).is_err()
+    );
+    // request_node_id with new_session=true (no session_id yet) -> true (auto-create isolated session)
+    assert_eq!(
+      validate_isolated_session_args("muse", true, None, Some("nid-1"), Some(true), true),
+      Ok(true)
+    );
+    // request_node_id without session_id and without new_session=true -> Fail-Closed error
+    assert!(
+      validate_isolated_session_args("muse", true, None, Some("nid-1"), Some(false), false).is_err()
+    );
+    // Non-muse provider with session_id -> unsupported error
+    assert!(
+      validate_isolated_session_args("hark", true, Some("sid-1"), None, None, false).is_err()
+    );
+
+    assert_eq!(normalize_mcp_request_node_id(Some("  req-123  ")).unwrap().as_deref(), Some("req-123"));
+    assert_eq!(normalize_mcp_request_node_id(Some("   ")).unwrap(), None);
+    assert!(normalize_mcp_request_node_id(Some("bad\nline")).is_err());
+    let too_long = "a".repeat(129);
+    assert!(normalize_mcp_request_node_id(Some(&too_long)).is_err());
+  }
+
+  #[tokio::test]
+  async fn find_existing_isolated_session_task_deduplicates_inflight_submitted_and_needs_verify() {
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mk = |tid: &str, nid: &str, done: bool, submitted: Option<bool>, needs_verify: bool| {
+      let st = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState {
+        session_id: Some("sid-a".to_string()),
+        request_node_id: nid.to_string(),
+        status: if done { GroupReplyStatus::Done } else { GroupReplyStatus::Streaming },
+        done,
+        content: String::new(),
+        media: Vec::new(),
+        pending_approval: None,
+        error: None,
+        error_kind_override: None,
+        submitted,
+        needs_verify,
+      }));
+      LocalMcpTaskRecord {
+        task_id: tid.to_string(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: "acc-1".to_string(),
+        account_alias: "M1".to_string(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some("sid-a".to_string()),
+        request_node_id: Some(nid.to_string()),
+        isolated_state: Some(st),
+        cancel_tx: None,
+        created_at_ms: 1,
+      }
+    };
+    {
+      let mut g = tasks.lock().await;
+      g.insert("t_inflight".into(), mk("t_inflight", "nid-inflight", false, None, false));
+      g.insert("t_done".into(), mk("t_done", "nid-done", true, Some(true), false));
+      g.insert("t_verify".into(), mk("t_verify", "nid-verify", true, None, true));
+      g.insert("t_failed_pre".into(), mk("t_failed_pre", "nid-pre", true, Some(false), false));
+    }
+
+    assert_eq!(
+      find_existing_isolated_session_task(&tasks, "acc-1", "sid-a", "nid-inflight")
+        .await
+        .map(|r| r.task_id),
+      Some("t_inflight".to_string())
+    );
+    assert_eq!(
+      find_existing_isolated_session_task(&tasks, "acc-1", "sid-a", "nid-done")
+        .await
+        .map(|r| r.task_id),
+      Some("t_done".to_string())
+    );
+    assert_eq!(
+      find_existing_isolated_session_task(&tasks, "acc-1", "sid-a", "nid-verify")
+        .await
+        .map(|r| r.task_id),
+      Some("t_verify".to_string())
+    );
+    // Failed BEFORE submit (submitted=Some(false)) allows fresh retry
+    assert!(
+      find_existing_isolated_session_task(&tasks, "acc-1", "sid-a", "nid-pre")
+        .await
+        .is_none()
+    );
+    // Different account must NOT match
+    assert!(
+      find_existing_isolated_session_task(&tasks, "acc-2", "sid-a", "nid-done")
+        .await
+        .is_none()
+    );
   }
 
   #[test]
@@ -3699,11 +4970,58 @@ mod tests {
       classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("request timed out after 60s"), "", &empty_media),
       Some("timeout")
     );
-    // Content policy -> content_refused
+    // Content policy -> content_refused (both Error and high-precision Done refusal)
     assert_eq!(
       classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some("violates content policy"), "", &empty_media),
       Some("content_refused")
     );
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Done,
+        None,
+        "Sorry, I cannot fulfill this request because it violates our content policy.",
+        &empty_media
+      ),
+      Some("content_refused")
+    );
+    // Normal long technical discussion mentioning policy must NOT false-positive
+    let long_prose = format!("{} safety guidelines {}", "Architecture overview. ".repeat(40), "details.");
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Done, None, &long_prose, &empty_media),
+      None
+    );
+    // Session not found -> session_not_found
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Error,
+        Some("Muse /chat/subscribe 返回 HTTP 404: session not found"),
+        "",
+        &empty_media
+      ),
+      Some("session_not_found")
+    );
+    // Approval JSON serialization
+    let ap_json = approval_to_mcp_json(&crate::storage::DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-1".to_string(),
+      conversation_id: Some("sid-1".to_string()),
+      dispatch_id: None,
+      display_hint: Some("允许执行命令".to_string()),
+      message_revision: Some(3),
+      allow_always_scope: Some("session".to_string()),
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Run shell tool".to_string(),
+      options: vec![crate::storage::DirectApprovalOption {
+        label: "允许一次".to_string(),
+        decision: "allow_once".to_string(),
+        destructive: false,
+      }],
+    });
+    assert_eq!(ap_json["approval_id"], "ap-1");
+    assert_eq!(ap_json["options"][0]["decision"], "allow_once");
   }
 
   #[test]

@@ -262,6 +262,11 @@ jobs:
              - `protocol_muse.rs:auth_check()` 复用 `post_muse_json_with_retry()`（遇 `EOF` / 连接重置 / 超时 / HTTP `429/502/503/504` 自动驱逐旧 Keep-Alive 连接池并新建干净连接退避重试 2 次，输出真实底层错误原因），同时将后台保活单次外部超时由 `15s` 放宽至 `25s` 以确保重试窗口完整；
              - 为 `discover_muse_sub_action_id()` 增加全局单飞锁 + 5 分钟冷却，避免多号并发保活时重复下载 `250 KB` 首页与 Next.js JS 包挤爆代理带宽；
              - `direct_chat.rs` 轻量协议对话与 MCP 回复成功（`Done` 且含内容）时自动清除该账号残留的 `proxy:` 代理异常红标。
+          9. **本地 MCP Headless 隔离会话通道与断流精确原单回查（多轮连续对话 + 防重交恢复）**：
+             - 新增 `diehao_create_session`、`diehao_get_session_turn`、`diehao_resolve_session_approval`，并在 `diehao_ask_account` / `diehao_start_task` 扩展可选 `session_id`、`request_node_id`、`auto_approve`；
+             - 传入 `session_id` 或 `request_node_id` 时走独立 Headless Muse 会话通道（原生持久化会话连续性、零桌面窗口污染、禁止静默建聊或换号，失效/跨号前检直接 Fail-Closed 报 `session_not_found`，进程内按 `(account_uuid, session_id, request_node_id)` 自动防重）；
+             - `diehao_get_session_turn` 无状态跨重启只读核查远端会话历史，严格精确匹配 `request_node_id`（绝不兜底同会话其他轮次回复）；
+             - 全面透出 `pending_approval` 结构化审批信息，补齐高置信度 `content_refused` 分类及 CSV/文档 MIME 映射。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

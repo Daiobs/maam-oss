@@ -1124,6 +1124,13 @@ pub struct DirectSendOptions {
   pub disable_auto_switch: bool,
 }
 
+pub(crate) struct MuseProtocolContext {
+  pub account: AccountRecord,
+  pub proxy_url: Option<Url>,
+  pub cookie_header: String,
+  pub default_auto_approve: bool,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -3449,6 +3456,43 @@ impl SessionManager {
       .cloned()
       .collect();
     Some((g.name.clone(), replies))
+  }
+
+  pub(crate) async fn resolve_muse_protocol_context_for_mcp(
+    &self,
+    app: &AppHandle,
+    account_uuid: &str,
+  ) -> Result<MuseProtocolContext, String> {
+    let clean_uuid = account_uuid.trim();
+    if clean_uuid.is_empty() {
+      return Err("缺少目标账号 UUID".to_string());
+    }
+    let (account, proxy_url, default_auto_approve) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id.is_muse() && a.uuid == clean_uuid)
+        .ok_or_else(|| format!("未找到 UUID 为「{clean_uuid}」的 Muse 账号"))?
+        .clone();
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      (acc, proxy_url, self.auto_approve.load(Ordering::SeqCst))
+    };
+    let key = AccountKey {
+      provider_id: account.provider_id.clone(),
+      uuid: account.uuid.clone(),
+    };
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, &key)
+      .await
+      .unwrap_or_default();
+    Ok(MuseProtocolContext {
+      account,
+      proxy_url,
+      cookie_header,
+      default_auto_approve,
+    })
   }
 
   pub(crate) async fn emit_current_snapshot(&self, app: &AppHandle) {
