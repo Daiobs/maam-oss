@@ -8,7 +8,7 @@ pub(super) struct IsolatedSessionTaskState {
   pub(super) status: GroupReplyStatus,
   pub(super) done: bool,
   pub(super) content: String,
-  pub(super) media: Vec<crate::storage::GroupMediaAttachment>,
+  pub(super) media: Vec<crate::session_manager::CachedMcpMediaItem>,
   pub(super) pending_approval: Option<crate::storage::DirectApprovalRequest>,
   pub(super) error: Option<String>,
   pub(super) error_kind_override: Option<&'static str>,
@@ -141,6 +141,13 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
             "description": "可选，禁用 Muse 视频额度耗尽时的内部静默换号。显式指定 account_uuid 或 alias 时默认 true；未指定具体账号时默认 false（跟随全局设置）。"
           }),
         );
+        props.insert(
+          "allow_thumbnail_fallback".to_string(),
+          json!({
+            "type": "boolean",
+            "description": "可选，仅 Headless 隔离会话通道生效：默认 true（图片原件拉取失败时允许回退缩略图，并在 media[].source_variant 中显式标记）；设为 false 则严格只取原件，原件失败时置 local_path=null 并返回 download_error。视频候选始终拒绝封面冒充原件。"
+          }),
+        );
       }
       _ => {}
     }
@@ -211,7 +218,8 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
           "session_id": { "type": "string", "description": "必填，远端持久化会话 ID。" },
           "request_node_id": { "type": "string", "description": "必填，要精确核查的请求关联 node_id。" },
-          "history_limit": { "type": "number", "description": "可选，拉取远端会话历史事件条数上限（默认 60，范围 10~200）。" }
+          "history_limit": { "type": "number", "description": "可选，拉取远端会话历史事件条数上限（默认 60，范围 10~200）。" },
+          "allow_thumbnail_fallback": { "type": "boolean", "description": "可选，默认 true；设为 false 则严格只拉取原件，拒绝图片回退缩略图并在 media[].download_error 中返回失败原因。" }
         },
         "required": ["session_id", "request_node_id"]
       }
@@ -231,6 +239,7 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           "decision": { "type": "string", "description": "必填，审批决策值（如 pending_approval.options[].decision 中的 allow_once / deny）。" },
           "message_revision": { "type": "number", "description": "可选，透传 pending_approval.message_revision。" },
           "allow_always_scope": { "type": "string", "description": "可选，透传 pending_approval.allow_always_scope。" },
+          "allow_thumbnail_fallback": { "type": "boolean", "description": "可选，默认 true；设为 false 则严格只拉取原件，拒绝图片回退缩略图。" },
           "wait_timeout_secs": { "type": "number", "description": "可选，同步等待恢复完成的超时秒数（默认 90，范围 0~600；0 表示立即异步返回 task_id）。" }
         },
         "required": ["session_id", "request_node_id", "approval_id", "decision"]
@@ -387,6 +396,13 @@ pub(super) fn validate_isolated_session_args(
   Ok(has_sid || has_nid)
 }
 
+fn has_delivered_media(m: &crate::storage::GroupMediaAttachment) -> bool {
+  m.local_path
+    .as_deref()
+    .is_some_and(|p| !p.trim().is_empty())
+    || m.url.starts_with("data:")
+}
+
 pub(super) fn classify_mcp_error_kind(
   provider_id: &str,
   status: GroupReplyStatus,
@@ -395,7 +411,7 @@ pub(super) fn classify_mcp_error_kind(
   media: &[crate::storage::GroupMediaAttachment],
 ) -> Option<&'static str> {
   if provider_id.eq_ignore_ascii_case("muse")
-    && !media.iter().any(|m| m.kind == "video")
+    && !media.iter().any(|m| m.kind == "video" && has_delivered_media(m))
     && (crate::protocol_muse::detect_muse_video_quota_exhausted(content)
       || error.is_some_and(crate::protocol_muse::detect_muse_video_quota_exhausted))
   {
@@ -404,7 +420,7 @@ pub(super) fn classify_mcp_error_kind(
   match status {
     GroupReplyStatus::NeedsAuth => return Some("auth_expired"),
     GroupReplyStatus::Done => {
-      if media.is_empty() && is_high_precision_content_refusal(content) {
+      if !media.iter().any(has_delivered_media) && is_high_precision_content_refusal(content) {
         return Some("content_refused");
       }
       return None;
@@ -553,13 +569,71 @@ pub(super) fn log_mcp_tool_audit(
   crate::observability::log_event("INFO", "mcp", &line);
 }
 
+pub(super) async fn count_active_mcp_tasks_by_account(
+  tasks: &LocalMcpTaskMap,
+) -> HashMap<String, u32> {
+  let snapshot: Vec<(String, Option<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>)> = {
+    let guard = tasks.lock().await;
+    guard
+      .values()
+      .filter(|rec| rec.kind == "session")
+      .map(|rec| (rec.account_uuid.clone(), rec.isolated_state.clone()))
+      .collect()
+  };
+  let mut counts: HashMap<String, u32> = HashMap::new();
+  for (acct_uuid, st_opt) in snapshot {
+    if let Some(st_arc) = st_opt {
+      let st = st_arc.lock().await;
+      if !st.done {
+        *counts.entry(acct_uuid).or_insert(0) += 1;
+      }
+    }
+  }
+  counts
+}
+
+fn cached_media_items_to_mcp_json(
+  app: &AppHandle,
+  media: &[crate::session_manager::CachedMcpMediaItem],
+) -> Vec<Value> {
+  let cache_dir = app
+    .path()
+    .app_data_dir()
+    .ok()
+    .map(|d| d.join("media_cache"));
+  media
+    .iter()
+    .map(|item| {
+      let m = &item.attachment;
+      let local_abs = m.local_path.as_deref().and_then(|lp| {
+        let p = cache_dir.as_ref()?.join(lp);
+        std::fs::metadata(&p)
+          .ok()
+          .filter(|meta| meta.is_file() && meta.len() > 0)
+          .map(|_| p.to_string_lossy().into_owned())
+      });
+      json!({
+        "kind": m.kind,
+        "name": m.name,
+        "mime_type": m.mime_type,
+        "url": m.url,
+        "local_path": local_abs,
+        "size_bytes": m.size_bytes,
+        "source_variant": item.source_variant,
+        "download_error": item.download_error,
+      })
+    })
+    .collect()
+}
+
+#[allow(dead_code)]
 pub(super) async fn find_existing_isolated_session_task(
   tasks: &LocalMcpTaskMap,
   account_uuid: &str,
   session_id: &str,
   request_node_id: &str,
 ) -> Option<LocalMcpTaskRecord> {
-  let candidates: Vec<LocalMcpTaskRecord> = {
+  let mut candidates: Vec<LocalMcpTaskRecord> = {
     let guard = tasks.lock().await;
     guard
       .values()
@@ -572,6 +646,11 @@ pub(super) async fn find_existing_isolated_session_task(
       .cloned()
       .collect()
   };
+  candidates.sort_by(|a, b| {
+    b.created_at_ms
+      .cmp(&a.created_at_ms)
+      .then_with(|| b.task_id.cmp(&a.task_id))
+  });
   for rec in candidates {
     let should_dedup = if let Some(ref st_arc) = rec.isolated_state {
       let st = st_arc.lock().await;
@@ -586,6 +665,47 @@ pub(super) async fn find_existing_isolated_session_task(
     }
   }
   None
+}
+
+/// Atomically checks for an existing dedup-eligible isolated session task for the
+/// `(account_uuid, session_id, request_node_id)` triple and reserves `rec` inside
+/// a single `tasks` lock critical section, eliminating the concurrent TOCTOU window.
+pub(super) async fn try_reserve_isolated_session_task(
+  tasks: &LocalMcpTaskMap,
+  rec: LocalMcpTaskRecord,
+  max_tasks: usize,
+) -> Result<(), LocalMcpTaskRecord> {
+  let target_acct = rec.account_uuid.as_str();
+  let target_sid = rec.session_id.as_deref();
+  let target_nid = rec.request_node_id.as_deref();
+  let mut guard = tasks.lock().await;
+  if let (Some(sid), Some(nid)) = (target_sid, target_nid) {
+    let mut matching: Vec<&LocalMcpTaskRecord> = guard
+      .values()
+      .filter(|existing| {
+        existing.kind == "session"
+          && existing.account_uuid == target_acct
+          && existing.session_id.as_deref() == Some(sid)
+          && existing.request_node_id.as_deref() == Some(nid)
+      })
+      .collect();
+    // Deterministic newest-first preference (e.g. approval resume task over older waiting_approval).
+    matching.sort_by(|a, b| {
+      b.created_at_ms
+        .cmp(&a.created_at_ms)
+        .then_with(|| b.task_id.cmp(&a.task_id))
+    });
+    for existing in matching {
+      if let Some(ref st_arc) = existing.isolated_state {
+        let st = st_arc.lock().await;
+        if !st.done || st.submitted == Some(true) || st.needs_verify {
+          return Err(existing.clone());
+        }
+      }
+    }
+  }
+  insert_and_evict_mcp_task_locked(&mut guard, rec, max_tasks);
+  Ok(())
 }
 
 async fn apply_studio_outcome_to_isolated_state(
@@ -603,7 +723,9 @@ async fn apply_studio_outcome_to_isolated_state(
       media,
     } => {
       let cached = mgr.cache_studio_media_items_for_mcp(media).await;
-      if !cached.iter().any(|m| m.kind == "video")
+      if !cached
+        .iter()
+        .any(|m| m.attachment.kind == "video" && has_delivered_media(&m.attachment))
         && crate::protocol_muse::detect_muse_video_quota_exhausted(&text)
       {
         mgr.mark_muse_video_quota_cooldown(app, account_uuid).await;
@@ -655,8 +777,14 @@ async fn apply_studio_outcome_to_isolated_state(
       st.done = true;
       st.error = Some(msg);
       st.error_kind_override = Some("auth_expired");
-      st.submitted = Some(false);
-      st.needs_verify = false;
+      // Preserve submitted=true if auth expired AFTER /chat/stream was already attempted
+      // (e.g. post-submit inline auto-approve 401), rather than falsely claiming never sent.
+      if st.submitted == Some(true) {
+        st.needs_verify = true;
+      } else {
+        st.submitted = Some(false);
+        st.needs_verify = false;
+      }
       Arc::clone(&st.notify)
     }
     crate::protocol_muse::MuseStudioOutcome::FailedBeforeSubmit(msg) => {
@@ -782,6 +910,7 @@ fn spawn_isolated_muse_approval_resume_task(
   decision: String,
   message_revision: Option<i64>,
   allow_always_scope: Option<String>,
+  allow_thumbnail_fallback: bool,
   state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
   mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -800,7 +929,7 @@ fn spawn_isolated_muse_approval_resume_task(
         message_revision,
         allow_always_scope.as_deref(),
         480,
-        true,
+        allow_thumbnail_fallback,
         200 * 1024 * 1024,
         None,
         Some(prog_tx.clone()),
@@ -843,13 +972,15 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     error_kind,
   ) = {
     let st = st_arc.lock().await;
+    let attachments: Vec<crate::storage::GroupMediaAttachment> =
+      st.media.iter().map(|m| m.attachment.clone()).collect();
     let error_kind = st.error_kind_override.or_else(|| {
       classify_mcp_error_kind(
         &rec.provider_id,
         st.status,
         st.error.as_deref(),
         &st.content,
-        &st.media,
+        &attachments,
       )
     });
     (
@@ -866,8 +997,8 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
       error_kind,
     )
   };
-  // Lock is released BEFORE any std::fs::metadata calls inside media_items_to_mcp_json.
-  let media_json = media_items_to_mcp_json(app, &media);
+  // Lock is released BEFORE any std::fs::metadata calls inside cached_media_items_to_mcp_json.
+  let media_json = cached_media_items_to_mcp_json(app, &media);
   Some(json!({
     "task_id": rec.task_id,
     "kind": "session",
@@ -893,27 +1024,40 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
   }))
 }
 
-pub(super) async fn cancel_session_task(rec: &LocalMcpTaskRecord) {
-  if let Some(ref cancel_holder) = rec.cancel_tx {
-    if let Ok(mut guard) = cancel_holder.lock() {
-      if let Some(tx) = guard.take() {
-        let _ = tx.send(());
-      }
-    }
-  }
+pub(super) async fn cancel_session_task(rec: &LocalMcpTaskRecord) -> (bool, Option<&'static str>) {
   if let Some(ref st_arc) = rec.isolated_state {
-    let notify = {
+    let (cancelled, reason, notify) = {
       let mut st = st_arc.lock().await;
-      if !st.done {
+      if st.done {
+        let r = if st.status == GroupReplyStatus::WaitingApproval {
+          "waiting_approval_requires_deny_decision"
+        } else {
+          "already_done"
+        };
+        (false, Some(r), None)
+      } else {
         st.status = GroupReplyStatus::Error;
         st.done = true;
         st.error = Some("已手动停止".to_string());
         st.error_kind_override = Some("cancelled");
+        (true, None, Some(Arc::clone(&st.notify)))
       }
-      Arc::clone(&st.notify)
     };
-    notify.notify_waiters();
+    if cancelled {
+      if let Some(ref cancel_holder) = rec.cancel_tx {
+        if let Ok(mut guard) = cancel_holder.lock() {
+          if let Some(tx) = guard.take() {
+            let _ = tx.send(());
+          }
+        }
+      }
+      if let Some(n) = notify {
+        n.notify_waiters();
+      }
+    }
+    return (cancelled, reason);
   }
+  (false, Some("already_done"))
 }
 
 async fn wait_for_isolated_session_task(
@@ -1125,6 +1269,10 @@ async fn exec_get_session_turn(
     .and_then(|v| v.as_u64())
     .unwrap_or(60)
     .clamp(10, 200) as usize;
+  let allow_thumbnail_fallback = args
+    .get("allow_thumbnail_fallback")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(true);
   let acc = resolve_account_fast_or_filtered(
     mgr,
     uid_arg,
@@ -1175,6 +1323,7 @@ async fn exec_get_session_turn(
     session_id,
     &request_node_id,
     history_limit,
+    allow_thumbnail_fallback,
     200 * 1024 * 1024,
   )
   .await;
@@ -1203,7 +1352,15 @@ async fn exec_get_session_turn(
       } else {
         Vec::new()
       };
-      let error_kind = classify_mcp_error_kind("muse", reply_status, None, &text, &cached_media);
+      let cached_attachments: Vec<crate::storage::GroupMediaAttachment> =
+        cached_media.iter().map(|m| m.attachment.clone()).collect();
+      let error_kind =
+        classify_mcp_error_kind("muse", reply_status, None, &text, &cached_attachments);
+      if reply_status == GroupReplyStatus::Done && error_kind == Some("video_quota_exhausted") {
+        mgr
+          .mark_muse_video_quota_cooldown(app, &ctx.account.uuid)
+          .await;
+      }
       Ok(json!({
         "kind": "session_turn",
         "session_id": sid,
@@ -1214,7 +1371,7 @@ async fn exec_get_session_turn(
         "done": done,
         "status": status_str,
         "content": text,
-        "media": media_items_to_mcp_json(app, &cached_media),
+        "media": cached_media_items_to_mcp_json(app, &cached_media),
         "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
         "error": Value::Null,
         "error_kind": error_kind,
@@ -1233,14 +1390,14 @@ async fn exec_get_session_turn(
       "request_node_id": nid,
       "account": account_json,
       "found": false,
-      "submitted": false,
+      "submitted": if history_truncated { Value::Null } else { Value::Bool(false) },
       "done": true,
       "status": "not_found",
       "content": "",
       "media": [],
       "pending_approval": Value::Null,
       "error": Value::Null,
-      "error_kind": "turn_not_found",
+      "error_kind": if history_truncated { "history_truncated" } else { "turn_not_found" },
       "history_event_count": history_event_count,
       "history_truncated": history_truncated,
     })),
@@ -1357,6 +1514,10 @@ async fn exec_resolve_session_approval(
     .map(str::trim)
     .filter(|s| !s.is_empty())
     .map(ToString::to_string);
+  let allow_thumbnail_fallback = args
+    .get("allow_thumbnail_fallback")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(true);
   let acc = resolve_account_fast_or_filtered(
     mgr,
     uid_arg,
@@ -1420,6 +1581,7 @@ async fn exec_resolve_session_approval(
     decision,
     message_revision,
     allow_always_scope,
+    allow_thumbnail_fallback,
     state_arc,
     cancel_rx,
   );
@@ -1481,13 +1643,37 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   let effective_node_id =
     request_node_id_arg.unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
 
-  if let Some(existing_rec) = find_existing_isolated_session_task(
-    tasks,
-    &target_uuid,
-    &effective_session_id,
-    &effective_node_id,
-  )
-  .await
+  let auto_approve = args
+    .get("auto_approve")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(ctx.default_auto_approve);
+  let allow_thumbnail_fallback = args
+    .get("allow_thumbnail_fallback")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(true);
+  let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+  let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState::new(
+    Some(effective_session_id.clone()),
+    effective_node_id.clone(),
+    None,
+  )));
+  let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+  let rec = LocalMcpTaskRecord {
+    task_id: task_id.clone(),
+    kind: "session".to_string(),
+    provider_id: pid,
+    account_uuid: target_uuid.clone(),
+    account_alias: target_alias,
+    group_id: String::new(),
+    user_msg_id: String::new(),
+    assistant_msg_id: String::new(),
+    session_id: Some(effective_session_id.clone()),
+    request_node_id: Some(effective_node_id.clone()),
+    isolated_state: Some(Arc::clone(&state_arc)),
+    cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
+    created_at_ms: now_epoch_ms(),
+  };
+  if let Err(existing_rec) = try_reserve_isolated_session_task(tasks, rec.clone(), max_tasks).await
   {
     if tool_name == "diehao_start_task" {
       return Ok(json!({
@@ -1515,34 +1701,6 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
     }
     return Ok(cur);
   }
-
-  let auto_approve = args
-    .get("auto_approve")
-    .and_then(|v| v.as_bool())
-    .unwrap_or(ctx.default_auto_approve);
-  let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
-  let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState::new(
-    Some(effective_session_id.clone()),
-    effective_node_id.clone(),
-    None,
-  )));
-  let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-  let rec = LocalMcpTaskRecord {
-    task_id: task_id.clone(),
-    kind: "session".to_string(),
-    provider_id: pid,
-    account_uuid: target_uuid.clone(),
-    account_alias: target_alias,
-    group_id: String::new(),
-    user_msg_id: String::new(),
-    assistant_msg_id: String::new(),
-    session_id: Some(effective_session_id.clone()),
-    request_node_id: Some(effective_node_id.clone()),
-    isolated_state: Some(Arc::clone(&state_arc)),
-    cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
-    created_at_ms: now_epoch_ms(),
-  };
-  store_mcp_task(tasks, rec.clone(), max_tasks).await;
   let params = crate::protocol_muse::MuseStudioSendParams {
     account_uuid: target_uuid,
     proxy_url: ctx.proxy_url,
@@ -1553,7 +1711,7 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
     prompt: prompt.to_string(),
     attachments: attachments.unwrap_or_default(),
     hard_timeout_secs: 480,
-    allow_thumbnail_fallback: true,
+    allow_thumbnail_fallback,
     max_media_bytes: 200 * 1024 * 1024,
     auto_approve,
     expected_media_kind: None,
@@ -1665,21 +1823,29 @@ async fn exec_cancel_task(
     .get(task_id)
     .cloned()
     .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-  if rec.kind == "session" {
-    cancel_session_task(&rec).await;
+  let (cancelled, reason) = if rec.kind == "session" {
+    cancel_session_task(&rec).await
   } else if rec.kind == "direct" {
     let _ = mgr
       .cancel_direct_message(app, &rec.provider_id, &rec.account_uuid, &rec.assistant_msg_id)
       .await?;
+    (true, None)
   } else {
     let _ = mgr.stop_group_relay(app, rec.group_id.clone()).await?;
-  }
+    (true, None)
+  };
   let updated = snapshot_task_result(app, mgr, &rec).await;
-  Ok(json!({
+  let mut payload = json!({
     "task_id": task_id,
-    "cancelled": true,
+    "cancelled": cancelled,
     "task": updated,
-  }))
+  });
+  if let Some(r) = reason {
+    if let Some(obj) = payload.as_object_mut() {
+      obj.insert("reason".to_string(), Value::String(r.to_string()));
+    }
+  }
+  Ok(payload)
 }
 
 #[cfg(test)]
@@ -2527,5 +2693,275 @@ mod tests {
     });
     assert_eq!(ap_json["approval_id"], "ap-1");
     assert_eq!(ap_json["options"][0]["decision"], "allow_once");
+  }
+
+  #[test]
+  fn classify_mcp_error_kind_ignores_failed_media_placeholders_with_null_local_path() {
+    let failed_video_placeholder = vec![crate::storage::GroupMediaAttachment {
+      kind: "video".to_string(),
+      url: String::new(),
+      mime_type: Some("video/mp4".to_string()),
+      name: Some("clip.mp4".to_string()),
+      local_path: None,
+      text_preview: None,
+      size_bytes: None,
+      sync_blob_sha256: None,
+    }];
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Done,
+        None,
+        "本周视频生成额度已达上限，请下周再试。",
+        &failed_video_placeholder
+      ),
+      Some("video_quota_exhausted")
+    );
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Done,
+        None,
+        "Sorry, I cannot fulfill this request because it violates our content policy.",
+        &failed_video_placeholder
+      ),
+      Some("content_refused")
+    );
+  }
+
+  #[tokio::test]
+  async fn try_reserve_isolated_session_task_prevents_concurrent_toctou_and_prefers_newest() {
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let make_rec = |tid: &str, created_at_ms: u64, st: IsolatedSessionTaskState| LocalMcpTaskRecord {
+      task_id: tid.to_string(),
+      kind: "session".to_string(),
+      provider_id: "muse".to_string(),
+      account_uuid: "acct-race".to_string(),
+      account_alias: "m-race".to_string(),
+      group_id: String::new(),
+      user_msg_id: String::new(),
+      assistant_msg_id: String::new(),
+      session_id: Some("sid-race".to_string()),
+      request_node_id: Some("node-race".to_string()),
+      isolated_state: Some(Arc::new(tokio::sync::Mutex::new(st))),
+      cancel_tx: None,
+      created_at_ms,
+    };
+
+    // 16 concurrent identical triples racing into try_reserve_isolated_session_task:
+    // strictly 1 must succeed and 15 must deduplicate onto that exact winning task_id.
+    let mut handles = Vec::new();
+    for idx in 0..16u64 {
+      let t_clone = Arc::clone(&tasks);
+      let rec = make_rec(
+        &format!("mcp_race_{idx:02}"),
+        1000 + idx,
+        IsolatedSessionTaskState::new(Some("sid-race".to_string()), "node-race".to_string(), None),
+      );
+      handles.push(tokio::spawn(async move {
+        let tid = rec.task_id.clone();
+        match try_reserve_isolated_session_task(&t_clone, rec, 500).await {
+          Ok(()) => (true, tid),
+          Err(existing) => (false, existing.task_id),
+        }
+      }));
+    }
+    let mut winners = Vec::new();
+    let mut dedup_targets = Vec::new();
+    for h in handles {
+      let (won, tid) = h.await.unwrap();
+      if won {
+        winners.push(tid);
+      } else {
+        dedup_targets.push(tid);
+      }
+    }
+    assert_eq!(winners.len(), 1, "exactly one concurrent triple may reserve");
+    assert_eq!(dedup_targets.len(), 15);
+    assert!(dedup_targets.iter().all(|t| t == &winners[0]));
+
+    // Deterministic newest-first preference (e.g. approval resume over older waiting_approval).
+    let tasks2: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut old_ap = IsolatedSessionTaskState::new(
+      Some("sid-race".to_string()),
+      "node-race".to_string(),
+      Some(true),
+    );
+    old_ap.done = true;
+    old_ap.status = GroupReplyStatus::WaitingApproval;
+    store_mcp_task(&tasks2, make_rec("mcp_old_ap", 100, old_ap), 500).await;
+
+    let mut new_resume = IsolatedSessionTaskState::new(
+      Some("sid-race".to_string()),
+      "node-race".to_string(),
+      Some(true),
+    );
+    new_resume.done = true;
+    new_resume.status = GroupReplyStatus::Done;
+    store_mcp_task(&tasks2, make_rec("mcp_new_resume", 200, new_resume), 500).await;
+
+    let fresh = make_rec(
+      "mcp_dup_try",
+      300,
+      IsolatedSessionTaskState::new(Some("sid-race".to_string()), "node-race".to_string(), None),
+    );
+    let hit = try_reserve_isolated_session_task(&tasks2, fresh, 500)
+      .await
+      .expect_err("must deduplicate");
+    assert_eq!(hit.task_id, "mcp_new_resume");
+  }
+
+  #[tokio::test]
+  async fn cancel_session_task_rejects_waiting_approval_and_already_done_honestly() {
+    let make_rec = |tid: &str, status: GroupReplyStatus, done: bool| {
+      let mut st =
+        IsolatedSessionTaskState::new(Some("sid-1".to_string()), "node-1".to_string(), Some(true));
+      st.status = status;
+      st.done = done;
+      let (tx, _rx) = oneshot::channel::<()>();
+      LocalMcpTaskRecord {
+        task_id: tid.to_string(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: "u-1".to_string(),
+        account_alias: "a1".to_string(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some("sid-1".to_string()),
+        request_node_id: Some("node-1".to_string()),
+        isolated_state: Some(Arc::new(tokio::sync::Mutex::new(st))),
+        cancel_tx: Some(Arc::new(StdMutex::new(Some(tx)))),
+        created_at_ms: 100,
+      }
+    };
+
+    let running = make_rec("t-run", GroupReplyStatus::Streaming, false);
+    assert_eq!(cancel_session_task(&running).await, (true, None));
+    let st_after = running.isolated_state.as_ref().unwrap().lock().await;
+    assert!(st_after.done);
+    assert_eq!(st_after.error_kind_override, Some("cancelled"));
+    drop(st_after);
+
+    let waiting = make_rec("t-wait", GroupReplyStatus::WaitingApproval, true);
+    assert_eq!(
+      cancel_session_task(&waiting).await,
+      (false, Some("waiting_approval_requires_deny_decision"))
+    );
+    assert_eq!(
+      waiting.isolated_state.as_ref().unwrap().lock().await.status,
+      GroupReplyStatus::WaitingApproval
+    );
+
+    let done_rec = make_rec("t-done", GroupReplyStatus::Done, true);
+    assert_eq!(
+      cancel_session_task(&done_rec).await,
+      (false, Some("already_done"))
+    );
+  }
+
+  #[tokio::test]
+  async fn count_active_mcp_tasks_and_list_accounts_expose_active_mcp_tasks() {
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let push_task = |tid: &str, acct: &str, done: bool, status: GroupReplyStatus| {
+      let mut st =
+        IsolatedSessionTaskState::new(Some(format!("sid-{tid}")), format!("nid-{tid}"), Some(true));
+      st.done = done;
+      st.status = status;
+      LocalMcpTaskRecord {
+        task_id: tid.to_string(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: acct.to_string(),
+        account_alias: acct.to_string(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some(format!("sid-{tid}")),
+        request_node_id: Some(format!("nid-{tid}")),
+        isolated_state: Some(Arc::new(tokio::sync::Mutex::new(st))),
+        cancel_tx: None,
+        created_at_ms: 100,
+      }
+    };
+    store_mcp_task(&tasks, push_task("t1", "u-1", false, GroupReplyStatus::Streaming), 500).await;
+    store_mcp_task(&tasks, push_task("t2", "u-1", false, GroupReplyStatus::Sending), 500).await;
+    store_mcp_task(&tasks, push_task("t3", "u-1", true, GroupReplyStatus::WaitingApproval), 500).await;
+    store_mcp_task(&tasks, push_task("t4", "u-2", true, GroupReplyStatus::Done), 500).await;
+
+    let counts = count_active_mcp_tasks_by_account(&tasks).await;
+    assert_eq!(counts.get("u-1").copied(), Some(2));
+    assert_eq!(counts.get("u-2").copied(), None);
+
+    let acc1 = AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: "u-1".to_string(),
+      alias: "m1".to_string(),
+      account_email: None,
+      group_name: None,
+      created_at_ms: 100,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: Some(90),
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: true,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
+    };
+    let mut acc2 = acc1.clone();
+    acc2.uuid = "u-2".to_string();
+    acc2.alias = "m2".to_string();
+
+    let listed = list_accounts_for_mcp_with_load(
+      &[acc1, acc2],
+      &[],
+      &[],
+      Some("muse"),
+      true,
+      None,
+      None,
+      None,
+      false,
+      1000,
+      None,
+      Some(&counts),
+    );
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["active_mcp_tasks"], 2);
+    assert_eq!(listed[1]["active_mcp_tasks"], 0);
+  }
+
+  #[test]
+  fn tool_schemas_expose_allow_thumbnail_fallback_on_all_headless_muse_tools() {
+    let tools = diehao_tools_to_mcp_list();
+    for tool_name in [
+      "diehao_ask_account",
+      "diehao_start_task",
+      "diehao_get_session_turn",
+      "diehao_resolve_session_approval",
+    ] {
+      let tool = tools
+        .iter()
+        .find(|t| t["name"] == tool_name)
+        .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+      assert_eq!(
+        tool["inputSchema"]["properties"]["allow_thumbnail_fallback"]["type"], "boolean",
+        "{tool_name} must expose boolean allow_thumbnail_fallback"
+      );
+    }
   }
 }

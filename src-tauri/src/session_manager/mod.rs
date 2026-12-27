@@ -96,6 +96,8 @@ mod group_chat;
 mod group_execution;
 mod media_cache;
 mod mcp_headless_bridge;
+#[cfg(desktop)]
+pub(crate) use mcp_headless_bridge::CachedMcpMediaItem;
 mod notes_desktop_tools;
 mod webview_lifecycle;
 

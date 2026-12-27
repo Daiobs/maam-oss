@@ -203,6 +203,7 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
   session_id: &str,
   request_node_id: &str,
   history_limit: usize,
+  allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
 ) -> MuseStrictTurnOutcome {
   if cookie_header.trim().is_empty() {
@@ -342,7 +343,7 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
       proxy_url,
       cookie_header,
       &analysis.cands,
-      true,
+      allow_thumbnail_fallback,
       max_media_bytes,
     )
     .await

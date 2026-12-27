@@ -1798,6 +1798,18 @@ impl MuseNoiseConn {
     max_bytes: usize,
     allow_thumbnail: bool,
   ) -> Option<(Vec<u8>, Option<String>)> {
+    self
+      .fetch_daemon_file_bytes_with_source(raw_path, max_bytes, allow_thumbnail)
+      .await
+      .map(|(bytes, mime, _)| (bytes, mime))
+  }
+
+  async fn fetch_daemon_file_bytes_with_source(
+    &mut self,
+    raw_path: &str,
+    max_bytes: usize,
+    allow_thumbnail: bool,
+  ) -> Option<(Vec<u8>, Option<String>, bool)> {
     let Some(rel) = normalize_muse_daemon_rel_path(raw_path) else {
       return None;
     };
@@ -1849,9 +1861,9 @@ impl MuseNoiseConn {
       {
         Ok((st, bytes)) if (200..300).contains(&st) => {
           let len = bytes.len();
-          if let Some(res) = extract_payload_bytes(bytes) {
-            eprintln!("[muse-media] fetched GET {} ({} bytes)", raw_endpoint, res.0.len());
-            return Some(res);
+          if let Some((payload, mime)) = extract_payload_bytes(bytes) {
+            eprintln!("[muse-media] fetched GET {} ({} bytes)", raw_endpoint, payload.len());
+            return Some((payload, mime, false));
           }
           eprintln!("[muse-media] GET {} returned {} empty/oversize ({} bytes)", raw_endpoint, st, len);
         }
@@ -1879,9 +1891,9 @@ impl MuseNoiseConn {
           .await
         {
           Ok((st, bytes)) if (200..300).contains(&st) => {
-            if let Some(res) = extract_payload_bytes(bytes) {
-              eprintln!("[muse-media] fetched POST /fs/read {} ({} bytes)", candidate_path, res.0.len());
-              return Some(res);
+            if let Some((payload, mime)) = extract_payload_bytes(bytes) {
+              eprintln!("[muse-media] fetched POST /fs/read {} ({} bytes)", candidate_path, payload.len());
+              return Some((payload, mime, false));
             }
           }
           Ok((st, _)) => eprintln!("[muse-media] POST /fs/read {} HTTP {}", candidate_path, st),
@@ -1910,9 +1922,9 @@ impl MuseNoiseConn {
           .await
         {
           if (200..300).contains(&st) {
-            if let Some(res) = extract_payload_bytes(bytes) {
-              eprintln!("[muse-media] fetched GET {} ({} bytes)", thumb_endpoint, res.0.len());
-              return Some(res);
+            if let Some((payload, mime)) = extract_payload_bytes(bytes) {
+              eprintln!("[muse-media] fetched GET {} ({} bytes)", thumb_endpoint, payload.len());
+              return Some((payload, mime, true));
             }
           }
         }
@@ -3139,7 +3151,8 @@ async fn connect_muse_noise_with_refresh(
     let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
       Ok(s) => s,
       Err(e) => {
-        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {e}"));
+        let safe_err = sanitize_muse_error_text(&e.to_string(), 400);
+        last_ws_err = Some(format!("Muse Noise 代理隧道建立失败: {safe_err}"));
         continue;
       }
     };
@@ -3152,7 +3165,8 @@ async fn connect_muse_noise_with_refresh(
     {
       Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
-        last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        let safe_err = sanitize_muse_error_text(&e.to_string(), 400);
+        last_ws_err = Some(format!("Muse Noise WS 连接失败: {safe_err}"));
         continue;
       }
       Err(_) => {
@@ -3558,6 +3572,80 @@ enum MuseMediaSource {
   HttpUrl(String),
 }
 
+pub(crate) fn sanitize_muse_error_text(raw: &str, max_chars: usize) -> String {
+  const SENSITIVE_KEYS: &[&str] = &[
+    "auth_token=",
+    "notary_token=",
+    "media_grant=",
+    "access_token=",
+    "x-amz-signature=",
+    "x-amz-credential=",
+    "x-amz-security-token=",
+    "token=",
+    "sig=",
+    "cookie=",
+  ];
+  let mut out = String::with_capacity(raw.len().min(max_chars.saturating_add(32)));
+  let bytes = raw.as_bytes();
+  let lower = raw.to_ascii_lowercase();
+  let mut i = 0usize;
+  while i < raw.len() {
+    let mut matched_key_len: Option<usize> = None;
+    for key in SENSITIVE_KEYS {
+      if lower[i..].starts_with(key) {
+        let prev_ok = i == 0
+          || matches!(
+            bytes[i - 1],
+            b'?'
+              | b'&'
+              | b';'
+              | b' '
+              | b'\t'
+              | b'\n'
+              | b'\r'
+              | b'"'
+              | b'\''
+              | b'('
+              | b'['
+              | b'{'
+              | b','
+          );
+        if prev_ok {
+          matched_key_len = Some(key.len());
+          break;
+        }
+      }
+    }
+    if let Some(klen) = matched_key_len {
+      out.push_str(&raw[i..i + klen]);
+      out.push_str("<redacted>");
+      i += klen;
+      while let Some(ch) = raw[i..].chars().next() {
+        if matches!(
+          ch,
+          '&' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';'
+        ) {
+          break;
+        }
+        i += ch.len_utf8();
+      }
+      continue;
+    }
+    if let Some(ch) = raw[i..].chars().next() {
+      out.push(ch);
+      i += ch.len_utf8();
+    } else {
+      break;
+    }
+  }
+  if max_chars > 0 && out.chars().count() > max_chars {
+    let truncated: String = out.chars().take(max_chars).collect();
+    format!("{truncated}…")
+  } else {
+    out
+  }
+}
+
 #[derive(Debug, Clone)]
 struct MuseMediaCandidate {
   dedup_key: String,
@@ -3566,6 +3654,8 @@ struct MuseMediaCandidate {
   name: Option<String>,
   source: MuseMediaSource,
   fallback_http_url: Option<String>,
+  fallback_thumbnail_url: Option<String>,
+  is_thumbnail_source: bool,
 }
 
 fn non_empty_json_str(v: Option<&Value>) -> Option<String> {
@@ -3662,6 +3752,12 @@ fn push_or_update_muse_candidate(
     if existing.fallback_http_url.is_none() {
       existing.fallback_http_url = cand.fallback_http_url;
     }
+    if existing.fallback_thumbnail_url.is_none() {
+      existing.fallback_thumbnail_url = cand.fallback_thumbnail_url;
+    }
+    if existing.is_thumbnail_source && !cand.is_thumbnail_source {
+      existing.is_thumbnail_source = false;
+    }
     if existing.mime_type.is_none() {
       existing.mime_type = cand.mime_type;
     }
@@ -3685,6 +3781,7 @@ fn push_daemon_candidate_from_path_with_fallback(
   hinted_mime: Option<&str>,
   hinted_name: Option<&str>,
   fallback_http_url: Option<String>,
+  fallback_thumbnail_url: Option<String>,
 ) {
   let Some(rel) = normalize_muse_daemon_rel_path(raw_path) else {
     return;
@@ -3717,6 +3814,8 @@ fn push_daemon_candidate_from_path_with_fallback(
         .or_else(|| rel.rsplit('/').next().filter(|s| !s.is_empty()).map(ToString::to_string)),
       source: MuseMediaSource::DaemonPath(rel),
       fallback_http_url,
+      fallback_thumbnail_url,
+      is_thumbnail_source: false,
     },
   );
 }
@@ -3737,6 +3836,7 @@ fn push_daemon_candidate_from_path(
     hinted_mime,
     hinted_name,
     None,
+    None,
   );
 }
 
@@ -3755,16 +3855,24 @@ fn parse_maybe_json_value(v: &Value) -> Option<Value> {
   }
 }
 
-fn extract_variants_from_media_obj(v: &Value) -> (Option<String>, Option<String>, Option<String>) {
+#[derive(Debug, Default)]
+struct ExtractedMuseVariants {
+  original_url: Option<String>,
+  thumbnail_url: Option<String>,
+  mime: Option<String>,
+  path_hint: Option<String>,
+}
+
+fn extract_variants_from_media_obj(v: &Value) -> ExtractedMuseVariants {
   let Some(parsed) = parse_maybe_json_value(v) else {
-    return (None, None, None);
+    return ExtractedMuseVariants::default();
   };
   let Some(obj) = parsed.as_object() else {
-    return (None, None, None);
+    return ExtractedMuseVariants::default();
   };
   if let Some(inner_media) = obj.get("media") {
     let inner = extract_variants_from_media_obj(inner_media);
-    if inner.0.is_some() {
+    if inner.original_url.is_some() || inner.thumbnail_url.is_some() {
       return inner;
     }
   }
@@ -3776,32 +3884,48 @@ fn extract_variants_from_media_obj(v: &Value) -> (Option<String>, Option<String>
       .or_else(|| obj.get("mimeType")),
   );
   let path_hint = non_empty_json_str(obj.get("path"));
-  let best_url = obj.get("variants").and_then(|var| {
-    non_empty_json_str(var.get("original"))
-      .or_else(|| non_empty_json_str(var.get("thumbnail")))
-      .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-  });
-  (best_url, mime, path_hint)
+  let (original_url, thumbnail_url) = obj
+    .get("variants")
+    .map(|var| {
+      let orig = non_empty_json_str(var.get("original"))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+      let thumb = non_empty_json_str(var.get("thumbnail"))
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+      (orig, thumb)
+    })
+    .unwrap_or((None, None));
+  ExtractedMuseVariants {
+    original_url,
+    thumbnail_url,
+    mime,
+    path_hint,
+  }
 }
 
-fn extract_variants_for_node(map: &serde_json::Map<String, Value>) -> (Option<String>, Option<String>, Option<String>) {
+fn extract_variants_for_node(map: &serde_json::Map<String, Value>) -> ExtractedMuseVariants {
   if let Some(var) = map.get("variants") {
-    if let Some(u) = non_empty_json_str(var.get("original"))
-      .or_else(|| non_empty_json_str(var.get("thumbnail")))
-      .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-    {
-      return (Some(u), None, None);
+    let orig = non_empty_json_str(var.get("original"))
+      .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    let thumb = non_empty_json_str(var.get("thumbnail"))
+      .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    if orig.is_some() || thumb.is_some() {
+      return ExtractedMuseVariants {
+        original_url: orig,
+        thumbnail_url: thumb,
+        mime: None,
+        path_hint: None,
+      };
     }
   }
   for k in ["media", "metadata"] {
     if let Some(child) = map.get(k) {
       let res = extract_variants_from_media_obj(child);
-      if res.0.is_some() {
+      if res.original_url.is_some() || res.thumbnail_url.is_some() {
         return res;
       }
     }
   }
-  (None, None, None)
+  ExtractedMuseVariants::default()
 }
 
 fn extract_media_paths_from_metadata_output(
@@ -3898,6 +4022,8 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
         name: path_str.rsplit('/').next().map(ToString::to_string),
         source: MuseMediaSource::HttpUrl(path_str.to_string()),
         fallback_http_url: None,
+        fallback_thumbnail_url: None,
+        is_thumbnail_source: false,
       });
     }
     let rel = normalize_muse_daemon_rel_path(path_str)?;
@@ -3911,6 +4037,8 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       name,
       source: MuseMediaSource::DaemonPath(rel),
       fallback_http_url: None,
+      fallback_thumbnail_url: None,
+      is_thumbnail_source: false,
     });
   }
   if low.starts_with("file:") {
@@ -3930,6 +4058,8 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
         name: path_str.rsplit('/').next().map(ToString::to_string),
         source: MuseMediaSource::HttpUrl(path_str.to_string()),
         fallback_http_url: None,
+        fallback_thumbnail_url: None,
+        is_thumbnail_source: false,
       });
     }
     let rel = normalize_muse_daemon_rel_path(path_str)?;
@@ -3940,6 +4070,8 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       name: rel.rsplit('/').next().filter(|s| !s.is_empty()).map(ToString::to_string),
       source: MuseMediaSource::DaemonPath(rel),
       fallback_http_url: None,
+      fallback_thumbnail_url: None,
+      is_thumbnail_source: false,
     });
   }
   if let Some((path_str, short_name)) = is_hex16_image_filename(trimmed) {
@@ -3953,6 +4085,8 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       name: Some(short_name),
       source: MuseMediaSource::DaemonPath(rel),
       fallback_http_url: None,
+      fallback_thumbnail_url: None,
+      is_thumbnail_source: false,
     });
   }
   None
@@ -4013,7 +4147,12 @@ fn collect_muse_media_recursive(
         .or_else(|| non_empty_json_str(map.get("kind")))
         .unwrap_or_default()
         .to_ascii_lowercase();
-      let (variant_url, variant_mime, variant_path) = extract_variants_for_node(map);
+      let ExtractedMuseVariants {
+        original_url: variant_url,
+        thumbnail_url: variant_thumb_url,
+        mime: variant_mime,
+        path_hint: variant_path,
+      } = extract_variants_for_node(map);
       let mime = non_empty_json_str(
         map
           .get("mime_type")
@@ -4157,6 +4296,8 @@ fn collect_muse_media_recursive(
             name: name.clone(),
             source: MuseMediaSource::DataUrl(data_url),
             fallback_http_url: variant_url.clone(),
+            fallback_thumbnail_url: variant_thumb_url.clone(),
+            is_thumbnail_source: false,
           },
         );
         handled_source = true;
@@ -4177,6 +4318,8 @@ fn collect_muse_media_recursive(
                 name: name.clone(),
                 source: MuseMediaSource::DataUrl(u),
                 fallback_http_url: variant_url.clone(),
+                fallback_thumbnail_url: variant_thumb_url.clone(),
+                is_thumbnail_source: false,
               },
             );
             handled_source = true;
@@ -4189,6 +4332,7 @@ fn collect_muse_media_recursive(
               effective_mime.as_deref(),
               name.as_deref(),
               variant_url.clone(),
+              variant_thumb_url.clone(),
             );
             handled_source = true;
           } else if u.starts_with("https://") || u.starts_with("http://") {
@@ -4222,6 +4366,8 @@ fn collect_muse_media_recursive(
                   name: name.clone(),
                   source: MuseMediaSource::HttpUrl(u),
                   fallback_http_url: variant_url.clone(),
+                  fallback_thumbnail_url: variant_thumb_url.clone(),
+                  is_thumbnail_source: false,
                 },
               );
               handled_source = true;
@@ -4240,7 +4386,8 @@ fn collect_muse_media_recursive(
             || map.get("image_path").is_some()
             || map.get("media_path").is_some()
             || map.get("video_path").is_some()
-            || variant_url.is_some();
+            || variant_url.is_some()
+            || variant_thumb_url.is_some();
           if is_media_ref {
             push_daemon_candidate_from_path_with_fallback(
               out,
@@ -4250,6 +4397,7 @@ fn collect_muse_media_recursive(
               effective_mime.as_deref(),
               name.as_deref(),
               variant_url.clone(),
+              variant_thumb_url.clone(),
             );
             handled_source = true;
           }
@@ -4257,32 +4405,45 @@ fn collect_muse_media_recursive(
       }
 
       if !handled_source {
-        if let Some(vurl) = variant_url {
-          let inferred = classify_media_kind(&vurl, effective_mime.as_deref(), name.as_deref());
-          let kind = if inferred == "file" {
-            if ptype == "video" {
+        if let Some((vurl, is_thumb)) = variant_url
+          .map(|u| (u, false))
+          .or_else(|| variant_thumb_url.map(|u| (u, true)))
+        {
+          // If this thumbnail URL was already captured as fallback_thumbnail_url on a parent
+          // candidate (e.g. a video DaemonPath resource), do NOT emit a second standalone image candidate.
+          let already_captured_as_fallback = is_thumb
+            && out
+              .iter()
+              .any(|c| c.fallback_thumbnail_url.as_deref() == Some(vurl.as_str()));
+          if !already_captured_as_fallback {
+            let inferred = classify_media_kind(&vurl, effective_mime.as_deref(), name.as_deref());
+            // Explicit node kind ("video" / "audio") takes precedence over URL extension
+            // (so a video node whose only variant is a .jpg cover stays kind="video").
+            let kind = if ptype == "video" {
               "video"
             } else if ptype == "audio" {
               "audio"
-            } else {
+            } else if inferred == "file" {
               "image"
+            } else {
+              inferred
             }
-          } else {
-            inferred
+            .to_string();
+            push_or_update_muse_candidate(
+              out,
+              seen,
+              MuseMediaCandidate {
+                dedup_key: format!("url:{vurl}"),
+                kind,
+                mime_type: effective_mime.clone(),
+                name: name.clone(),
+                source: MuseMediaSource::HttpUrl(vurl),
+                fallback_http_url: None,
+                fallback_thumbnail_url: None,
+                is_thumbnail_source: is_thumb,
+              },
+            );
           }
-          .to_string();
-          push_or_update_muse_candidate(
-            out,
-            seen,
-            MuseMediaCandidate {
-              dedup_key: format!("url:{vurl}"),
-              kind,
-              mime_type: effective_mime.clone(),
-              name: name.clone(),
-              source: MuseMediaSource::HttpUrl(vurl),
-              fallback_http_url: None,
-            },
-          );
         }
       }
 
@@ -5619,6 +5780,8 @@ async fn finalize_muse_reply_media(
         name: item.name.clone(),
         source,
         fallback_http_url: None,
+        fallback_thumbnail_url: None,
+        is_thumbnail_source: false,
       });
     }
     if !state.studio_no_thumb
@@ -9498,10 +9661,12 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
       return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
     }
     MuseDecideOutcome::HttpError(status, resp_val) => {
-      return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {resp_val}"));
+      let safe_val = sanitize_muse_error_text(&resp_val.to_string(), 400);
+      return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {safe_val}"));
     }
     MuseDecideOutcome::TransportError(e) => {
-      return ProtocolOutcome::FallbackWebView(format!("Muse 提交审批失败: {e}"));
+      let safe_err = sanitize_muse_error_text(&e, 400);
+      return ProtocolOutcome::FallbackWebView(format!("Muse 提交审批失败: {safe_err}"));
     }
   }
 
@@ -10016,6 +10181,7 @@ pub(crate) struct MuseStudioMediaItem {
   pub remote_path: Option<String>,
   pub remote_url: Option<String>,
   pub bytes: Option<Vec<u8>>,
+  pub source_variant: Option<String>,
   pub download_error: Option<String>,
 }
 
@@ -10155,6 +10321,7 @@ async fn resolve_studio_single_candidate(
             remote_path: None,
             remote_url: None,
             bytes: Some(bytes),
+            source_variant: Some("inline".to_string()),
             download_error: None,
           },
           Ok(_) => MuseStudioMediaItem {
@@ -10164,6 +10331,7 @@ async fn resolve_studio_single_candidate(
             remote_path: None,
             remote_url: None,
             bytes: None,
+            source_variant: Some("inline".to_string()),
             download_error: Some("内联媒体体积超限或为空".to_string()),
           },
           Err(e) => MuseStudioMediaItem {
@@ -10173,6 +10341,7 @@ async fn resolve_studio_single_candidate(
             remote_path: None,
             remote_url: None,
             bytes: None,
+            source_variant: Some("inline".to_string()),
             download_error: Some(format!("解码内联媒体失败: {e}")),
           },
         }
@@ -10184,13 +10353,15 @@ async fn resolve_studio_single_candidate(
           remote_path: None,
           remote_url: None,
           bytes: None,
+          source_variant: Some("inline".to_string()),
           download_error: Some("无效的 data URL".to_string()),
         }
       }
     }
     MuseMediaSource::DaemonPath(path) => {
+      let allow_image_thumb = allow_thumbnail_fallback && cand.kind == "image";
       let mut fetched = conn
-        .fetch_daemon_file_bytes(path, max_bytes, allow_thumbnail_fallback && cand.kind == "image")
+        .fetch_daemon_file_bytes_with_source(path, max_bytes, allow_image_thumb)
         .await;
       if fetched.is_none() {
         if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
@@ -10198,22 +10369,24 @@ async fn resolve_studio_single_candidate(
             connect_muse_noise(&client, proxy_url, cookie_header).await
           {
             fetched = fresh_conn
-              .fetch_daemon_file_bytes(
-                path,
-                max_bytes,
-                allow_thumbnail_fallback && cand.kind == "image",
-              )
+              .fetch_daemon_file_bytes_with_source(path, max_bytes, allow_image_thumb)
               .await;
             *conn = fresh_conn;
           }
         }
       }
-      if let Some((bytes, detected_mime)) = fetched {
-        let mime = cand
-          .mime_type
-          .clone()
-          .or(detected_mime)
-          .or_else(|| infer_mime_from_ext(path).map(ToString::to_string));
+      if let Some((bytes, detected_mime, is_thumb)) = fetched {
+        let mime = if is_thumb {
+          detected_mime
+            .or_else(|| cand.mime_type.clone())
+            .or_else(|| infer_mime_from_ext(path).map(ToString::to_string))
+        } else {
+          cand
+            .mime_type
+            .clone()
+            .or(detected_mime)
+            .or_else(|| infer_mime_from_ext(path).map(ToString::to_string))
+        };
         MuseStudioMediaItem {
           kind: cand.kind.clone(),
           name: cand.name.clone().or_else(|| {
@@ -10228,9 +10401,11 @@ async fn resolve_studio_single_candidate(
           remote_path: Some(path.clone()),
           remote_url: cand.fallback_http_url.clone(),
           bytes: Some(bytes),
+          source_variant: Some(if is_thumb { "thumbnail" } else { "original" }.to_string()),
           download_error: None,
         }
       } else if let Some(ref fallback_url) = cand.fallback_http_url {
+        // fallback_http_url is strictly variants.original (never variants.thumbnail).
         let fallback_mime = cand
           .mime_type
           .as_deref()
@@ -10246,7 +10421,41 @@ async fn resolve_studio_single_candidate(
             remote_path: Some(path.clone()),
             remote_url: Some(fallback_url.clone()),
             bytes: Some(bytes),
+            source_variant: Some("original".to_string()),
             download_error: None,
+          }
+        } else if allow_image_thumb {
+          if let Some(ref thumb_url) = cand.fallback_thumbnail_url {
+            if let Some((bytes, mime)) = fetch_muse_http_bytes(
+              proxy_url,
+              cookie_header,
+              thumb_url,
+              "image/webp",
+              max_bytes,
+            )
+            .await
+            {
+              return MuseStudioMediaItem {
+                kind: cand.kind.clone(),
+                name: cand.name.clone(),
+                mime_type: Some(mime),
+                remote_path: Some(path.clone()),
+                remote_url: Some(thumb_url.clone()),
+                bytes: Some(bytes),
+                source_variant: Some("thumbnail".to_string()),
+                download_error: None,
+              };
+            }
+          }
+          MuseStudioMediaItem {
+            kind: cand.kind.clone(),
+            name: cand.name.clone(),
+            mime_type: cand.mime_type.clone(),
+            remote_path: Some(path.clone()),
+            remote_url: Some(fallback_url.clone()),
+            bytes: None,
+            source_variant: None,
+            download_error: Some(format!("拉取 Muse 远端原件失败: {path}")),
           }
         } else {
           MuseStudioMediaItem {
@@ -10256,7 +10465,37 @@ async fn resolve_studio_single_candidate(
             remote_path: Some(path.clone()),
             remote_url: Some(fallback_url.clone()),
             bytes: None,
+            source_variant: None,
             download_error: Some(format!("拉取 Muse 远端原件失败: {path}")),
+          }
+        }
+      } else if allow_image_thumb && cand.fallback_thumbnail_url.is_some() {
+        // Only image candidates with allow_thumbnail_fallback=true may fall back to variants.thumbnail;
+        // video candidates NEVER silently fall back to JPEG/WebP cover thumbnails.
+        let thumb_url = cand.fallback_thumbnail_url.as_ref().unwrap();
+        if let Some((bytes, mime)) =
+          fetch_muse_http_bytes(proxy_url, cookie_header, thumb_url, "image/webp", max_bytes).await
+        {
+          MuseStudioMediaItem {
+            kind: cand.kind.clone(),
+            name: cand.name.clone(),
+            mime_type: Some(mime),
+            remote_path: Some(path.clone()),
+            remote_url: Some(thumb_url.clone()),
+            bytes: Some(bytes),
+            source_variant: Some("thumbnail".to_string()),
+            download_error: None,
+          }
+        } else {
+          MuseStudioMediaItem {
+            kind: cand.kind.clone(),
+            name: cand.name.clone(),
+            mime_type: cand.mime_type.clone(),
+            remote_path: Some(path.clone()),
+            remote_url: Some(thumb_url.clone()),
+            bytes: None,
+            source_variant: None,
+            download_error: Some(format!("读取 Muse Daemon 原件及缩略图均失败: {path}")),
           }
         }
       } else {
@@ -10267,16 +10506,33 @@ async fn resolve_studio_single_candidate(
           remote_path: Some(path.clone()),
           remote_url: None,
           bytes: None,
+          source_variant: None,
           download_error: Some(format!("读取 Muse Daemon 原件失败: {path}")),
         }
       }
     }
     MuseMediaSource::HttpUrl(url) => {
-      if !crate::protocol_client::is_provider_first_party_media_url(
+      if cand.is_thumbnail_source && (!allow_thumbnail_fallback || cand.kind == "video") {
+        return MuseStudioMediaItem {
+          kind: cand.kind.clone(),
+          name: cand.name.clone(),
+          mime_type: cand.mime_type.clone(),
+          remote_path: None,
+          remote_url: Some(url.clone()),
+          bytes: None,
+          source_variant: Some("thumbnail".to_string()),
+          download_error: Some(if cand.kind == "video" {
+            "视频候选缺少原件地址（已拒绝使用封面缩略图冒充视频）".to_string()
+          } else {
+            "已禁用缩略图回退且缺少原件地址".to_string()
+          }),
+        };
+      }
+      let is_first_party = crate::protocol_client::is_provider_first_party_media_url(
         &crate::providers::ProviderId::muse(),
         url,
-      ) && headless::is_html_webpage_http_url(url, cand.mime_type.as_deref())
-      {
+      );
+      if !is_first_party && headless::is_html_webpage_http_url(url, cand.mime_type.as_deref()) {
         MuseStudioMediaItem {
           kind: "document".to_string(),
           name: cand.name.clone(),
@@ -10284,6 +10540,7 @@ async fn resolve_studio_single_candidate(
           remote_path: None,
           remote_url: Some(url.clone()),
           bytes: None,
+          source_variant: Some("external_url".to_string()),
           download_error: None,
         }
       } else {
@@ -10295,6 +10552,13 @@ async fn resolve_studio_single_candidate(
         if let Some((bytes, mime)) =
           fetch_muse_http_bytes(proxy_url, cookie_header, url, fallback_mime, max_bytes).await
         {
+          let variant = if cand.is_thumbnail_source {
+            "thumbnail"
+          } else if is_first_party {
+            "original"
+          } else {
+            "external_url"
+          };
           MuseStudioMediaItem {
             kind: cand.kind.clone(),
             name: cand.name.clone(),
@@ -10302,6 +10566,7 @@ async fn resolve_studio_single_candidate(
             remote_path: None,
             remote_url: Some(url.clone()),
             bytes: Some(bytes),
+            source_variant: Some(variant.to_string()),
             download_error: None,
           }
         } else {
@@ -10312,7 +10577,11 @@ async fn resolve_studio_single_candidate(
             remote_path: None,
             remote_url: Some(url.clone()),
             bytes: None,
-            download_error: Some(format!("下载 HTTP 原件失败: {url}")),
+            source_variant: None,
+            download_error: Some(format!(
+              "下载 HTTP 原件失败: {}",
+              sanitize_muse_error_text(url, 240)
+            )),
           }
         }
       }
@@ -10427,6 +10696,8 @@ fn collect_studio_candidates_and_text_from_entries(
         name: item.name,
         source,
         fallback_http_url: None,
+        fallback_thumbnail_url: None,
+        is_thumbnail_source: false,
       },
     );
   }
@@ -10691,7 +10962,9 @@ where
       Some(stream_sid),
       params.auto_approve.then_some(&inline_auto),
       params.hard_timeout_secs,
-      !params.allow_thumbnail_fallback,
+      // Always skip in-stream media downloads: collect_studio_media_items downloads
+      // right after stream completion (avoids 2x download bandwidth/RAM & %TEMP% leaks).
+      true,
       params.expected_media_kind.as_deref(),
     )
     .await;
@@ -10842,17 +11115,19 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
       return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
     }
     MuseDecideOutcome::HttpError(st, val) => {
+      let safe_val = sanitize_muse_error_text(&val.to_string(), 400);
       return MuseStudioOutcome::NeedsVerify {
         session_id: clean_sid.to_string(),
         request_node_id: request_node_id.to_string(),
-        reason: format!("Muse 审批提交返回 HTTP {st}: {val}"),
+        reason: format!("Muse 审批提交返回 HTTP {st}: {safe_val}"),
       };
     }
     MuseDecideOutcome::TransportError(e) => {
+      let safe_err = sanitize_muse_error_text(&e, 400);
       return MuseStudioOutcome::NeedsVerify {
         session_id: clean_sid.to_string(),
         request_node_id: request_node_id.to_string(),
-        reason: format!("Muse 提交审批失败: {e}"),
+        reason: format!("Muse 提交审批失败: {safe_err}"),
       };
     }
   }
@@ -10870,7 +11145,8 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     None,
     None,
     hard_timeout_secs,
-    !allow_thumbnail_fallback,
+    // Always skip in-stream media downloads: collect_studio_media_items downloads right after.
+    true,
     expected_media_kind,
     None,
     is_muse_negative_decision(decision),
@@ -13010,5 +13286,112 @@ mod tests {
       default_studio_approval_picker(&safe).as_deref(),
       Some("allow_once")
     );
+  }
+
+  #[test]
+  fn extract_variants_separates_original_and_thumbnail_and_protects_video() {
+    let cover_url = "https://cdn.example.com/cover.jpg?media_grant=secret_cover";
+    let video_with_thumb_only = serde_json::json!({
+      "event": "delta.presentation",
+      "payload": {
+        "data": {
+          "resources": [{
+            "kind": "video",
+            "uri": "sandbox://workspace/clip.mp4",
+            "mime_type": "video/mp4",
+            "metadata": serde_json::json!({
+              "media": {
+                "path": "workspace/clip.mp4",
+                "kind": "video",
+                "mime_type": "video/mp4",
+                "variants": {
+                  "thumbnail": cover_url
+                }
+              }
+            }).to_string()
+          }]
+        }
+      }
+    });
+    let cands = collect_muse_media_candidates(&video_with_thumb_only);
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].kind, "video");
+    assert!(matches!(cands[0].source, MuseMediaSource::DaemonPath(ref p) if p == "workspace/clip.mp4"));
+    // Crucial: variants.thumbnail MUST NOT populate fallback_http_url (original-only slot).
+    assert_eq!(cands[0].fallback_http_url, None);
+    assert_eq!(cands[0].fallback_thumbnail_url.as_deref(), Some(cover_url));
+    assert!(!cands[0].is_thumbnail_source);
+
+    let thumb_only_node = serde_json::json!({
+      "media": {
+        "variants": { "thumbnail": cover_url }
+      }
+    });
+    let thumb_cands = collect_muse_media_candidates(&thumb_only_node);
+    assert_eq!(thumb_cands.len(), 1);
+    assert!(thumb_cands[0].is_thumbnail_source);
+
+    let orig_and_thumb_node = serde_json::json!({
+      "media": {
+        "variants": {
+          "original": "https://cdn.example.com/full.png?media_grant=secret_orig",
+          "thumbnail": cover_url
+        }
+      }
+    });
+    let orig_cands = collect_muse_media_candidates(&orig_and_thumb_node);
+    assert_eq!(orig_cands.len(), 1);
+    assert!(!orig_cands[0].is_thumbnail_source);
+    assert!(matches!(
+      orig_cands[0].source,
+      MuseMediaSource::HttpUrl(ref u) if u.contains("/full.png")
+    ));
+
+    // Thumbnail-only video node without mime_type must preserve kind="video" (never downgrade to image).
+    let video_thumb_only_node = serde_json::json!({
+      "kind": "video",
+      "variants": { "thumbnail": cover_url }
+    });
+    let vt_cands = collect_muse_media_candidates(&video_thumb_only_node);
+    assert_eq!(vt_cands.len(), 1);
+    assert_eq!(vt_cands[0].kind, "video");
+    assert!(vt_cands[0].is_thumbnail_source);
+
+    // Nested metadata.media.variants.thumbnail without repeating "path" must NOT emit a duplicate standalone image candidate.
+    let video_nested_no_inner_path = serde_json::json!({
+      "kind": "video",
+      "uri": "sandbox://workspace/clip2.mp4",
+      "mime_type": "video/mp4",
+      "metadata": {
+        "media": {
+          "variants": { "thumbnail": cover_url }
+        }
+      }
+    });
+    let vn_cands = collect_muse_media_candidates(&video_nested_no_inner_path);
+    assert_eq!(vn_cands.len(), 1, "must not duplicate video cover as standalone image");
+    assert_eq!(vn_cands[0].kind, "video");
+    assert_eq!(vn_cands[0].fallback_http_url, None);
+    assert_eq!(vn_cands[0].fallback_thumbnail_url.as_deref(), Some(cover_url));
+  }
+
+  #[test]
+  fn sanitize_muse_error_text_strips_tokens_and_truncates_utf8_safely() {
+    let raw = "WS failed for wss://hatch.example.com/v1/noise?vm_id=vm1&auth_token=TOP_SECRET_1&notary_token=TOP_SECRET_2&app_id=hatch-web and https://vm.example.com/a.png?media_grant=GRANT_99&X-Amz-Signature=SIG_88";
+    let clean = sanitize_muse_error_text(raw, 400);
+    assert!(!clean.contains("TOP_SECRET_1"), "leaked auth_token: {clean}");
+    assert!(!clean.contains("TOP_SECRET_2"), "leaked notary_token: {clean}");
+    assert!(!clean.contains("GRANT_99"), "leaked media_grant: {clean}");
+    assert!(!clean.contains("SIG_88"), "leaked X-Amz-Signature: {clean}");
+    assert!(clean.contains("auth_token=<redacted>"));
+    assert!(clean.contains("notary_token=<redacted>"));
+    assert!(clean.contains("media_grant=<redacted>"));
+    assert!(clean.contains("X-Amz-Signature=<redacted>"));
+    assert!(clean.contains("app_id=hatch-web"));
+
+    let zh = format!("审批失败返回原始错误：{}", "测".repeat(50));
+    let trunc = sanitize_muse_error_text(&zh, 20);
+    assert!(trunc.ends_with('…'));
+    assert_eq!(trunc.chars().count(), 21);
   }
 }

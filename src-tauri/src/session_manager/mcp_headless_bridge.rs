@@ -7,6 +7,61 @@ pub(crate) struct MuseProtocolContext {
   pub default_auto_approve: bool,
 }
 
+#[cfg(desktop)]
+#[derive(Debug, Clone)]
+pub(crate) struct CachedMcpMediaItem {
+  pub attachment: GroupMediaAttachment,
+  pub source_variant: Option<String>,
+  pub download_error: Option<String>,
+}
+
+#[cfg(any(desktop, test))]
+fn resolve_cache_mime_and_ext(
+  bytes: &[u8],
+  initial_mime: Option<String>,
+  name: Option<&str>,
+  url_or_path: &str,
+) -> (Option<String>, &'static str) {
+  let mut mime = initial_mime;
+  let magic_mime = SessionManager::detect_media_mime_from_magic(bytes);
+  let mut ext_name_hint = name;
+  let mut ext_url_hint = url_or_path;
+  if let Some(actual_mime) = magic_mime {
+    let mime_disagrees = mime
+      .as_deref()
+      .is_none_or(|m| !m.trim().eq_ignore_ascii_case(actual_mime));
+    if mime_disagrees {
+      mime = Some(actual_mime.to_string());
+    }
+    let hint_conflicts = |raw: &str| {
+      let clean = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+      let guessed = SessionManager::mime_from_cache_filename(clean);
+      let guessed_clean = guessed.split(';').next().unwrap_or(guessed).trim();
+      guessed_clean != "application/octet-stream"
+        && !guessed_clean.eq_ignore_ascii_case(actual_mime)
+    };
+    if ext_name_hint.is_some_and(hint_conflicts) {
+      ext_name_hint = None;
+    }
+    if hint_conflicts(ext_url_hint) {
+      ext_url_hint = "";
+    }
+  } else if mime
+    .as_deref()
+    .map(str::trim)
+    .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("application/octet-stream"))
+  {
+    if let Some(n) = name {
+      let guessed = SessionManager::mime_from_cache_filename(n);
+      if guessed != "application/octet-stream" {
+        mime = Some(guessed.split(';').next().unwrap_or(guessed).trim().to_string());
+      }
+    }
+  }
+  let ext = SessionManager::safe_media_cache_ext(mime.as_deref(), ext_name_hint, ext_url_hint);
+  (mime, ext)
+}
+
 static LAST_MCP_MEDIA_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
 const MCP_MEDIA_PRUNE_INTERVAL_MS: u64 = 30_000;
 
@@ -144,10 +199,11 @@ impl SessionManager {
     })
   }
 
+  #[cfg(desktop)]
   pub(crate) async fn cache_studio_media_items_for_mcp(
     &self,
     items: Vec<crate::protocol_muse::MuseStudioMediaItem>,
-  ) -> Vec<GroupMediaAttachment> {
+  ) -> Vec<CachedMcpMediaItem> {
     if items.is_empty() {
       return Vec::new();
     }
@@ -167,35 +223,34 @@ impl SessionManager {
         .unwrap_or("");
       let mut mime = item.mime_type.clone();
       let name = item.name.clone();
+      let source_variant = item.source_variant.clone();
+      let mut download_error = item.download_error.clone();
       let mut local_path: Option<String> = None;
       let mut size_bytes: Option<u64> = None;
       let mut text_preview: Option<String> = None;
       if let Some(bytes) = item.bytes.filter(|b| !b.is_empty()) {
-        if mime
-          .as_deref()
-          .map(str::trim)
-          .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("application/octet-stream"))
-        {
-          if let Some(ref n) = name {
-            let guessed = Self::mime_from_cache_filename(n);
-            if guessed != "application/octet-stream" {
-              mime = Some(guessed.split(';').next().unwrap_or(guessed).trim().to_string());
-            }
-          }
-        }
-        let ext = Self::safe_media_cache_ext(mime.as_deref(), name.as_deref(), url_or_path);
+        let (resolved_mime, ext) =
+          resolve_cache_mime_and_ext(&bytes, mime, name.as_deref(), url_or_path);
+        mime = resolved_mime;
         let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
         let cache_path = cache_dir.join(&cache_name);
-        if Self::write_media_bytes_atomic(&cache_dir, &cache_path, &bytes).is_ok() {
-          wrote_file = true;
-          size_bytes = Some(bytes.len() as u64);
-          text_preview = Self::extract_utf8_text_preview(
-            &bytes,
-            mime.as_deref(),
-            name.as_deref(),
-            url_or_path,
-          );
-          local_path = Some(cache_name);
+        match Self::write_media_bytes_atomic(&cache_dir, &cache_path, &bytes) {
+          Ok(()) => {
+            wrote_file = true;
+            size_bytes = Some(bytes.len() as u64);
+            text_preview = Self::extract_utf8_text_preview(
+              &bytes,
+              mime.as_deref(),
+              name.as_deref(),
+              url_or_path,
+            );
+            local_path = Some(cache_name);
+          }
+          Err(err) => {
+            if download_error.is_none() {
+              download_error = Some(format!("写入本地媒体缓存失败: {err}"));
+            }
+          }
         }
       }
       let refined_kind =
@@ -205,15 +260,19 @@ impl SessionManager {
       } else {
         item.kind
       };
-      out.push(GroupMediaAttachment {
-        kind,
-        url: item.remote_url.unwrap_or_default(),
-        mime_type: mime,
-        name,
-        local_path,
-        text_preview,
-        size_bytes,
-        sync_blob_sha256: None,
+      out.push(CachedMcpMediaItem {
+        attachment: GroupMediaAttachment {
+          kind,
+          url: item.remote_url.unwrap_or_default(),
+          mime_type: mime,
+          name,
+          local_path,
+          text_preview,
+          size_bytes,
+          sync_blob_sha256: None,
+        },
+        source_variant,
+        download_error,
       });
     }
     if wrote_file {
@@ -231,5 +290,51 @@ impl SessionManager {
       }
     }
     out
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::resolve_cache_mime_and_ext;
+
+  #[test]
+  fn resolve_cache_mime_and_ext_prevents_extension_spoofing_and_preserves_unnamed_docs() {
+    // JPEG bytes masquerading behind .mp4 URL + extensionless name must be saved as .jpg (never .mp4).
+    let (mime1, ext1) = resolve_cache_mime_and_ext(
+      b"\xFF\xD8\xFF\xE0\x00\x10JFIF",
+      Some("video/mp4".to_string()),
+      Some("preview"),
+      "workspace/clip.mp4",
+    );
+    assert_eq!(mime1.as_deref(), Some("image/jpeg"));
+    assert_eq!(ext1, "jpg");
+
+    // JPEG thumbnail of rain.png must be saved as .jpg (never .png).
+    let (mime2, ext2) = resolve_cache_mime_and_ext(
+      b"\xFF\xD8\xFF\xE0\x00\x10JFIF",
+      Some("image/png".to_string()),
+      Some("rain.png"),
+      "workspace/rain.png",
+    );
+    assert_eq!(mime2.as_deref(), Some("image/jpeg"));
+    assert_eq!(ext2, "jpg");
+
+    // Unnamed non-magic document (CSV) must still infer .csv from url_or_path (no .bin regression).
+    let (_, ext3) = resolve_cache_mime_and_ext(
+      b"col1,col2\n1,2\n",
+      None,
+      None,
+      "workspace/report.csv",
+    );
+    assert_eq!(ext3, "csv");
+
+    // HEIC ftyp brand must NOT be misclassified as video/mp4.
+    let (mime4, _) = resolve_cache_mime_and_ext(
+      b"\x00\x00\x00\x18ftypheic\x00\x00",
+      None,
+      Some("photo.heic"),
+      "workspace/photo.heic",
+    );
+    assert_eq!(mime4.as_deref(), Some("image/heic"));
   }
 }

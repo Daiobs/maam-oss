@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.15-oss.5)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.15-oss.6)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.5"
+            tag="v${cfg_version}-oss.6"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -120,7 +120,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.5"
+            tag="v${cfg_version}-oss.6"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -257,25 +257,30 @@ jobs:
           win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
-          ## 叠号 OSS 安全加固与审批收口构建 (__TAG__)
+          ## 叠号 OSS Headless 媒体保真、幂等与多端负载观测构建 (__TAG__)
 
           基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），聚焦 **「按需同步上游底层协议 + 业务中立的高并发 Headless MCP 网关层」**。
 
-          ### 本版安全修复与收口（__TAG__）
-          1. **根除审批意图反转（P0 安全修复）**：
-             - 修复 `protocol_muse.rs` 中 `resolve_studio_muse_approval_and_resume` 与 `decide_muse_approval_reliable` 在 HTTP 400/422 兼容重试时将 `deny_always` 等拒绝决策错误降级为 `allow_once` 的安全缺陷；
-             - 拒绝/负向或未知审批决策永不降级为允许，仅对同语义重试或清除 revision 重试，且消除首轮已归一化为 `allow_once` 时的多余同 revision RTT；
-             - 同源加固自动审批选择器（Muse / Hark / 群聊编排 / WebView 注入脚本），杜绝选中或兜底命中拒绝/危险操作选项。
-          2. **统一审批极性判定与白名单延续门控**：
-             - 将 `session_manager::is_negative_approval_decision` 收敛为跨 `session_manager` / `protocol_muse` / `protocol_hark` 单一事实源，补齐空格/连字符分词否定（如 `not allow`、`not approve`、`don't approve`、`Always not allowed` 等）及 JSON `{"approved":false}` 识别；
-             - 新增 Fail-Closed 正向白名单 `is_positive_approval_decision` 驱动 `direct_chat.rs` 中 `auto_approve` 延续判定（完整兼容 Hark JSON 卡片载荷 `{"approved":true,"secretId":"..."}` 与常见中英文正向指令），同步修正 `direct_chat.rs` / `cloud_sync.rs` 残留的 `contains("deny")` UI 文案分支。
-          3. **发版防覆写与版本元数据对齐**：
-             - 更新 `updater.rs` 的 `FALLBACK_FORK_VERSION` 至 `0.9.15-oss.5`；
-             - `.github/workflows/oss-release.yml` 在 `workflow_dispatch` 且 `publish_release=true` 时若未显式提供 `release_tag` 立即 Fail-Closed 拒绝发布，杜绝误覆写历史 Release 资产。
+          ### 本版核心修复与增强（__TAG__）
+          1. **消除隔离通道双倍媒体下载与 `%TEMP%` 视频泄漏（P0-1）**：
+             - 修复 `send_studio_muse_request` 与 `resolve_studio_muse_approval_and_resume` 中 `studio_no_thumb` 布尔反转缺陷，避免流式阶段重复下载并遗留 `%TEMP%\diehao-muse-media-*.mp4` 临时文件，多号视频并发下载带宽与内存峰值直接减半。
+          2. **媒体原件保真、`source_variant`/`download_error` 透出与严格原件开关（P0-2）**：
+             - 分离 `variants.original` 与 `variants.thumbnail`，严禁视频候选回退到 JPEG/WebP 封面或按 `.mp4` 落盘；缓存落盘依据文件头魔数修正冲突扩展名；
+             - 隔离会话/回查返回体 `media[]` 向后兼容新增 `source_variant`（`original`/`thumbnail`/`inline`/`external_url`）与 `download_error` 字段，不再静默吞没下载失败原因；
+             - `diehao_ask_account`、`diehao_start_task`、`diehao_get_session_turn`、`diehao_resolve_session_approval` 新增可选参数 `allow_thumbnail_fallback`（默认 `true` 兼容既有调用，传 `false` 严格拒用缩略图回退）；
+             - 修正 `classify_mcp_error_kind` 不再把 `local_path=null` 的失败占位误判为已送达视频/媒体。
+          3. **并发防重原子化、截断语义与取消/审批边界收口（P0-3）**：
+             - 新增 `try_reserve_isolated_session_task` 在单次锁内完成 `(account_uuid, session_id, request_node_id)` 查重与占位，彻底消除并发三元组 TOCTOU 双发竞态，并在审批续跑后按最新创建时间确定性去重；
+             - `diehao_get_session_turn` 在 `history_truncated=true` 且未命中时返回 `submitted: null` 与 `error_kind: "history_truncated"`，防止误判未发送触发双扣；检出视频额度耗尽时同步写入账号冷却；
+             - 修复流式后置 401/403 误覆写 `submitted=false` 缺陷；`diehao_cancel_task` 对已结束或 `waiting_approval` 任务如实返回 `cancelled: false` 及 `reason`。
+          4. **敏感错误串脱敏（P0-4）与多客户端在途负载只读观测（P1-1）**：
+             - 对 Noise WS 建连报错、审批 HTTP 错误体及 HTTP 媒体下载失败信息统一剥离 `auth_token` / `notary_token` / `media_grant` 等敏感 query 参数并限长截断；
+             - `diehao_list_accounts` 新增只读聚合字段 `active_mcp_tasks`，支持同机多个 MCP 客户端零冲突感知彼此账号在途负载。
 
           ### 既有核心能力基线
-          - **长期 Rebase 友好模块解耦 + 高并发 Headless MCP 网关（v0.9.15-oss.4 基线）**：200MB 流式分片附件直传、跳过外链网页 180s 盲下、同账号多隔离会话真并发与投递前 Noise WS 断线重连、任务淘汰保护与 `Notify` 唤醒、回环 HTTP/1.1 Keep-Alive 与零密钥审计日志；
-          - **隔离与稳定性基线**：独立标识 `com.daiobs.maam-oss` 与 100% 数据目录隔离、延迟 Cookie 冷启动修复与批量导入灰号自动补探、`.maam` 导入默认合并代理池、`Daiobs/maam-oss` 白名单 SHA-256 自动更新、静态代理池故障接管（`proxy_failover.rs`）与完整 Headless 隔离会话工具族。
+          - **审批安全加固（v0.9.15-oss.5 基线）**：根除审批 400/422 意图反转、跨模块统一负向/正向审批极性判定、消除冗余 RTT 与 CI 空 tag 防覆写守卫；
+          - **高并发 Headless MCP 网关（v0.9.15-oss.4 基线）**：200MB 流式分片附件直传、跳过外链网页 180s 盲下、同账号多隔离会话真并发与投递前断线重连、任务淘汰保护与 `Notify` 唤醒、回环 HTTP/1.1 Keep-Alive 与零密钥审计日志；
+          - **隔离与稳定性基线**：独立标识 `com.daiobs.maam-oss` 与 100% 数据目录隔离、静态代理池故障接管（`proxy_failover.rs`）与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

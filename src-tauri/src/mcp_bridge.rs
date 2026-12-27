@@ -1077,10 +1077,20 @@ fn resolve_proxy_pool_name<'a>(
     .map(|p| p.name.as_str())
 }
 
+#[allow(dead_code)]
 fn sanitize_account_for_mcp(
   acc: &AccountRecord,
   provider_name: &str,
   proxy_pool_name: Option<&str>,
+) -> Value {
+  sanitize_account_for_mcp_with_load(acc, provider_name, proxy_pool_name, 0)
+}
+
+fn sanitize_account_for_mcp_with_load(
+  acc: &AccountRecord,
+  provider_name: &str,
+  proxy_pool_name: Option<&str>,
+  active_mcp_tasks: u32,
 ) -> Value {
   let pid = acc.provider_id.as_str();
   let auth_state = match acc.auth_state {
@@ -1117,12 +1127,14 @@ fn sanitize_account_for_mcp(
     "proxy_pool_name": proxy_pool_name,
     "proxy_failover_active": proxy_failover_active,
     "active_proxy_node_name": active_proxy_node_name,
+    "active_mcp_tasks": active_mcp_tasks,
     "supports_direct_chat": supports_direct_chat_provider(pid),
     "capabilities": account_capabilities_for_provider(pid),
   })
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn list_accounts_for_mcp(
   accounts: &[AccountRecord],
   providers: &[crate::providers::ProviderInfo],
@@ -1135,6 +1147,37 @@ fn list_accounts_for_mcp(
   exclude_video_cooldown: bool,
   now_ms: u64,
   exclude_key: Option<&crate::storage::AccountKey>,
+) -> Vec<Value> {
+  list_accounts_for_mcp_with_load(
+    accounts,
+    providers,
+    proxy_pools,
+    provider_filter,
+    only_online,
+    proxy_pool_id_filter,
+    proxy_pool_name_filter,
+    group_name_filter,
+    exclude_video_cooldown,
+    now_ms,
+    exclude_key,
+    None,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_accounts_for_mcp_with_load(
+  accounts: &[AccountRecord],
+  providers: &[crate::providers::ProviderInfo],
+  proxy_pools: &[ProxyPool],
+  provider_filter: Option<&str>,
+  only_online: bool,
+  proxy_pool_id_filter: Option<&str>,
+  proxy_pool_name_filter: Option<&str>,
+  group_name_filter: Option<&str>,
+  exclude_video_cooldown: bool,
+  now_ms: u64,
+  exclude_key: Option<&crate::storage::AccountKey>,
+  active_mcp_counts: Option<&HashMap<String, u32>>,
 ) -> Vec<Value> {
   let pool_name_filter_lower = proxy_pool_name_filter.map(str::to_lowercase);
   let group_name_filter_lower = group_name_filter.map(str::to_lowercase);
@@ -1181,7 +1224,16 @@ fn list_accounts_for_mcp(
         .find(|p| p.id == a.provider_id)
         .map(|p| p.name.as_str())
         .unwrap_or_else(|| a.provider_id.as_str());
-      Some(sanitize_account_for_mcp(a, pname, pool_name))
+      let active_tasks = active_mcp_counts
+        .and_then(|m| m.get(&a.uuid))
+        .copied()
+        .unwrap_or(0);
+      Some(sanitize_account_for_mcp_with_load(
+        a,
+        pname,
+        pool_name,
+        active_tasks,
+      ))
     })
     .collect()
 }
@@ -1407,12 +1459,15 @@ fn media_items_to_mcp_json(
     .collect()
 }
 
-async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_tasks: usize) {
+fn insert_and_evict_mcp_task_locked(
+  guard: &mut HashMap<String, LocalMcpTaskRecord>,
+  rec: LocalMcpTaskRecord,
+  max_tasks: usize,
+) {
   let cap = max_tasks.clamp(
     crate::storage::MIN_LOCAL_MCP_MAX_TASKS as usize,
     crate::storage::MAX_LOCAL_MCP_MAX_TASKS as usize,
   );
-  let mut guard = tasks.lock().await;
   guard.insert(rec.task_id.clone(), rec);
   if guard.len() > cap {
     let mut completed: Vec<(String, u64)> = Vec::new();
@@ -1442,6 +1497,11 @@ async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_ta
       }
     }
   }
+}
+
+async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord, max_tasks: usize) {
+  let mut guard = tasks.lock().await;
+  insert_and_evict_mcp_task_locked(&mut guard, rec, max_tasks);
 }
 
 async fn snapshot_task_result(
@@ -1623,7 +1683,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
       let now_ms = now_epoch_ms();
-      let mut items = list_accounts_for_mcp(
+      let active_counts = headless::count_active_mcp_tasks_by_account(tasks).await;
+      let mut items = list_accounts_for_mcp_with_load(
         &accounts,
         &providers,
         &proxy_pools,
@@ -1635,6 +1696,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         exclude_video_cooldown,
         now_ms,
         exclude_key,
+        Some(&active_counts),
       );
       let include_ext = proxy_pool_id_filter.is_none()
         && proxy_pool_name_filter.is_none()
@@ -1682,6 +1744,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "proxy_pool_name": Value::Null,
             "proxy_failover_active": false,
             "active_proxy_node_name": Value::Null,
+            "active_mcp_tasks": active_counts.get(&ext.id).copied().unwrap_or(0),
             "supports_direct_chat": true,
             "capabilities": vec!["text", "attachment"],
           }));
