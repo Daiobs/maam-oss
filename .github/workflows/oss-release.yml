@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.15-oss.6)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.1)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.6"
+            tag="v${cfg_version}-oss.1"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -120,7 +120,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.6"
+            tag="v${cfg_version}-oss.1"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -257,30 +257,31 @@ jobs:
           win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
-          ## 叠号 OSS Headless 媒体保真、幂等与多端负载观测构建 (__TAG__)
+          ## 叠号 OSS 上游 v0.9.16–v0.9.18 高价值补丁同步构建 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），聚焦 **「按需同步上游底层协议 + 业务中立的高并发 Headless MCP 网关层」**。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），定向同步上游 `v0.9.16`–`v0.9.18` 底层协议、Windows 稳定性、内存与代理自愈补丁，同时保持 `telemetry_enabled: false` 与完整业务中立 Headless MCP 网关基线。
 
           ### 本版核心修复与增强（__TAG__）
-          1. **消除隔离通道双倍媒体下载与 `%TEMP%` 视频泄漏（P0-1）**：
-             - 修复 `send_studio_muse_request` 与 `resolve_studio_muse_approval_and_resume` 中 `studio_no_thumb` 布尔反转缺陷，避免流式阶段重复下载并遗留 `%TEMP%\diehao-muse-media-*.mp4` 临时文件，多号视频并发下载带宽与内存峰值直接减半。
-          2. **媒体原件保真、`source_variant`/`download_error` 透出与严格原件开关（P0-2）**：
-             - 分离 `variants.original` 与 `variants.thumbnail`，严禁视频候选回退到 JPEG/WebP 封面或按 `.mp4` 落盘；缓存落盘依据文件头魔数修正冲突扩展名；
-             - 隔离会话/回查返回体 `media[]` 向后兼容新增 `source_variant`（`original`/`thumbnail`/`inline`/`external_url`）与 `download_error` 字段，不再静默吞没下载失败原因；
-             - `diehao_ask_account`、`diehao_start_task`、`diehao_get_session_turn`、`diehao_resolve_session_approval` 新增可选参数 `allow_thumbnail_fallback`（默认 `true` 兼容既有调用，传 `false` 严格拒用缩略图回退）；
-             - 修正 `classify_mcp_error_kind` 不再把 `local_path=null` 的失败占位误判为已送达视频/媒体。
-          3. **并发防重原子化、截断语义与取消/审批边界收口（P0-3）**：
-             - 新增 `try_reserve_isolated_session_task` 在单次锁内完成 `(account_uuid, session_id, request_node_id)` 查重与占位，彻底消除并发三元组 TOCTOU 双发竞态，并在审批续跑后按最新创建时间确定性去重；
-             - `diehao_get_session_turn` 在 `history_truncated=true` 且未命中时返回 `submitted: null` 与 `error_kind: "history_truncated"`，防止误判未发送触发双扣；检出视频额度耗尽时同步写入账号冷却；
-             - 修复流式后置 401/403 误覆写 `submitted=false` 缺陷；`diehao_cancel_task` 对已结束或 `waiting_approval` 任务如实返回 `cancelled: false` 及 `reason`。
-          4. **敏感错误串脱敏（P0-4）与多客户端在途负载只读观测（P1-1）**：
-             - 对 Noise WS 建连报错、审批 HTTP 错误体及 HTTP 媒体下载失败信息统一剥离 `auth_token` / `notary_token` / `media_grant` 等敏感 query 参数并限长截断；
-             - `diehao_list_accounts` 新增只读聚合字段 `active_mcp_tasks`，支持同机多个 MCP 客户端零冲突感知彼此账号在途负载。
+          1. **Windows 稳定性、异步 Cookie 读取与内存/OOM 防护**：
+             - Windows 协议 Cookie 读取改走非阻塞异步 `ICoreWebView2CookieManager`，临时探针 WebView 经 `run_on_main_thread` 安全释放并在异常时冷却 150ms；延长协议 Cookie 缓存 TTL（热池 2m / 冷池 30m / 兜底 60m）且出错不盲目二次冷起 WebView2；
+             - 收敛 Windows 并发工作线程与 Cookie 探针并发上限（`GROUP_MAX_CONCURRENT_WORKERS=2`、`windows_cookie_read_semaphore=1`），`emit_snapshot` 精确投递至 `"manager"`，流式正文推送 60ms 节流；
+             - 前端媒体 Blob URL 缓存引入字节硬上限（桌面 128MB / 移动 32MB，超额 LRU 淘汰），启用桌面 `IntersectionObserver`（320px 预加载）与脱离 DOM 队列裁剪，缓解多图/视频长会话 OOM；
+             - 修复 `fail_initial_proxy_load` 切号竞争导致的展示槽位未提交问题。
+          2. **Muse 协议深度稳定性与 OAuth 增强（适配 Headless 通道）**：
+             - 流式等待与容错窗口扩展（初始空闲 90s→150s、进度刷新 75s→120s、等待上限 180s→300s、视频/图片静默容忍 360s/180s、活跃心跳续命与外源并发事件感知），并在超时/断连兜底前增加历史补拉（已适配 Headless `studio_no_thumb` 通道，避免重复历史拉取）；
+             - 扩充 `is_muse_waiting_activity`（覆盖 `thinking`/`generating`/`rendering` 等 13 种忙碌态）、视频日/周滚动额度识别及两段式异步成片话术识别；
+             - 本地大文件分片追加返回 HTTP 400 且 ≤8MB 时，自动经 `spawn_blocking` 回退单次写入（保持 Tokio 零阻塞），并在多模态提示词中附带已上传 `file_ref` 工作区路径清单；
+             - 收紧嵌入审批识别误报（忽略泛化 `review` 块、新增 `skipped`/`ignored`/`superseded`/`stale` 终态），并在摘要透出 `host` / `short_explanation` / `observed_command`；
+             - 补充 Muse 云浏览器域名（`novnc.com`/`livekit.cloud`/`browserbase.com`/`e2b.dev`/`e2b.app`/`daytona.io`）与 Muse GitHub App / OAuth 弹窗登录白名单。
+          3. **代理硬隔离、TUN 切网自愈与 SQLite O(1) 写路径**：
+             - 显式代理客户端统一加 `.no_proxy().proxy(...)`，防止宿主系统代理环境变量穿透污染账号专属代理；
+             - `sing-box` TUN 模式新增物理默认路由指纹监听（切网/切 VPN 后主窗口聚焦或 5s 后台轮询自动恢复绕行路由）；
+             - SQLite 单消息更新新增 `try_save_single_message` O(1) 快速路径，消除长会话流式保存的整表重写开销。
 
-          ### 既有核心能力基线
-          - **审批安全加固（v0.9.15-oss.5 基线）**：根除审批 400/422 意图反转、跨模块统一负向/正向审批极性判定、消除冗余 RTT 与 CI 空 tag 防覆写守卫；
-          - **高并发 Headless MCP 网关（v0.9.15-oss.4 基线）**：200MB 流式分片附件直传、跳过外链网页 180s 盲下、同账号多隔离会话真并发与投递前断线重连、任务淘汰保护与 `Notify` 唤醒、回环 HTTP/1.1 Keep-Alive 与零密钥审计日志；
-          - **隔离与稳定性基线**：独立标识 `com.daiobs.maam-oss` 与 100% 数据目录隔离、静态代理池故障接管（`proxy_failover.rs`）与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
+          ### 既有核心能力基线（100% 保留）
+          - **Headless 媒体保真、幂等与观测（v0.9.15-oss.6 基线）**：消除双倍下载与 `%TEMP%` 视频泄漏、`source_variant`/`download_error` 与 `allow_thumbnail_fallback`、原子防重三元组与 `history_truncated` 语义、敏感报错串脱敏、`diehao_list_accounts.active_mcp_tasks`；
+          - **审批安全加固与高并发 MCP 网关（v0.9.15-oss.4 / oss.5 基线）**：根除审批 400/422 意图反转、200MB 流式分片附件直传、同账号多隔离会话真并发、回环 HTTP/1.1 Keep-Alive；
+          - **隔离、隐私与自愈基线**：独立标识 `com.daiobs.maam-oss` 100% 目录隔离、遥测默认关闭（`telemetry_enabled: false`）、Issue #129 修复、灰号自动补探、静态代理池故障接管（`proxy_failover.rs`）与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

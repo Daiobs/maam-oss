@@ -1059,6 +1059,8 @@ type ModalMode =
 
 const groupApprovalInputDrafts: Record<string, string> = {};
 const mediaObjectUrlCache = new Map<string, string>();
+const mediaObjectUrlBytes = new Map<string, number>();
+let mediaObjectUrlTotalBytes = 0;
 const mediaLoadingPromises = new Map<string, Promise<CachedMediaPayload>>();
 const mediaImageDimensions = new Map<string, { width: number; height: number }>();
 const mediaVideoDimensions = new Map<string, { width: number; height: number }>();
@@ -1329,20 +1331,35 @@ function isMobileRuntimeHint(): boolean {
 }
 
 function getMaxCachedMediaUrls(): number {
-  return isMobileRuntimeHint() ? 16 : 60;
+  return isMobileRuntimeHint() ? 16 : 40;
+}
+
+function getMaxCachedMediaBytes(): number {
+  return isMobileRuntimeHint() ? 32 * 1024 * 1024 : 128 * 1024 * 1024;
 }
 
 function getMaxConcurrentMediaHydrates(): number {
   return isMobileRuntimeHint() ? 2 : 4;
 }
 
-function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
+function setMediaObjectUrlCached(cacheFile: string, blobUrl: string, byteSize?: number): void {
   const maxEntries = getMaxCachedMediaUrls();
+  const maxBytes = getMaxCachedMediaBytes();
+  const nextBytes =
+    typeof byteSize === "number" && Number.isFinite(byteSize) && byteSize >= 0
+      ? byteSize
+      : mediaObjectUrlBytes.get(cacheFile) ?? 0;
   if (mediaObjectUrlCache.has(cacheFile)) {
     mediaObjectUrlCache.delete(cacheFile);
+    mediaObjectUrlTotalBytes = Math.max(
+      0,
+      mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(cacheFile) ?? 0)
+    );
   }
   mediaObjectUrlCache.set(cacheFile, blobUrl);
-  if (mediaObjectUrlCache.size <= maxEntries) return;
+  mediaObjectUrlBytes.set(cacheFile, nextBytes);
+  mediaObjectUrlTotalBytes += nextBytes;
+  if (mediaObjectUrlCache.size <= maxEntries && mediaObjectUrlTotalBytes <= maxBytes) return;
 
   const activeCacheFiles = new Set<string>();
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
@@ -1353,10 +1370,30 @@ function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
     activeCacheFiles.add(modal.localPath);
   }
   for (const [k, url] of mediaObjectUrlCache) {
-    if (mediaObjectUrlCache.size <= maxEntries) break;
+    if (mediaObjectUrlCache.size <= maxEntries && mediaObjectUrlTotalBytes <= maxBytes) break;
     if (k === cacheFile || activeCacheFiles.has(k)) continue;
     mediaObjectUrlCache.delete(k);
+    mediaObjectUrlTotalBytes = Math.max(
+      0,
+      mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(k) ?? 0)
+    );
+    mediaObjectUrlBytes.delete(k);
     URL.revokeObjectURL(url);
+  }
+  const hardByteCap = Math.floor(maxBytes * 1.5);
+  if (mediaObjectUrlTotalBytes > hardByteCap) {
+    const previewFile = modal.kind === "media-preview" ? modal.localPath : null;
+    for (const [k, url] of mediaObjectUrlCache) {
+      if (mediaObjectUrlTotalBytes <= maxBytes) break;
+      if (k === cacheFile || (previewFile && k === previewFile)) continue;
+      mediaObjectUrlCache.delete(k);
+      mediaObjectUrlTotalBytes = Math.max(
+        0,
+        mediaObjectUrlTotalBytes - (mediaObjectUrlBytes.get(k) ?? 0)
+      );
+      mediaObjectUrlBytes.delete(k);
+      URL.revokeObjectURL(url);
+    }
   }
 }
 
@@ -1391,6 +1428,11 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
     return cached;
   }
   const payload = await fetchCachedMediaPayload(cacheFile);
+  const raceCached = mediaObjectUrlCache.get(cacheFile);
+  if (raceCached) {
+    setMediaObjectUrlCached(cacheFile, raceCached);
+    return raceCached;
+  }
   const binStr = atob(payload.dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -1398,7 +1440,7 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   }
   const blob = new Blob([bytes], { type: payload.mimeType || "application/octet-stream" });
   const blobUrl = URL.createObjectURL(blob);
-  setMediaObjectUrlCached(cacheFile, blobUrl);
+  setMediaObjectUrlCached(cacheFile, blobUrl, bytes.byteLength);
   return blobUrl;
 }
 
@@ -1453,7 +1495,12 @@ function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
 }
 
 function hydrateCachedMediaElements(): void {
-  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  for (let i = mediaHydrateQueue.length - 1; i >= 0; i -= 1) {
+    if (!mediaHydrateQueue[i].el.isConnected) {
+      mediaHydrateQueue.splice(i, 1);
+    }
+  }
+  const useObserver = typeof IntersectionObserver !== "undefined";
   if (useObserver && !mediaHydrateObserver) {
     mediaHydrateObserver = new IntersectionObserver(
       (entries) => {
@@ -1467,7 +1514,7 @@ function hydrateCachedMediaElements(): void {
           }
         }
       },
-      { rootMargin: "240px" }
+      { rootMargin: "320px" }
     );
   }
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {

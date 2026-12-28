@@ -387,15 +387,16 @@ impl SessionManager {
           locked.app_data_dir.join("profiles").join(&base_key.uuid),
         )
       };
-      if !in_warm_pool {
-        let now = now_ms();
-        if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
-          if let Some((header, ts)) = cache.get(&base_key) {
-            if now.saturating_sub(*ts) < 300_000 && !header.trim().is_empty() {
-              return Ok(header.clone());
-            }
+      let now = now_ms();
+      let fresh_ttl_ms = if in_warm_pool { 120_000 } else { 1_800_000 };
+      if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+        if let Some((header, ts)) = cache.get(&base_key) {
+          if now.saturating_sub(*ts) < fresh_ttl_ms && !header.trim().is_empty() {
+            return Ok(header.clone());
           }
         }
+      }
+      if !in_warm_pool {
         if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
           let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
           if !hdr.trim().is_empty() {
@@ -418,12 +419,14 @@ impl SessionManager {
         .read_windows_cookies_for_url(app, key, url.clone())
         .await
         .map(|(header, _)| header);
-      if res.as_ref().map_or(true, |h| h.trim().is_empty()) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        res = self
-          .read_windows_cookies_for_url(app, key, url)
-          .await
-          .map(|(header, _)| header);
+      if let Ok(ref header) = res {
+        if header.trim().is_empty() {
+          tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+          res = self
+            .read_windows_cookies_for_url(app, key, url)
+            .await
+            .map(|(header, _)| header);
+        }
       }
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
@@ -433,12 +436,29 @@ impl SessionManager {
           return Ok(header.clone());
         }
       }
-      let now = now_ms();
+      let fallback_now = now_ms();
       if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
         if let Some((cached, ts)) = cache.get(&base_key) {
-          if now.saturating_sub(*ts) < 600_000 && !cached.trim().is_empty() {
+          if fallback_now.saturating_sub(*ts) < 3_600_000 && !cached.trim().is_empty() {
             return Ok(cached.clone());
           }
+        }
+      }
+      if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+        let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
+        if !hdr.trim().is_empty() {
+          let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+          {
+            let mut sc = self
+              .sync_cookie_cache
+              .lock()
+              .unwrap_or_else(|e| e.into_inner());
+            sc.insert(key_str, deferred.specs);
+          }
+          if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+            cache.insert(base_key, (hdr.clone(), fallback_now));
+          }
+          return Ok(hdr);
         }
       }
       return res;
@@ -1690,6 +1710,9 @@ impl SessionManager {
         && !msg.content.trim().is_empty() && content.as_ref().is_some_and(|text| !text.trim().is_empty())
         && error.is_none() && media.is_none() && pending_approval.is_none()
         && new_thread_url.is_none() && msg.note_actions.is_empty();
+      let thread_url_changed = new_thread_url
+        .as_ref()
+        .is_some_and(|tu| owner_thread_url.as_deref() != Some(tu.as_str()));
       if let Some(tu) = new_thread_url {
         *owner_thread_url = Some(tu);
       }
@@ -1785,7 +1808,12 @@ impl SessionManager {
         }
       }
       if persist {
-        if let Err(error) = locked.persist_message(msg_id) {
+        let save_res = if thread_url_changed {
+          locked.persist_message_with_metadata(msg_id)
+        } else {
+          locked.persist_message(msg_id)
+        };
+        if let Err(error) = save_res {
           let target = format!("{}:{account_uuid}", provider_id.as_str());
           if let Some(message) = Self::find_message_mut_locked(&mut locked.store, "direct", &target, msg_id) {
             message.status = GroupReplyStatus::Error;
@@ -4071,7 +4099,7 @@ impl SessionManager {
       }
       if let Some((sync_msg, tid)) = sync_cancel_msg {
         locked.last_direct_stream_push_ms.remove(&sync_msg.id);
-        locked.persist_or_notify(MessageWrites::Only(msg_id));
+        locked.persist_or_notify(MessageWrites::OnlyMessage(msg_id));
         Self::spawn_self_hosted_event_push_with_media(
           app,
           &locked.store.settings.webdav,

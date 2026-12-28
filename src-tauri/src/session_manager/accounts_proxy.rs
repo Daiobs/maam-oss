@@ -2181,38 +2181,7 @@ impl SessionManager {
     webview: tauri::Webview,
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
-    let task = tauri::async_runtime::spawn_blocking(move || {
-      let current_ms = now_ms();
-      let cookies = webview
-        .cookies_for_url(url)
-        .map_err(|_| "读取账号 Cookie 失败".to_string())?;
-      let mut pairs = Vec::with_capacity(cookies.len());
-      let mut metas = Vec::with_capacity(cookies.len());
-      for cookie in &cookies {
-        let (session_only, expires_at_ms) = match cookie.expires_datetime() {
-          None => (true, None),
-          Some(dt) => match platform::unix_secs_i64_to_ms(dt.unix_timestamp()) {
-            Some(exp) if exp > current_ms => (false, Some(exp)),
-            _ => continue,
-          },
-        };
-        let name = cookie.name().to_string();
-        metas.push(platform::CookieMeta {
-          name: name.clone(),
-          http_only: cookie.http_only().unwrap_or(false),
-          session_only,
-          expires_at_ms,
-        });
-        pairs.push(format!("{}={}", cookie.name(), cookie.value()));
-      }
-      let header = pairs.join("; ");
-      let summary = platform::summarize_cookie_expiry(&metas, current_ms);
-      Ok((header, summary))
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(12), task)
-      .await
-      .map_err(|_| "读取账号 Cookie 超时".to_string())?
-      .map_err(|_| "读取账号 Cookie 中断".to_string())?
+    platform::read_windows_cookies_for_url(&webview, &url).await
   }
 
   #[cfg(windows)]
@@ -2316,7 +2285,13 @@ impl SessionManager {
     }
     .await;
     if permit.is_some() {
-      let _ = webview.close();
+      let wv_close = webview.clone();
+      let _ = app.run_on_main_thread(move || {
+        let _ = wv_close.close();
+      });
+      if result.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+      }
     }
     drop(permit);
     result
@@ -2356,7 +2331,13 @@ impl SessionManager {
     .await;
 
     if permit.is_some() {
-      let _ = webview.close();
+      let wv_close = webview.clone();
+      let _ = app.run_on_main_thread(move || {
+        let _ = wv_close.close();
+      });
+      if result.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+      }
     }
     drop(permit);
     result

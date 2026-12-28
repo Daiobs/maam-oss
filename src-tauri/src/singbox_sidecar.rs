@@ -2421,6 +2421,12 @@ mod desktop_runtime {
   static CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
   static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+  static ACTIVE_BYPASS_REQUIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+  static LAST_ROUTE_SYNC_FAIL_MS: AtomicU64 = AtomicU64::new(0);
+  static LAST_ROUTE_FINGERPRINT: OnceLock<
+    Mutex<Option<(Option<std::net::IpAddr>, Option<std::net::IpAddr>, Option<std::net::IpAddr>)>>,
+  > = OnceLock::new();
   static WATCHDOG_STARTED: OnceLock<()> = OnceLock::new();
   static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
   static POOL_LOCAL_URLS: OnceLock<std::sync::RwLock<HashMap<String, Vec<PoolLocalNode>>>> =
@@ -2761,6 +2767,13 @@ mod desktop_runtime {
 
   pub fn shutdown_all() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+    ACTIVE_BYPASS_REQUIRED.store(false, Ordering::Relaxed);
+    LAST_ROUTE_SYNC_FAIL_MS.store(0, Ordering::Relaxed);
+    if let Some(lock) = LAST_ROUTE_FINGERPRINT.get() {
+      if let Ok(mut guard) = lock.lock() {
+        *guard = None;
+      }
+    }
     if let Some(lock) = CHILD_STATE.get() {
       if let Ok(mut guard) = lock.lock() {
         if let Some(mut managed) = guard.take() {
@@ -2963,6 +2976,50 @@ mod desktop_runtime {
     Ok(dir)
   }
 
+  fn probe_default_route_fingerprint(
+  ) -> (Option<std::net::IpAddr>, Option<std::net::IpAddr>, Option<std::net::IpAddr>) {
+    let probe = |bind: &str, target: &str| -> Option<std::net::IpAddr> {
+      let sock = std::net::UdpSocket::bind(bind).ok()?;
+      sock.connect(target).ok()?;
+      sock.local_addr().ok().map(|a| a.ip())
+    };
+    (
+      probe("0.0.0.0:0", "1.1.1.1:53"),
+      probe("0.0.0.0:0", "223.5.5.5:53"),
+      probe("[::]:0", "[2606:4700:4700::1111]:53"),
+    )
+  }
+
+  pub fn has_bypass_route_changed() -> bool {
+    if SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+      || !ACTIVE_BYPASS_REQUIRED.load(Ordering::Relaxed)
+    {
+      return false;
+    }
+    let last_fail = LAST_ROUTE_SYNC_FAIL_MS.load(Ordering::Relaxed);
+    if last_fail > 0 && crate::storage::now_ms().saturating_sub(last_fail) < 30_000 {
+      return false;
+    }
+    let alive = CHILD_STATE
+      .get()
+      .and_then(|lock| {
+        lock.lock().ok().map(|mut guard| {
+          guard
+            .as_mut()
+            .is_some_and(|m| matches!(m.child.try_wait(), Ok(None)))
+        })
+      })
+      .unwrap_or(false);
+    if !alive {
+      return false;
+    }
+    let current = probe_default_route_fingerprint();
+    let prev = LAST_ROUTE_FINGERPRINT
+      .get()
+      .and_then(|lock| lock.lock().ok().and_then(|g| *g));
+    prev.is_some_and(|p| p != current)
+  }
+
   fn detect_physical_bypass_interface() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -3038,6 +3095,21 @@ mod desktop_runtime {
   }
 
   pub async fn sync_runtime(
+    app: &AppHandle,
+    pools: &[ProxyPool],
+    relay: &crate::storage::RelayProxyConfig,
+    accounts: &[crate::storage::AccountRecord],
+  ) -> Result<(), String> {
+    let res = sync_runtime_inner(app, pools, relay, accounts).await;
+    if res.is_ok() {
+      LAST_ROUTE_SYNC_FAIL_MS.store(0, Ordering::Relaxed);
+    } else {
+      LAST_ROUTE_SYNC_FAIL_MS.store(crate::storage::now_ms(), Ordering::Relaxed);
+    }
+    res
+  }
+
+  async fn sync_runtime_inner(
     app: &AppHandle,
     pools: &[ProxyPool],
     relay: &crate::storage::RelayProxyConfig,
@@ -3122,8 +3194,16 @@ mod desktop_runtime {
       || chained_specs
         .iter()
         .any(|cs| cs.relay_override.as_ref().is_some_and(|r| r.bypass_tun));
+    let route_fp = if any_bypass {
+      Some(probe_default_route_fingerprint())
+    } else {
+      None
+    };
     let bypass_iface = if any_bypass {
-      detect_physical_bypass_interface()
+      tokio::task::spawn_blocking(detect_physical_bypass_interface)
+        .await
+        .ok()
+        .flatten()
     } else {
       None
     };
@@ -3170,6 +3250,11 @@ mod desktop_runtime {
       if let Ok(mut guard) = lock.lock() {
         if let Some(ref mut existing) = *guard {
           if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+            ACTIVE_BYPASS_REQUIRED.store(any_bypass, Ordering::Relaxed);
+            let fp_lock = LAST_ROUTE_FINGERPRINT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut fp_guard) = fp_lock.lock() {
+              *fp_guard = route_fp;
+            }
             return Ok(());
           }
         }
@@ -3355,6 +3440,18 @@ mod desktop_runtime {
       let _ = old.child.kill();
       let _ = old.child.wait();
       let _ = std::fs::remove_file(&old.config_path);
+    }
+    {
+      let active_bypass = active_items.iter().any(|(_, _, bypass)| *bypass)
+        || relay_spec.as_ref().is_some_and(|r| r.bypass_tun)
+        || chained_specs
+          .iter()
+          .any(|cs| cs.relay_override.as_ref().is_some_and(|r| r.bypass_tun));
+      ACTIVE_BYPASS_REQUIRED.store(active_bypass, Ordering::Relaxed);
+      let fp_lock = LAST_ROUTE_FINGERPRINT.get_or_init(|| Mutex::new(None));
+      if let Ok(mut fp_guard) = fp_lock.lock() {
+        *fp_guard = if active_bypass { route_fp } else { None };
+      }
     }
     ensure_watchdog_started();
 
@@ -3871,9 +3968,9 @@ mod desktop_runtime {
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  get_skipped_pool_node_reason, is_managed_local_port, is_runtime_alive, probe_chained_proxy_temp,
-  probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all, sync_pools, sync_runtime,
-  test_subscription_nodes_temp,
+  get_skipped_pool_node_reason, has_bypass_route_changed, is_managed_local_port, is_runtime_alive,
+  probe_chained_proxy_temp, probe_subscription_node_temp, recent_runtime_stderr_hint, shutdown_all,
+  sync_pools, sync_runtime, test_subscription_nodes_temp,
 };
 
 #[cfg(not(desktop))]

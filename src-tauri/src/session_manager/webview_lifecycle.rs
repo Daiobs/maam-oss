@@ -1854,13 +1854,18 @@ impl SessionManager {
     let mut has_response_type = false;
     let mut has_scope = false;
     let mut has_state = false;
+    let mut has_github_flow_param = false;
     for (k, _) in url.query_pairs() {
       match k.as_ref() {
         "client_id" => has_client_id = true,
         "redirect_uri" => has_redirect_uri = true,
         "response_type" => has_response_type = true,
         "scope" => has_scope = true,
-        "state" => has_state = true,
+        "state" => {
+          has_state = true;
+          has_github_flow_param = true;
+        }
+        "setup_action" | "installation_id" | "return_to" => has_github_flow_param = true,
         _ => {}
       }
     }
@@ -1880,9 +1885,27 @@ impl SessionManager {
       "/sso",
       "/login/oauth",
       "/dialog/oauth",
+      "/installations",
+      "/login/device",
+      "/sessions/two-factor",
+      "/sessions/verified-device",
     ];
     if oauth_paths.iter().any(|kw| path.contains(kw)) {
       return true;
+    }
+    if crate::providers::host_matches(&host_lc, "github.com") {
+      if path == "/login"
+        || path.starts_with("/login/")
+        || path == "/session"
+        || path.starts_with("/sessions/")
+        || path.starts_with("/settings/installations")
+        || path.starts_with("/settings/connections")
+        || (path.starts_with("/apps/") && path.contains("/installations"))
+        || (has_github_flow_param
+          && (path.starts_with("/apps/") || path.starts_with("/login")))
+      {
+        return true;
+      }
     }
     let broker_and_auth_hosts = [
       "pipedream.com",
@@ -1925,7 +1948,17 @@ impl SessionManager {
     if auth_hosts.iter().any(|kw| host.contains(kw)) {
       return true;
     }
-    let auth_paths = ["/login", "/signin", "/oauth", "/authorize", "/auth", "/sso"];
+    let auth_paths = [
+      "/login",
+      "/signin",
+      "/oauth",
+      "/authorize",
+      "/auth",
+      "/sso",
+      "/installations",
+      "/session",
+      "/two-factor",
+    ];
     auth_paths.iter().any(|kw| path.contains(kw))
   }
 
@@ -2077,7 +2110,8 @@ impl SessionManager {
           if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
           const host = url.hostname.toLowerCase();
           if (matches(host, 'accounts.google.com')) return;
-          if (/[?&](?:client_id|redirect_uri|response_type)=/i.test(url.search) || /\/(?:oauth|authorize|connect|connectors|sso)\b/i.test(url.pathname)) return;
+          if (/[?&](?:client_id|redirect_uri|response_type)=/i.test(url.search) || /\/(?:oauth|authorize|connect|connectors|sso|installations)\b/i.test(url.pathname)) return;
+          if ((host === 'github.com' || host.endsWith('.github.com')) && /^\/(?:apps\/[^/]+\/installations|login(?:\/|$)|sessions?(?:\/|$)|settings\/installations)/i.test(url.pathname)) return;
           const captcha = (host === 'google.com' || host === 'www.google.com') && url.pathname.startsWith('/recaptcha');
           if (url.protocol === 'https:' && !shims.includes(host) &&
               (captcha || allowed.some(domain => domain === '*' || matches(host, domain)))) return;
@@ -3034,23 +3068,91 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) async fn fail_initial_proxy_load(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
     notice: &str,
   ) {
-    let mut locked = self.inner.lock().await;
-    if locked
-      .warm_pool
-      .get(&key)
-      .is_some_and(|entry| entry.paint_ready || entry.navigation_reached)
-    {
-      return;
+    let (snap_opt, start_watcher, probe_notify_opt) = {
+      let mut locked = self.inner.lock().await;
+      if locked
+        .warm_pool
+        .get(&key)
+        .is_some_and(|entry| entry.paint_ready || entry.navigation_reached)
+      {
+        return;
+      }
+      if !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
+        return;
+      }
+      let is_foreground_active = locked.active_slot.as_ref().is_some_and(|slot| {
+        slot.account_key == key && slot.view_instance_id == view_instance_id
+      });
+      if is_foreground_active {
+        let mut need_watcher = false;
+        let mut probe_notify = None;
+        if let Some(entry) = locked.warm_pool.get_mut(&key) {
+          entry.paint_ready = true;
+          entry.staged_painted = true;
+          entry.navigation_reached = true;
+          entry.last_used_ms = now_ms();
+          let _ = entry.readiness.send_replace(Err(notice.to_owned()));
+          if !entry.watcher_running {
+            entry.watcher_running = true;
+            need_watcher = true;
+          }
+          probe_notify = Some(Arc::clone(&entry.probe_notify));
+        }
+        if let Some(slot) = &mut locked.active_slot {
+          slot.committed = true;
+        }
+        locked
+          .last_active_per_provider
+          .insert(key.provider_id.clone(), key.clone());
+        if let Some(acc) = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        {
+          let short_name = resolve_provider(&key.provider_id)
+            .map(|s| s.info.short_name)
+            .unwrap_or_else(|| key.provider_id.as_str().to_string());
+          let title = format!("{short_name} · {}", acc.alias);
+          if let Some(main_win) = app.get_window("main") {
+            let _ = main_win.set_title(&title);
+          }
+        }
+        locked.notice = Some(notice.to_owned());
+        Self::apply_desktop_layout_locked(app, &locked);
+        (
+          Some(Self::snapshot_from_locked(&locked)),
+          need_watcher,
+          probe_notify,
+        )
+      } else if self.discard_desktop_view_locked(
+        app,
+        &mut locked,
+        &key,
+        view_instance_id,
+        notice.to_owned(),
+      ) {
+        locked.prewarm_failed.insert(key.clone());
+        (Some(Self::snapshot_from_locked(&locked)), false, None)
+      } else {
+        (None, false, None)
+      }
+    };
+    if let Some(probe_notify) = probe_notify_opt {
+      if start_watcher {
+        self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, probe_notify);
+      } else {
+        probe_notify.notify_one();
+      }
     }
-    if self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, notice.to_owned()) {
-      locked.prewarm_failed.insert(key);
-      self.emit_snapshot(app, &Self::snapshot_from_locked(&locked));
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
     }
   }
 

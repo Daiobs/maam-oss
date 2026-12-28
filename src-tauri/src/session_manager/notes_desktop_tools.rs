@@ -647,7 +647,11 @@ impl SessionManager {
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, msg_id) {
         msg.note_actions = records;
       }
-      locked.persist_or_notify(MessageWrites::Only(msg_id));
+      locked.persist_or_notify(if store_mutated {
+        MessageWrites::Only(msg_id)
+      } else {
+        MessageWrites::OnlyMessage(msg_id)
+      });
       if store_mutated {
         self.mark_store_dirty();
       }
@@ -699,7 +703,11 @@ impl SessionManager {
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "group", group_id, msg_id) {
         msg.note_actions = records;
       }
-      locked.persist_or_notify(MessageWrites::Only(msg_id));
+      locked.persist_or_notify(if store_mutated {
+        MessageWrites::Only(msg_id)
+      } else {
+        MessageWrites::OnlyMessage(msg_id)
+      });
       if store_mutated {
         self.mark_store_dirty();
       }
@@ -1166,7 +1174,7 @@ impl SessionManager {
       if !updated {
         return;
       }
-      locked.persist_or_notify(MessageWrites::Only(msg_id));
+      locked.persist_or_notify(MessageWrites::OnlyMessage(msg_id));
       let snap = Self::snapshot_from_locked(&locked);
       if let Some((_, kind, entity_id, payload)) = sync_payload {
         Self::spawn_self_hosted_event_push_with_media(
@@ -2673,9 +2681,11 @@ impl SessionManager {
         action_id,
         approve,
       )?;
-      locked.persist_message(msg_id)?;
       if store_mutated {
+        locked.persist_message_with_metadata(msg_id)?;
         self.mark_store_dirty();
+      } else {
+        locked.persist_message(msg_id)?;
       }
       Self::snapshot_from_locked(&locked)
     };
@@ -2694,7 +2704,7 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       Self::undo_ai_note_action_locked(&mut locked.store, scope, target_id, msg_id, action_id)?;
-      locked.persist_message(msg_id)?;
+      locked.persist_message_with_metadata(msg_id)?;
       self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
     };

@@ -4935,6 +4935,89 @@ pub async fn read_windows_cookie_specs(
     .ok_or_else(|| "读取账号 Cookie 中断".to_string())?
 }
 
+#[cfg(windows)]
+pub async fn read_windows_cookies_for_url(
+  webview: &tauri::Webview,
+  url: &url::Url,
+) -> Result<(String, CookieExpirySummary), String> {
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+  use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+  use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
+
+  let uri_wide: Vec<u16> = url.as_str().encode_utf16().chain(std::iter::once(0)).collect();
+  let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+  webview
+    .with_webview(move |view| unsafe {
+      let result = (|| {
+        let manager = view.controller().CoreWebView2()?.cast::<ICoreWebView2_2>()?.CookieManager()?;
+        let completed = sender.clone();
+        manager.GetCookies(
+          PCWSTR(uri_wide.as_ptr()),
+          &GetCookiesCompletedHandler::create(Box::new(move |status, cookies| {
+            let result = (|| {
+              status?;
+              let now = crate::storage::now_ms();
+              let Some(cookies) = cookies else {
+                return Ok((String::new(), summarize_cookie_expiry(&[], now)));
+              };
+              let mut count = 0;
+              cookies.Count(&mut count)?;
+              let mut pairs = Vec::with_capacity(count as usize);
+              let mut metas = Vec::with_capacity(count as usize);
+              for index in 0..count {
+                let cookie = cookies.GetValueAtIndex(index)?;
+                let mut expires = 0.0;
+                let mut session = BOOL::default();
+                cookie.Expires(&mut expires)?;
+                cookie.IsSession(&mut session)?;
+                let (session_only, expires_at_ms) = if session.as_bool() {
+                  (true, None)
+                } else {
+                  let Some(expiry) = unix_secs_f64_to_ms(expires).filter(|expiry| *expiry > now)
+                  else {
+                    continue;
+                  };
+                  (false, Some(expiry))
+                };
+                let mut raw = PWSTR::null();
+                cookie.Name(&mut raw)?;
+                let name = take_pwstr(raw);
+                let trimmed_name = name.trim();
+                if trimmed_name.is_empty() {
+                  continue;
+                }
+                cookie.Value(&mut raw)?;
+                let value = take_pwstr(raw);
+                let mut http_only = BOOL::default();
+                cookie.IsHttpOnly(&mut http_only)?;
+                metas.push(CookieMeta {
+                  name: trimmed_name.to_string(),
+                  http_only: http_only.as_bool(),
+                  session_only,
+                  expires_at_ms,
+                });
+                pairs.push(format!("{trimmed_name}={value}"));
+              }
+              let header = pairs.join("; ");
+              let summary = summarize_cookie_expiry(&metas, now);
+              Ok::<_, windows::core::Error>((header, summary))
+            })();
+            let _ = completed.send(result.map_err(|error| format!("读取账号 Cookie 失败: {error}")));
+            Ok(())
+          })),
+        )
+      })();
+      if let Err(error) = result {
+        let _ = sender.send(Err(format!("读取账号 Cookie 失败: {error}")));
+      }
+    })
+    .map_err(|error| format!("访问 Windows WebView2 失败: {error}"))?;
+  tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+    .await
+    .map_err(|_| "读取账号 Cookie 超时".to_string())?
+    .ok_or_else(|| "读取账号 Cookie 中断".to_string())?
+}
+
 #[cfg_attr(not(mobile), allow(dead_code))]
 pub fn imported_cookie_to_set_cookie_header(spec: &ImportedCookieSpec) -> String {
   let max_age = spec
@@ -6397,7 +6480,7 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6674,7 +6757,7 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6721,7 +6804,7 @@ pub async fn test_proxy_node_for_target(
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     effective_proxy_url = Some(effective);
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
 
   let client = builder
@@ -6903,7 +6986,7 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
   if let Some(ref proxy_url) = proxy_opt {
     let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
     let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
-    builder = builder.proxy(proxy);
+    builder = builder.no_proxy().proxy(proxy);
   }
   let client = builder.build().ok()?;
 
