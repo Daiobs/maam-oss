@@ -589,10 +589,21 @@ impl SessionManager {
       let mut tried_uuids: HashSet<String> = HashSet::from([base_key.uuid.clone()]);
       let mut switch_count = 0u8;
       loop {
+        let has_delivered_video = match &outcome {
+          crate::protocol_client::ProtocolOutcome::Ok(r) => {
+            r.media.iter().any(|m| m.kind == "video")
+          }
+          _ => false,
+        };
+        if has_delivered_video {
+          self
+            .mark_muse_video_delivery_succeeded(app, &active_muse_key.uuid)
+            .await;
+          break;
+        }
         let is_video_limit = match &outcome {
           crate::protocol_client::ProtocolOutcome::Ok(r) => {
-            !r.media.iter().any(|m| m.kind == "video")
-              && crate::protocol_muse::detect_muse_video_quota_exhausted(&r.text)
+            crate::protocol_muse::detect_muse_video_quota_exhausted(&r.text)
           }
           _ => false,
         };

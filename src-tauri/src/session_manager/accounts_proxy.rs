@@ -341,6 +341,7 @@ impl SessionManager {
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
         video_quota_cooldown_until_ms: None,
+        video_quota_cooldown_cleared_at_ms: None,
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -4263,6 +4264,7 @@ impl SessionManager {
     uuid: &str,
   ) -> Result<ManagerSnapshot, String> {
     let target_uuid = normalize_uuid(uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let now = now_ms();
     let snap = {
       let mut locked = self.inner.lock().await;
       let Some(acc) = locked
@@ -4273,15 +4275,62 @@ impl SessionManager {
       else {
         return Err("未找到对应账号".to_string());
       };
-      if acc.video_quota_cooldown_until_ms.is_some() {
-        acc.video_quota_cooldown_until_ms = None;
-        locked.persist_metadata()?;
-        self.mark_store_dirty();
-      }
+      let prev_cleared = acc.video_quota_cooldown_cleared_at_ms.unwrap_or(0);
+      let next_cleared = now.max(prev_cleared.saturating_add(1));
+      acc.video_quota_cooldown_until_ms = None;
+      acc.video_quota_cooldown_cleared_at_ms = Some(next_cleared);
+      locked.persist_metadata()?;
+      self.mark_store_dirty();
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  pub async fn mark_muse_video_delivery_succeeded(&self, app: &AppHandle, uuid: &str) {
+    let target_uuid = normalize_uuid(uuid).unwrap_or_else(|| uuid.trim().to_ascii_lowercase());
+    let now = now_ms();
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let mut changed = false;
+      for acc in &mut locked.store.accounts {
+        if acc.provider_id.is_muse() && acc.uuid == target_uuid {
+          let prev_cleared = acc.video_quota_cooldown_cleared_at_ms.unwrap_or(0);
+          let next_cleared = now.max(prev_cleared.saturating_add(1));
+          acc.video_quota_cooldown_until_ms = None;
+          acc.video_quota_cooldown_cleared_at_ms = Some(next_cleared);
+          changed = true;
+          break;
+        }
+      }
+      if changed {
+        let _ = locked.persist_metadata();
+        self.mark_store_dirty();
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      }
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
+  }
+
+  pub async fn get_account_video_cooldown_until_ms(
+    &self,
+    provider_id: &str,
+    uuid: &str,
+  ) -> Option<u64> {
+    let target_uuid = normalize_uuid(uuid).unwrap_or_else(|| uuid.trim().to_ascii_lowercase());
+    let now = now_ms();
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id.as_str().eq_ignore_ascii_case(provider_id) && a.uuid == target_uuid)
+      .and_then(|a| a.video_quota_cooldown_until_ms)
+      .filter(|&u| u > now)
   }
 
   pub async fn is_account_video_cooled(&self, provider_id: &ProviderId, uuid: &str) -> bool {

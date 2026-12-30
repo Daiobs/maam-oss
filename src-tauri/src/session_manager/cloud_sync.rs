@@ -890,6 +890,12 @@ impl SessionManager {
           let now_ts = now_ms();
           existing.video_quota_cooldown_until_ms =
             if merged_cooldown > now_ts { Some(merged_cooldown) } else { None };
+          let merged_cleared = existing
+            .video_quota_cooldown_cleared_at_ms
+            .unwrap_or(0)
+            .max(incoming.video_quota_cooldown_cleared_at_ms.unwrap_or(0));
+          existing.video_quota_cooldown_cleared_at_ms =
+            if merged_cleared > 0 { Some(merged_cleared) } else { None };
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             let prev_proxy_state = (
               existing.proxy_url.clone(),

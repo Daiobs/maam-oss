@@ -31,6 +31,7 @@
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
     }
   }
 
@@ -2912,6 +2913,36 @@
     }
     let all_pick = mgr.pick_next_muse_video_fallback(u1, &excluded, true).await;
     assert_eq!(all_pick.as_ref().map(|(_, a)| a.as_str()), Some("m3"));
+
+    // Verify get_account_video_cooldown_until_ms and persistence of video_quota_cooldown_cleared_at_ms
+    let future_cd = now_ms() + 120_000;
+    let cleared_ts = now_ms();
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts[0].video_quota_cooldown_until_ms = Some(future_cd);
+      locked.store.accounts[2].video_quota_cooldown_until_ms = None;
+      locked.store.accounts[2].video_quota_cooldown_cleared_at_ms = Some(cleared_ts);
+      locked.persist_metadata().unwrap();
+    }
+    assert_eq!(
+      mgr.get_account_video_cooldown_until_ms("muse", u1).await,
+      Some(future_cd)
+    );
+    assert_eq!(
+      mgr.get_account_video_cooldown_until_ms("muse", u3).await,
+      None
+    );
+    let mgr_reloaded = SessionManager::new(temp_dir.clone());
+    let reloaded_guard = mgr_reloaded.inner.lock().await;
+    let r3 = reloaded_guard
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.uuid == u3)
+      .unwrap();
+    assert_eq!(r3.video_quota_cooldown_until_ms, None);
+    assert_eq!(r3.video_quota_cooldown_cleared_at_ms, Some(cleared_ts));
+    drop(reloaded_guard);
 
     {
       let mut locked = mgr.inner.lock().await;

@@ -1124,6 +1124,7 @@ fn sanitize_account_for_mcp_with_load(
     "quota_percent": acc.quota_percent,
     "quota_detail": quota_detail,
     "video_quota_cooldown_until_ms": acc.video_quota_cooldown_until_ms,
+    "video_quota_cooldown_cleared_at_ms": acc.video_quota_cooldown_cleared_at_ms,
     "proxy_pool_id": acc.proxy_pool_id,
     "proxy_pool_name": proxy_pool_name,
     "proxy_failover_active": proxy_failover_active,
@@ -1541,6 +1542,13 @@ async fn snapshot_task_result(
         &m.content,
         &m.media,
       );
+      let video_quota_cooldown_until_ms = if error_kind == Some("video_quota_exhausted") {
+        mgr
+          .get_account_video_cooldown_until_ms(&rec.provider_id, actual_uuid)
+          .await
+      } else {
+        None
+      };
       return json!({
         "task_id": rec.task_id,
         "kind": "direct",
@@ -1559,6 +1567,7 @@ async fn snapshot_task_result(
         "pending_approval": m.pending_approval.as_ref().map(headless::approval_to_mcp_json),
         "error": m.error,
         "error_kind": error_kind,
+        "video_quota_cooldown_until_ms": video_quota_cooldown_until_ms,
       });
     }
     return json!({
@@ -1579,6 +1588,7 @@ async fn snapshot_task_result(
       "pending_approval": Value::Null,
       "error": Value::Null,
       "error_kind": Value::Null,
+      "video_quota_cooldown_until_ms": Value::Null,
     });
   }
 
@@ -1742,6 +1752,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "quota_percent": Value::Null,
             "quota_detail": Value::Null,
             "video_quota_cooldown_until_ms": Value::Null,
+            "video_quota_cooldown_cleared_at_ms": Value::Null,
             "proxy_pool_id": Value::Null,
             "proxy_pool_name": Value::Null,
             "proxy_failover_active": false,
@@ -3209,6 +3220,7 @@ mod tests {
       cue_agents: vec![],
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
     };
 
     let clean_unbound = sanitize_account_for_mcp(&base_acc, "Muse", None);
@@ -3230,9 +3242,12 @@ mod tests {
     assert_eq!(clean_unbound["auth_state"], "logged_in");
     assert!(clean_unbound["proxy_pool_id"].is_null());
     assert!(clean_unbound["proxy_pool_name"].is_null());
+    assert!(clean_unbound["video_quota_cooldown_until_ms"].is_null());
+    assert!(clean_unbound["video_quota_cooldown_cleared_at_ms"].is_null());
 
     let mut bound_acc = base_acc;
     bound_acc.proxy_pool_id = Some("pool-alpha-id".to_string());
+    bound_acc.video_quota_cooldown_cleared_at_ms = Some(1798600000123);
     let clean_bound = sanitize_account_for_mcp(&bound_acc, "Muse", Some("Pool Alpha"));
     let raw_bound = clean_bound.to_string().to_lowercase();
     for forbidden in [
@@ -3250,6 +3265,7 @@ mod tests {
     }
     assert_eq!(clean_bound["proxy_pool_id"], "pool-alpha-id");
     assert_eq!(clean_bound["proxy_pool_name"], "Pool Alpha");
+    assert_eq!(clean_bound["video_quota_cooldown_cleared_at_ms"], 1798600000123u64);
   }
 
   #[tokio::test]

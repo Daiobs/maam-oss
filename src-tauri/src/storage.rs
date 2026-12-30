@@ -1213,6 +1213,8 @@ pub struct AccountRecord {
   pub active_cue_agent_uid: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub video_quota_cooldown_until_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub video_quota_cooldown_cleared_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2478,6 +2480,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("video_quota_cooldown_until_ms"))
         .and_then(|v| v.as_u64())
         .filter(|&v| v > 0);
+      let video_quota_cooldown_cleared_at_ms = item_obj
+        .get("videoQuotaCooldownClearedAtMs")
+        .or_else(|| item_obj.get("video_quota_cooldown_cleared_at_ms"))
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2508,6 +2515,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         cue_agents,
         active_cue_agent_uid,
         video_quota_cooldown_until_ms,
+        video_quota_cooldown_cleared_at_ms,
       });
     }
   }

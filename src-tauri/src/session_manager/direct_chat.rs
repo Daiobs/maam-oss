@@ -3616,10 +3616,21 @@ impl SessionManager {
                   Some(prog_tx.clone()),
                 )
                 .await;
+              let has_delivered_video = match &resolved_muse {
+                crate::protocol_client::ProtocolOutcome::Ok(r) => {
+                  r.media.iter().any(|m| m.kind == "video")
+                }
+                _ => false,
+              };
+              if has_delivered_video {
+                mgr
+                  .mark_muse_video_delivery_succeeded(&app_handle, &effective_key.uuid)
+                  .await;
+                break resolved_muse;
+              }
               let is_video_limit = match &resolved_muse {
                 crate::protocol_client::ProtocolOutcome::Ok(r) => {
-                  !r.media.iter().any(|m| m.kind == "video")
-                    && crate::protocol_muse::detect_muse_video_quota_exhausted(&r.text)
+                  crate::protocol_muse::detect_muse_video_quota_exhausted(&r.text)
                 }
                 _ => false,
               };

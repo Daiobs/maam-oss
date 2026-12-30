@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.3)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.4)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.3"
+            tag="v${cfg_version}-oss.4"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -122,7 +122,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.3"
+            tag="v${cfg_version}-oss.4"
           fi
           ver="${tag#v}"
           ver="${ver#V}"

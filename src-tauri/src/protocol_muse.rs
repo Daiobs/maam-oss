@@ -6835,79 +6835,143 @@ fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
 
+fn looks_like_longform_document(trimmed: &str) -> bool {
+  let mut heading_or_table_lines = 0usize;
+  let mut line_count = 0usize;
+  for line in trimmed.lines() {
+    line_count += 1;
+    let l = line.trim_start();
+    if l.starts_with("# ")
+      || l.starts_with("## ")
+      || l.starts_with("### ")
+      || (l.starts_with('|') && l.matches('|').count() >= 3)
+    {
+      heading_or_table_lines += 1;
+      if heading_or_table_lines >= 2 {
+        return true;
+      }
+    }
+  }
+  line_count >= 12
+}
+
 pub fn detect_muse_video_quota_exhausted(text: &str) -> bool {
   let trimmed = text.trim();
   if trimmed.is_empty() {
     return false;
   }
+  let char_len = trimmed.chars().count();
+  let is_longform = looks_like_longform_document(trimmed);
   let low = trimmed.to_ascii_lowercase();
-  if low.contains("video_weekly_budget_exhausted")
-    || low.contains("video_daily_budget_exhausted")
-    || low.contains("media_weekly_budget_exhausted")
-    || low.contains("media_daily_budget_exhausted")
-  {
-    return true;
+
+  // Tier 1: Explicit backend error codes & verbatim platform refusal notices.
+  // Longform Markdown reports/reviews (e.g. 4k-7k char research docs quoting quota terms) are excluded.
+  if !is_longform && char_len <= 1200 {
+    if low.contains("video_weekly_budget_exhausted")
+      || low.contains("video_daily_budget_exhausted")
+      || low.contains("media_weekly_budget_exhausted")
+      || low.contains("media_daily_budget_exhausted")
+    {
+      return true;
+    }
   }
-  if trimmed.contains("你已达到每周视频生成数量上限")
-    || trimmed.contains("立即升级即可创建更多视频")
-    || trimmed.contains("视频生成数量上限")
+  if !is_longform && char_len <= 600 {
+    if trimmed.contains("你已达到每周视频生成数量上限")
+      || trimmed.contains("您已达到每周视频生成数量上限")
+      || trimmed.contains("你已达到视频生成数量上限")
+      || trimmed.contains("您已达到视频生成数量上限")
+      || trimmed.contains("立即升级即可创建更多视频")
+      || low.contains("you've reached your weekly video generation limit")
+      || low.contains("you have reached your weekly video generation limit")
+      || low.contains("you've reached your daily video generation limit")
+      || low.contains("you have reached your daily video generation limit")
+      || low.contains("your video limit for the last 7 days has been reached")
+      || low.contains("your video limit for the past 7 days has been reached")
+      || low.contains("your video limit for the rolling 7 days has been reached")
+      || low.contains("your video limit for the last 24 hours has been reached")
+      || low.contains("your video limit for the past 24 hours has been reached")
+      || low.contains("upgrade now to create more videos")
+      || low.contains("upgrade to create more videos")
+    {
+      return true;
+    }
+  }
+
+  // Tier 2: Short refusal notice fallback ONLY (<= 320 chars, non-longform, explicitly video-scoped).
+  // Never triggers on cross-paragraph prose like "24小时 + 生成 + 不足/上限" or "video + limit + reached".
+  if is_longform || char_len > 320 {
+    return false;
+  }
+
+  if trimmed.contains("视频生成数量上限")
     || trimmed.contains("视频生成上限")
-    || (trimmed.contains("每周") && trimmed.contains("视频") && trimmed.contains("上限"))
-    || ((trimmed.contains("过去7天")
-      || trimmed.contains("最近7天")
-      || trimmed.contains("近7天")
-      || trimmed.contains("滚动7天")
-      || trimmed.contains("过去 7 天")
-      || trimmed.contains("最近 7 天")
-      || trimmed.contains("近 7 天")
-      || trimmed.contains("滚动 7 天")
-      || trimmed.contains("24小时")
-      || trimmed.contains("24 小时"))
-      && (trimmed.contains("视频") || trimmed.contains("生成"))
+    || trimmed.contains("视频额度已用尽")
+    || trimmed.contains("视频额度已用完")
+    || trimmed.contains("视频额度不足")
+    || trimmed.contains("视频额度已达上限")
+    || trimmed.contains("视频额度达到上限")
+    || trimmed.contains("视频生成额度已达上限")
+    || trimmed.contains("视频生成额度达到上限")
+    || trimmed.contains("视频生成额度已用尽")
+    || trimmed.contains("视频生成额度已用完")
+    || trimmed.contains("视频生成额度已耗尽")
+    || trimmed.contains("视频生成额度不足")
+    || trimmed.contains("视频生成次数已用完")
+    || trimmed.contains("视频生成次数已达上限")
+    || trimmed.contains("视频次数已用完")
+    || trimmed.contains("视频数量上限")
+    || (trimmed.contains("视频")
+      && (trimmed.contains("每周")
+        || trimmed.contains("本周")
+        || trimmed.contains("本月")
+        || trimmed.contains("过去7天")
+        || trimmed.contains("最近7天")
+        || trimmed.contains("近7天")
+        || trimmed.contains("滚动7天")
+        || trimmed.contains("过去 7 天")
+        || trimmed.contains("最近 7 天")
+        || trimmed.contains("近 7 天")
+        || trimmed.contains("滚动 7 天")
+        || trimmed.contains("24小时")
+        || trimmed.contains("24 小时"))
       && (trimmed.contains("上限")
         || trimmed.contains("耗尽")
         || trimmed.contains("用完")
         || trimmed.contains("用尽")
         || trimmed.contains("已满")
         || trimmed.contains("不足")))
-    || (trimmed.contains("视频")
-      && (trimmed.contains("达到上限")
-        || trimmed.contains("已达上限")
-        || trimmed.contains("额度已用尽")
-        || trimmed.contains("额度已用完")
-        || trimmed.contains("额度不足")
-        || trimmed.contains("次数已用完")
-        || trimmed.contains("次数上限")
-        || trimmed.contains("数量上限")))
   {
     return true;
   }
-  let has_limit_word = low.contains("limit")
-    || low.contains("quota")
-    || low.contains("budget")
-    || low.contains("allowance");
+
   let has_exhaust_word = low.contains("reached")
     || low.contains("exceeded")
-    || low.contains("upgrade")
     || low.contains("exhausted")
     || low.contains("depleted")
     || low.contains("used up");
   low.contains("weekly video generation limit")
     || low.contains("daily video generation limit")
+    || low.contains("weekly video limit")
+    || low.contains("daily video limit")
     || low.contains("reached your weekly video")
     || low.contains("reached your daily video")
-    || low.contains("video generation limit")
-    || (has_limit_word
-      && has_exhaust_word
-      && (low.contains("video") || low.contains("media") || low.contains("generation"))
-      && (low.contains("limit for the past 7 days")
-        || low.contains("limit for the last 7 days")
-        || low.contains("limit for the rolling 7 days")
-        || low.contains("limit for the past 24 hours")
-        || low.contains("limit for the rolling 24 hours")
-        || low.contains("rolling 24-hour")
-        || low.contains("rolling 24h")))
-    || (low.contains("video") && low.contains("limit") && has_exhaust_word)
+    || (has_exhaust_word
+      && (low.contains("video generation limit")
+        || low.contains("video generation quota")
+        || low.contains("video generation budget")
+        || low.contains("video quota")
+        || low.contains("video budget")
+        || low.contains("7-day video")
+        || low.contains("7 day video")
+        || low.contains("24-hour video")
+        || low.contains("24 hour video")
+        || (low.contains("video")
+          && (low.contains("limit for the past 7 days")
+            || low.contains("limit for the last 7 days")
+            || low.contains("limit for the rolling 7 days")
+            || low.contains("limit for the past 24 hours")
+            || low.contains("limit for the last 24 hours")
+            || low.contains("limit for the rolling 24 hours")))))
 }
 
 pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {
@@ -13593,6 +13657,26 @@ mod tests {
     ));
     assert!(detect_muse_video_quota_exhausted(
       "video_weekly_budget_exhausted"
+    ));
+    assert!(detect_muse_video_quota_exhausted(
+      "Sorry, you've hit your weekly video limit. Upgrade to continue."
+    ));
+    // Regression guards: longform text research/review reports must NEVER trip video quota cooldown
+    let research_report = "# GitHub 星榜日报——产品体验与阅读设计\n\n## 24 小时榜单口径\n\n每 24 小时定时生成快照，候选条目上限 8 条；当一手证据不足时直接标注原因未明。\n\n## 视觉与视频管线红队\n\n当前文档提到视频模型与重试次数上限配置，以及 API rate limit reached 后的退避策略。\n";
+    assert!(!detect_muse_video_quota_exhausted(research_report));
+    assert!(!detect_muse_video_quota_exhausted(
+      "24 小时内最多生成 8 份日报，目前有效数据源不足，建议延后出刊。"
+    ));
+    assert!(!detect_muse_video_quota_exhausted(
+      "The video upload size limit was exceeded (max 50MB). Please compress the file first."
+    ));
+    let long_prose_quoting_code = format!(
+      "# Quota Analysis\n\n## Findings\n\n{} Note that backend may return video_daily_budget_exhausted when rolling 7-day video budget is spent.",
+      "Background architecture notes. ".repeat(60)
+    );
+    assert!(!detect_muse_video_quota_exhausted(&long_prose_quoting_code));
+    assert!(!detect_muse_video_quota_exhausted(
+      "## 红队结论：视觉/媒体管线\n\n视频是重新生成而非逐帧精确动画，且未见重试次数上限与预算熔断保护。"
     ));
   }
 

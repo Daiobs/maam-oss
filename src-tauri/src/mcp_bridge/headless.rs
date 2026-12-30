@@ -14,6 +14,7 @@ pub(super) struct IsolatedSessionTaskState {
   pub(super) pending_approval: Option<crate::storage::DirectApprovalRequest>,
   pub(super) error: Option<String>,
   pub(super) error_kind_override: Option<&'static str>,
+  pub(super) video_quota_cooldown_until_ms: Option<u64>,
   pub(super) submitted: Option<bool>,
   pub(super) needs_verify: bool,
   pub(super) notify: Arc<Notify>,
@@ -35,6 +36,7 @@ impl IsolatedSessionTaskState {
       pending_approval: None,
       error: None,
       error_kind_override: None,
+      video_quota_cooldown_until_ms: None,
       submitted,
       needs_verify: false,
       notify: Arc::new(Notify::new()),
@@ -725,12 +727,15 @@ async fn apply_studio_outcome_to_isolated_state(
       media,
     } => {
       let cached = mgr.cache_studio_media_items_for_mcp(media).await;
-      if !cached
+      let has_delivered_video = cached
         .iter()
-        .any(|m| m.attachment.kind == "video" && has_delivered_media(&m.attachment))
-        && crate::protocol_muse::detect_muse_video_quota_exhausted(&text)
-      {
-        mgr.mark_muse_video_quota_cooldown(app, account_uuid).await;
+        .any(|m| m.attachment.kind == "video" && has_delivered_media(&m.attachment));
+      let mut video_quota_cooldown_until_ms = None;
+      if has_delivered_video {
+        mgr.mark_muse_video_delivery_succeeded(app, account_uuid).await;
+      } else if crate::protocol_muse::detect_muse_video_quota_exhausted(&text) {
+        video_quota_cooldown_until_ms =
+          Some(mgr.mark_muse_video_quota_cooldown(app, account_uuid).await);
       }
       let mut st = state_arc.lock().await;
       st.session_id = Some(session_id);
@@ -742,6 +747,7 @@ async fn apply_studio_outcome_to_isolated_state(
       st.pending_approval = None;
       st.error = None;
       st.error_kind_override = None;
+      st.video_quota_cooldown_until_ms = video_quota_cooldown_until_ms;
       st.submitted = Some(true);
       st.needs_verify = false;
       Arc::clone(&st.notify)
@@ -1002,6 +1008,7 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     pending_approval,
     error,
     error_kind,
+    video_quota_cooldown_until_ms,
   ) = {
     let st = st_arc.lock().await;
     let attachments: Vec<crate::storage::GroupMediaAttachment> =
@@ -1027,6 +1034,7 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
       st.pending_approval.clone(),
       st.error.clone(),
       error_kind,
+      st.video_quota_cooldown_until_ms,
     )
   };
   // Lock is released BEFORE any std::fs::metadata calls inside cached_media_items_to_mcp_json.
@@ -1053,6 +1061,7 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
     "error": error,
     "error_kind": error_kind,
+    "video_quota_cooldown_until_ms": video_quota_cooldown_until_ms,
   }))
 }
 
@@ -1428,12 +1437,23 @@ async fn exec_get_session_turn(
       };
       let cached_attachments: Vec<crate::storage::GroupMediaAttachment> =
         cached_media.iter().map(|m| m.attachment.clone()).collect();
+      let has_delivered_video = cached_attachments
+        .iter()
+        .any(|m| m.kind == "video" && has_delivered_media(m));
       let error_kind =
         classify_mcp_error_kind("muse", reply_status, None, &text, &cached_attachments);
-      if reply_status == GroupReplyStatus::Done && error_kind == Some("video_quota_exhausted") {
+      let mut video_quota_cooldown_until_ms = None;
+      if reply_status == GroupReplyStatus::Done && has_delivered_video {
         mgr
-          .mark_muse_video_quota_cooldown(app, &ctx.account.uuid)
+          .mark_muse_video_delivery_succeeded(app, &ctx.account.uuid)
           .await;
+      } else if reply_status == GroupReplyStatus::Done && error_kind == Some("video_quota_exhausted")
+      {
+        video_quota_cooldown_until_ms = Some(
+          mgr
+            .mark_muse_video_quota_cooldown(app, &ctx.account.uuid)
+            .await,
+        );
       }
       Ok(json!({
         "kind": "session_turn",
@@ -1449,6 +1469,7 @@ async fn exec_get_session_turn(
         "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
         "error": Value::Null,
         "error_kind": error_kind,
+        "video_quota_cooldown_until_ms": video_quota_cooldown_until_ms,
         "history_event_count": history_event_count,
         "history_truncated": history_truncated,
       }))
@@ -1998,6 +2019,7 @@ mod tests {
       cue_agents: vec![],
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
     };
 
     let pools = vec![
@@ -2187,6 +2209,7 @@ mod tests {
       cue_agents: vec![],
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: cooldown_until,
+      video_quota_cooldown_cleared_at_ms: None,
     };
 
     let pools = vec![
@@ -2777,6 +2800,11 @@ mod tests {
       classify_mcp_error_kind("muse", GroupReplyStatus::Done, None, &long_prose, &empty_media),
       None
     );
+    let long_research_report = "# GitHub 星榜日报\n\n## 24 小时榜单说明\n\n每 24 小时定时生成一次摘要，上限 8 条；一手证据不足时写原因未明。\n\n## 视觉与视频管线评审\n\n讨论视频生成与重试次数上限，以及 API limit reached 退避策略。";
+    assert_eq!(
+      classify_mcp_error_kind("muse", GroupReplyStatus::Done, None, long_research_report, &empty_media),
+      None
+    );
     assert_eq!(
       classify_mcp_error_kind(
         "muse",
@@ -3035,6 +3063,7 @@ mod tests {
       cue_agents: vec![],
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
     };
     let mut acc2 = acc1.clone();
     acc2.uuid = "u-2".to_string();
@@ -3092,6 +3121,7 @@ mod tests {
       cue_agents: vec![],
       active_cue_agent_uid: None,
       video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
     };
     let mut acc_without_ts = acc_with_ts.clone();
     acc_without_ts.uuid = "u-cred-2".to_string();
