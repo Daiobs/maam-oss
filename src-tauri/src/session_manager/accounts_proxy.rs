@@ -6,6 +6,8 @@ pub(super) struct DeferredWindowsCookieImport {
   pub clear_hosts: Vec<String>,
   pub specs: Vec<platform::ImportedCookieSpec>,
   pub saved_at_ms: u64,
+  #[serde(default)]
+  pub merge_only: bool,
 }
 
 pub(super) const DEFERRED_WINDOWS_COOKIES_FILE: &str = ".deferred-sync-cookies.json";
@@ -332,6 +334,7 @@ impl SessionManager {
         } else {
           0
         },
+        credential_updated_at_ms: None,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
@@ -403,10 +406,22 @@ impl SessionManager {
         crate::protocol_muse::invalidate_account_caches(&created_key.uuid);
       }
 
-      if let Some(hint) = cookie_hint {
+      {
         let mut locked = self.inner.lock().await;
-        locked.cookie_identity_hints.insert(created_key.clone(), hint);
+        if let Some(hint) = cookie_hint {
+          locked.cookie_identity_hints.insert(created_key.clone(), hint);
+        }
+        if let Some(target) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
+        {
+          target.credential_updated_at_ms = Some(now_ms());
+          locked.persist_or_notify(MessageWrites::Unchanged);
+        }
       }
+      self.mark_store_dirty();
 
       #[cfg(desktop)]
       if let Some(summary) = win_cold_summary {
@@ -2349,6 +2364,17 @@ impl SessionManager {
     specs: &[platform::ImportedCookieSpec],
     clear_hosts: &[String],
   ) -> Result<(), String> {
+    Self::save_deferred_windows_cookies_with_mode(profile_dir, specs, clear_hosts, false)
+  }
+
+  #[cfg_attr(not(windows), allow(dead_code))]
+  pub(super) fn save_deferred_windows_cookies_with_mode(
+    profile_dir: &Path,
+    specs: &[platform::ImportedCookieSpec],
+    clear_hosts: &[String],
+    merge_only: bool,
+  ) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if specs.is_empty() {
       return Ok(());
     }
@@ -2358,11 +2384,17 @@ impl SessionManager {
       clear_hosts: clear_hosts.to_vec(),
       specs: specs.to_vec(),
       saved_at_ms: now_ms(),
+      merge_only,
     };
     let json = serde_json::to_vec(&payload)
       .map_err(|e| format!("序列化延迟 Cookie 缓存失败: {e}"))?;
     let dest = profile_dir.join(DEFERRED_WINDOWS_COOKIES_FILE);
-    let tmp = profile_dir.join(format!("{DEFERRED_WINDOWS_COOKIES_FILE}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = profile_dir.join(format!(
+      "{DEFERRED_WINDOWS_COOKIES_FILE}.tmp.{}.{}",
+      std::process::id(),
+      seq
+    ));
     std::fs::write(&tmp, &json)
       .map_err(|e| format!("写入延迟 Cookie 缓存失败: {e}"))?;
     if let Err(e) = std::fs::rename(&tmp, &dest) {
@@ -2370,6 +2402,492 @@ impl SessionManager {
       return Err(format!("落盘延迟 Cookie 缓存失败: {e}"));
     }
     Ok(())
+  }
+
+  pub(super) fn muse_cookie_rotation_lock(&self, account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = account_uuid.trim().to_ascii_lowercase();
+    let mut map = self
+      .muse_cookie_rotation_locks
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 128 {
+      map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    if let Some(existing) = map.get(&key).and_then(|w| w.upgrade()) {
+      return existing;
+    }
+    let created = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&created));
+    created
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  fn build_rotated_muse_cookie_spec(
+    rotated: &crate::protocol_muse::RotatedHatchSess,
+  ) -> platform::ImportedCookieSpec {
+    platform::ImportedCookieSpec {
+      name: "hatch_sess".to_string(),
+      value: rotated.value.clone(),
+      domain: rotated.domain.clone(),
+      path: rotated.path.clone(),
+      secure: rotated.secure,
+      http_only: rotated.http_only,
+      same_site: rotated.same_site.clone(),
+      max_age_secs: rotated.max_age_secs,
+    }
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  pub(super) fn is_muse_hatch_sess_spec(spec: &platform::ImportedCookieSpec) -> bool {
+    if spec.name.trim() != "hatch_sess" {
+      return false;
+    }
+    let d = spec.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    d == "muse.ai"
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  fn collect_muse_hatch_sess_in_specs(specs: &[platform::ImportedCookieSpec]) -> Vec<String> {
+    let mut vals = Vec::new();
+    for spec in specs {
+      if !Self::is_muse_hatch_sess_spec(spec) {
+        continue;
+      }
+      let val = spec.value.trim();
+      if !val.is_empty() && !vals.iter().any(|existing| existing == val) {
+        vals.push(val.to_string());
+      }
+    }
+    vals
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  pub(super) fn merge_rotated_muse_specs(
+    existing: &[platform::ImportedCookieSpec],
+    new_spec: platform::ImportedCookieSpec,
+  ) -> Vec<platform::ImportedCookieSpec> {
+    let mut merged: Vec<platform::ImportedCookieSpec> = existing
+      .iter()
+      .filter(|spec| !Self::is_muse_hatch_sess_spec(spec))
+      .cloned()
+      .collect();
+    merged.push(new_spec);
+    merged
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  pub(super) fn overlay_deferred_specs(
+    base: &[platform::ImportedCookieSpec],
+    overlay: &[platform::ImportedCookieSpec],
+  ) -> Vec<platform::ImportedCookieSpec> {
+    let mut merged = base.to_vec();
+    for item in overlay {
+      if Self::is_muse_hatch_sess_spec(item) {
+        merged = Self::merge_rotated_muse_specs(&merged, item.clone());
+      } else {
+        let item_dom = item.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        merged.retain(|cur| {
+          !(cur.name.trim() == item.name.trim()
+            && cur.domain.trim().trim_start_matches('.').eq_ignore_ascii_case(&item_dom)
+            && cur.path == item.path)
+        });
+        merged.push(item.clone());
+      }
+    }
+    merged
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  fn cas_matches_sent_hatch_sess(
+    current_vals: &[String],
+    sent_vals: &[String],
+    new_value: &str,
+  ) -> bool {
+    !current_vals.is_empty()
+      && !current_vals.iter().any(|cur| cur == new_value)
+      && current_vals
+        .iter()
+        .any(|cur| sent_vals.iter().any(|sent| sent == cur))
+  }
+
+  #[cfg_attr(not(any(windows, target_os = "macos", mobile)), allow(dead_code))]
+  fn read_cached_muse_hatch_sess_vals(&self, base_key: &AccountKey) -> Vec<String> {
+    if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+      if let Some((hdr, _)) = cache.get(base_key) {
+        let vals = crate::protocol_muse::collect_cookie_values_from_header(hdr, "hatch_sess");
+        if !vals.is_empty() {
+          return vals;
+        }
+      }
+    }
+    let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+    let sc = self
+      .sync_cookie_cache
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    sc.get(&key_str)
+      .map(|specs| Self::collect_muse_hatch_sess_in_specs(specs))
+      .unwrap_or_default()
+  }
+
+  pub(crate) async fn persist_rotated_muse_cookie_if_any(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    sent_cookie_header: &str,
+    proxy_url: Option<&Url>,
+  ) -> bool {
+    self
+      .persist_rotated_muse_cookie_inner(Some(app), key, sent_cookie_header, proxy_url)
+      .await
+  }
+
+  pub(super) async fn persist_rotated_muse_cookie_inner(
+    &self,
+    app: Option<&AppHandle>,
+    key: &AccountKey,
+    sent_cookie_header: &str,
+    proxy_url: Option<&Url>,
+  ) -> bool {
+    if !key.provider_id.is_muse() {
+      return false;
+    }
+    let Some(rotated) = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header) else {
+      return false;
+    };
+    let sent_vals =
+      crate::protocol_muse::collect_cookie_values_from_header(sent_cookie_header, "hatch_sess");
+    if sent_vals.is_empty() || sent_vals.iter().any(|v| v == &rotated.value) {
+      return false;
+    }
+    let old_len = sent_vals.last().map(|s| s.len()).unwrap_or(0);
+
+    let base_key = base_account_key(key);
+    let rot_lock = self.muse_cookie_rotation_lock(&base_key.uuid);
+    let _rot_guard = rot_lock.lock().await;
+
+    let (profile_dir, in_warm_pool, warm_wv) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
+      else {
+        return false;
+      };
+      if acc.auth_state == AuthState::LoggedOut {
+        return false;
+      }
+      let pdir = locked.app_data_dir.join("profiles").join(&base_key.uuid);
+      #[cfg(windows)]
+      let (warm, wv) = {
+        let entry = locked.warm_pool.get(&base_key);
+        let wv = entry.and_then(|e| app.and_then(|a| a.get_webview(&e.webview_label)));
+        (entry.is_some(), wv)
+      };
+      #[cfg(not(windows))]
+      let (warm, wv): (bool, Option<()>) = (false, None);
+      (pdir, warm, wv)
+    };
+
+    let muse_cookie_hosts = resolve_provider(&base_key.provider_id)
+      .map(|s| s.cookie_hosts())
+      .unwrap_or_else(|| vec!["muse.ai".to_string()]);
+    let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+    let new_spec = Self::build_rotated_muse_cookie_spec(&rotated);
+
+    #[cfg(any(windows, target_os = "macos", mobile))]
+    let merged_specs: Vec<platform::ImportedCookieSpec>;
+    #[cfg(any(windows, target_os = "macos", mobile))]
+    let mut is_partial_merge_only = false;
+
+    #[cfg(windows)]
+    {
+      if in_warm_pool {
+        let Some(wv) = warm_wv else {
+          crate::observability::log_account_audit(
+            base_key.provider_id.as_str(),
+            &base_key.uuid,
+            "cookie_rotate",
+            "skipped",
+            "warm_webview_unavailable",
+          );
+          return false;
+        };
+        let live_specs = match platform::read_windows_cookie_specs(&wv, muse_cookie_hosts.clone()).await {
+          Ok(specs) => specs,
+          Err(err) => {
+            crate::observability::log_account_audit(
+              base_key.provider_id.as_str(),
+              &base_key.uuid,
+              "cookie_rotate",
+              "error",
+              &format!("read_warm_webview_failed: {err}"),
+            );
+            return false;
+          }
+        };
+        let current_vals = Self::collect_muse_hatch_sess_in_specs(&live_specs);
+        if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          return false;
+        }
+        if let Err(err) = platform::write_windows_cookie_specs(&wv, &[new_spec.clone()], &[]).await {
+          crate::observability::log_account_audit(
+            base_key.provider_id.as_str(),
+            &base_key.uuid,
+            "cookie_rotate",
+            "error",
+            &format!("write_warm_webview_failed: {err}"),
+          );
+          return false;
+        }
+        Self::clear_deferred_windows_cookies(&profile_dir);
+        merged_specs = Self::merge_rotated_muse_specs(&live_specs, new_spec.clone());
+      } else if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
+        let current_vals = Self::collect_muse_hatch_sess_in_specs(&deferred.specs);
+        if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          return false;
+        }
+        let next_specs = Self::merge_rotated_muse_specs(&deferred.specs, new_spec.clone());
+        if let Err(err) = Self::save_deferred_windows_cookies_with_mode(
+          &profile_dir,
+          &next_specs,
+          &deferred.clear_hosts,
+          deferred.merge_only,
+        ) {
+          crate::observability::log_account_audit(
+            base_key.provider_id.as_str(),
+            &base_key.uuid,
+            "cookie_rotate",
+            "error",
+            &format!("save_deferred_failed: {err}"),
+          );
+          return false;
+        }
+        is_partial_merge_only = deferred.merge_only;
+        merged_specs = next_specs;
+      } else {
+        let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
+        if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          return false;
+        }
+        let existing_cached_specs = {
+          let sc = self
+            .sync_cookie_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+          sc.get(&key_str).cloned().unwrap_or_default()
+        };
+        let next_specs = Self::merge_rotated_muse_specs(&existing_cached_specs, new_spec.clone());
+        if let Err(err) =
+          Self::save_deferred_windows_cookies_with_mode(&profile_dir, &next_specs, &[], true)
+        {
+          crate::observability::log_account_audit(
+            base_key.provider_id.as_str(),
+            &base_key.uuid,
+            "cookie_rotate",
+            "error",
+            &format!("save_deferred_cold_failed: {err}"),
+          );
+          return false;
+        }
+        is_partial_merge_only = true;
+        merged_specs = next_specs;
+      }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      let _ = (&profile_dir, in_warm_pool, warm_wv);
+      let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
+      if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+        return false;
+      }
+      let Some(app_handle) = app else {
+        return false;
+      };
+      let Ok(parsed_uuid) = Uuid::parse_str(&base_key.uuid) else {
+        return false;
+      };
+      if let Err(err) =
+        platform::write_macos_cookies_to_store(app_handle, parsed_uuid, &[new_spec.clone()], &[])
+          .await
+      {
+        crate::observability::log_account_audit(
+          base_key.provider_id.as_str(),
+          &base_key.uuid,
+          "cookie_rotate",
+          "error",
+          &format!("write_macos_cookie_failed: {err}"),
+        );
+        return false;
+      }
+      let existing_cached_specs = {
+        let sc = self
+          .sync_cookie_cache
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        sc.get(&key_str).cloned().unwrap_or_default()
+      };
+      is_partial_merge_only = existing_cached_specs.is_empty();
+      merged_specs = Self::merge_rotated_muse_specs(&existing_cached_specs, new_spec.clone());
+    }
+
+    #[cfg(mobile)]
+    {
+      let _ = (&profile_dir, in_warm_pool, warm_wv);
+      let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
+      if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+        return false;
+      }
+      let Some(app_handle) = app else {
+        return false;
+      };
+      let entry_url = resolve_provider(&base_key.provider_id)
+        .map(|s| s.info.entry_url)
+        .unwrap_or_else(|| "https://muse.ai/".to_string());
+      let headers = vec![platform::imported_cookie_to_set_cookie_header(&new_spec)];
+      let mobile_specs = vec![platform::mobile::MobileImportedCookie {
+        name: new_spec.name.clone(),
+        value: new_spec.value.clone(),
+        domain: new_spec.domain.clone(),
+        path: new_spec.path.clone(),
+        secure: new_spec.secure,
+        http_only: new_spec.http_only,
+        same_site: new_spec.same_site.clone(),
+        max_age_secs: new_spec.max_age_secs,
+      }];
+      if let Err(err) = platform::mobile::import_profile_cookies(
+        app_handle,
+        &base_key.uuid,
+        &entry_url,
+        headers,
+        mobile_specs,
+        Vec::new(),
+      )
+      .await
+      {
+        crate::observability::log_account_audit(
+          base_key.provider_id.as_str(),
+          &base_key.uuid,
+          "cookie_rotate",
+          "error",
+          &format!("write_mobile_cookie_failed: {err}"),
+        );
+        return false;
+      }
+      let existing_cached_specs = {
+        let sc = self
+          .sync_cookie_cache
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        sc.get(&key_str).cloned().unwrap_or_default()
+      };
+      is_partial_merge_only = existing_cached_specs.is_empty();
+      merged_specs = Self::merge_rotated_muse_specs(&existing_cached_specs, new_spec.clone());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", mobile)))]
+    {
+      let _ = (
+        app,
+        proxy_url,
+        old_len,
+        &profile_dir,
+        in_warm_pool,
+        warm_wv,
+        &muse_cookie_hosts,
+        &key_str,
+        &new_spec,
+      );
+      return false;
+    }
+
+    #[cfg(any(windows, target_os = "macos", mobile))]
+    {
+      let rotated_at = now_ms();
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        let updated_hdr = if let Some((existing_hdr, _)) = cache.get(&base_key) {
+          crate::protocol_muse::replace_cookie_in_header(existing_hdr, "hatch_sess", &rotated.value)
+        } else {
+          let built = Self::build_cookie_header_for_hosts(&merged_specs, &muse_cookie_hosts);
+          if built.trim().is_empty() {
+            crate::protocol_muse::replace_cookie_in_header(
+              sent_cookie_header,
+              "hatch_sess",
+              &rotated.value,
+            )
+          } else {
+            built
+          }
+        };
+        cache.insert(base_key.clone(), (updated_hdr, rotated_at));
+      }
+      {
+        let mut sc = self
+          .sync_cookie_cache
+          .lock()
+          .unwrap_or_else(|e| e.into_inner());
+        if is_partial_merge_only {
+          if let Some(existing) = sc.get(&key_str).cloned() {
+            sc.insert(key_str, Self::overlay_deferred_specs(&existing, &merged_specs));
+          }
+        } else {
+          sc.insert(key_str, merged_specs);
+        }
+      }
+      crate::protocol_muse::evict_muse_creds_cache_for_cookie(sent_cookie_header, proxy_url);
+
+      let snap_opt = {
+        let mut locked = self.inner.lock().await;
+        if let Some(target) = locked
+          .store
+          .accounts
+          .iter_mut()
+          .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
+        {
+          if target.auth_state == AuthState::LoggedOut {
+            None
+          } else {
+            target.auth_updated_at_ms = target.auth_updated_at_ms.max(rotated_at);
+            target.credential_updated_at_ms = Some(rotated_at);
+            if let Some(max_age) = rotated.max_age_secs {
+              if max_age > 0 && target.cookie_expires_at_ms.is_some() {
+                let next_exp = rotated_at.saturating_add((max_age as u64).saturating_mul(1000));
+                if target.cookie_expires_at_ms.is_some_and(|cur| cur < next_exp) {
+                  target.cookie_expires_at_ms = Some(next_exp);
+                }
+              }
+            }
+            locked.persist_or_notify(MessageWrites::Unchanged);
+            Some(Self::snapshot_from_locked(&locked))
+          }
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_opt {
+        self.mark_store_dirty();
+        if let Some(app_handle) = app {
+          self.emit_snapshot(app_handle, &snap);
+        }
+        crate::observability::log_account_audit(
+          base_key.provider_id.as_str(),
+          &base_key.uuid,
+          "cookie_rotate",
+          "ok",
+          &format!(
+            "name=hatch_sess domain={} old_len={} new_len={}",
+            rotated.domain,
+            old_len,
+            rotated.value.len()
+          ),
+        );
+        return true;
+      }
+      false
+    }
   }
 
   #[cfg_attr(not(windows), allow(dead_code))]
@@ -2429,28 +2947,47 @@ impl SessionManager {
     profile_dir: &Path,
     webview: &tauri::Webview,
   ) {
+    let base_key = base_account_key(key);
+    let _muse_rot_guard = if base_key.provider_id.is_muse() {
+      Some(self.muse_cookie_rotation_lock(&base_key.uuid).lock_owned().await)
+    } else {
+      None
+    };
     let Some(deferred) = Self::load_deferred_windows_cookies(profile_dir) else {
       return;
     };
     match platform::write_windows_cookie_specs(webview, &deferred.specs, &deferred.clear_hosts).await {
       Ok(()) => {
         Self::clear_deferred_windows_cookies(profile_dir);
-        let base_key = base_account_key(key);
         let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
-        {
-          let mut sc = self
-            .sync_cookie_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-          sc.insert(key_str, deferred.specs.clone());
-        }
-        let cookie_hosts = resolve_provider(&key.provider_id)
-          .map(|s| s.cookie_hosts())
-          .unwrap_or_default();
-        let seeded_header = Self::build_cookie_header_for_hosts(&deferred.specs, &cookie_hosts);
-        if !seeded_header.is_empty() {
-          if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-            cache.insert(base_key, (seeded_header, now_ms()));
+        if deferred.merge_only {
+          {
+            let mut sc = self
+              .sync_cookie_cache
+              .lock()
+              .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = sc.get(&key_str).cloned() {
+              sc.insert(key_str, Self::overlay_deferred_specs(&existing, &deferred.specs));
+            }
+          }
+          // Invalidate protocol header cache so the next read fetches the full cookie jar from the warm WebView2.
+          self.invalidate_windows_protocol_cookie_cache(&base_key);
+        } else {
+          {
+            let mut sc = self
+              .sync_cookie_cache
+              .lock()
+              .unwrap_or_else(|e| e.into_inner());
+            sc.insert(key_str, deferred.specs.clone());
+          }
+          let cookie_hosts = resolve_provider(&key.provider_id)
+            .map(|s| s.cookie_hosts())
+            .unwrap_or_default();
+          let seeded_header = Self::build_cookie_header_for_hosts(&deferred.specs, &cookie_hosts);
+          if !seeded_header.is_empty() {
+            if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+              cache.insert(base_key, (seeded_header, now_ms()));
+            }
           }
         }
       }
@@ -2719,6 +3256,11 @@ impl SessionManager {
     )?;
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
+    let _muse_rot_guard = if provider_id.is_muse() {
+      Some(self.muse_cookie_rotation_lock(&uuid).lock_owned().await)
+    } else {
+      None
+    };
     let win_cold_summary = self
       .write_imported_cookies_to_store(
         app,
@@ -2781,7 +3323,9 @@ impl SessionManager {
           } else {
             AuthState::Unknown
           };
-          target.auth_updated_at_ms = now_ms();
+          let imported_at = now_ms();
+          target.auth_updated_at_ms = imported_at;
+          target.credential_updated_at_ms = Some(imported_at);
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
@@ -2839,17 +3383,7 @@ impl SessionManager {
     #[cfg(mobile)]
     {
       let _ = win_cold_summary;
-      if provider_id.is_cue() {
-        let snap = self.refresh_cue_account_status(app, &uuid).await?;
-        self.schedule_auth_cloud_push(app);
-        return Ok(snap);
-      }
-      if provider_id.is_xiaodou() || provider_id.is_dot() {
-        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
-        self.schedule_auth_cloud_push(app);
-        return Ok(snap);
-      }
-      let snap = {
+      {
         let mut locked = self.inner.lock().await;
         locked.account_page_errors.remove(&key);
         if let Some(hint) = cookie_hint {
@@ -2866,12 +3400,27 @@ impl SessionManager {
           } else {
             AuthState::Unknown
           };
-          target.auth_updated_at_ms = now_ms();
+          let imported_at = now_ms();
+          target.auth_updated_at_ms = imported_at;
+          target.credential_updated_at_ms = Some(imported_at);
           target.cookie_expires_at_ms = None;
           target.cookie_session_only = false;
         }
         locked.persist_or_notify(MessageWrites::Unchanged);
         self.mark_store_dirty();
+      }
+      if provider_id.is_cue() {
+        let snap = self.refresh_cue_account_status(app, &uuid).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
+      }
+      if provider_id.is_xiaodou() || provider_id.is_dot() {
+        let snap = self.refresh_lightweight_account_status(app, key, true).await?;
+        self.schedule_auth_cloud_push(app);
+        return Ok(snap);
+      }
+      let snap = {
+        let mut locked = self.inner.lock().await;
         locked.notice = Some("已通过 Cookie 更新账号登录态，点击账号即可进入".to_string());
         Self::snapshot_from_locked(&locked)
       };

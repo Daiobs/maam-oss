@@ -210,6 +210,7 @@ impl SessionManager {
     } else if target_key.provider_id.is_muse() {
       self
         .send_muse_side_chat_with_tracking(
+          app,
           target_key,
           "叠号网关旁聊",
           proxy_url.as_ref(),
@@ -294,17 +295,18 @@ impl SessionManager {
       )
     };
 
-    let outcome = auto_resolve_protocol_approvals(
-      &target_key.provider_id,
-      proxy_url.as_ref(),
-      &cookie_header,
-      None,
-      &self.auto_approve,
-      true,
-      initial_outcome,
-      progress_tx,
-    )
-    .await;
+    let outcome = self
+      .auto_resolve_protocol_approvals_for_key(
+        app,
+        target_key,
+        proxy_url.as_ref(),
+        &cookie_header,
+        None,
+        true,
+        initial_outcome,
+        progress_tx,
+      )
+      .await;
     if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(target_key));
     }
@@ -398,16 +400,29 @@ impl SessionManager {
       }
       if !in_warm_pool {
         if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
-          let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
-          if !hdr.trim().is_empty() {
-            let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
-            {
-              let mut sc = self
-                .sync_cookie_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-              sc.insert(key_str, deferred.specs);
+          let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+          let effective_specs = if deferred.merge_only {
+            let mut sc = self
+              .sync_cookie_cache
+              .lock()
+              .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = sc.get(&key_str).cloned() {
+              let merged = Self::overlay_deferred_specs(&existing, &deferred.specs);
+              sc.insert(key_str, merged.clone());
+              merged
+            } else {
+              deferred.specs
             }
+          } else {
+            let mut sc = self
+              .sync_cookie_cache
+              .lock()
+              .unwrap_or_else(|e| e.into_inner());
+            sc.insert(key_str, deferred.specs.clone());
+            deferred.specs
+          };
+          let hdr = Self::build_cookie_header_for_hosts(&effective_specs, &spec.cookie_hosts());
+          if !hdr.trim().is_empty() {
             if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
               cache.insert(base_key, (hdr.clone(), now));
             }
@@ -445,16 +460,29 @@ impl SessionManager {
         }
       }
       if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
-        let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
-        if !hdr.trim().is_empty() {
-          let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
-          {
-            let mut sc = self
-              .sync_cookie_cache
-              .lock()
-              .unwrap_or_else(|e| e.into_inner());
-            sc.insert(key_str, deferred.specs);
+        let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+        let effective_specs = if deferred.merge_only {
+          let mut sc = self
+            .sync_cookie_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+          if let Some(existing) = sc.get(&key_str).cloned() {
+            let merged = Self::overlay_deferred_specs(&existing, &deferred.specs);
+            sc.insert(key_str, merged.clone());
+            merged
+          } else {
+            deferred.specs
           }
+        } else {
+          let mut sc = self
+            .sync_cookie_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+          sc.insert(key_str, deferred.specs.clone());
+          deferred.specs
+        };
+        let hdr = Self::build_cookie_header_for_hosts(&effective_specs, &spec.cookie_hosts());
+        if !hdr.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
             cache.insert(base_key, (hdr.clone(), fallback_now));
           }
@@ -636,16 +664,29 @@ impl SessionManager {
           .ok()
           .flatten();
           if let Some(deferred) = deferred_opt {
-            let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
-            if !hdr.trim().is_empty() {
-              let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
-              {
-                let mut sc = self
-                  .sync_cookie_cache
-                  .lock()
-                  .unwrap_or_else(|e| e.into_inner());
-                sc.insert(key_str, deferred.specs);
+            let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
+            let effective_specs = if deferred.merge_only {
+              let mut sc = self
+                .sync_cookie_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+              if let Some(existing) = sc.get(&key_str).cloned() {
+                let merged = Self::overlay_deferred_specs(&existing, &deferred.specs);
+                sc.insert(key_str, merged.clone());
+                merged
+              } else {
+                deferred.specs
               }
+            } else {
+              let mut sc = self
+                .sync_cookie_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+              sc.insert(key_str, deferred.specs.clone());
+              deferred.specs
+            };
+            let hdr = Self::build_cookie_header_for_hosts(&effective_specs, &spec.cookie_hosts());
+            if !hdr.trim().is_empty() {
               if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
                 cache.insert(base_key, (hdr.clone(), now_ms()));
               }
@@ -662,7 +703,7 @@ impl SessionManager {
     }
   }
 
-  fn apply_quota_only_locked(
+  pub(super) fn apply_quota_only_locked(
     locked: &mut InnerState,
     key: &AccountKey,
     quota_text_opt: Option<String>,
@@ -772,6 +813,9 @@ impl SessionManager {
     let (qt, qp, qd) = if key.provider_id.is_muse() {
       match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          let _ = self
+            .persist_rotated_muse_cookie_if_any(app, &key, &cookie_header, proxy_url.as_ref())
+            .await;
           (st.quota_text, st.quota_percent, st.quota_detail)
         }
         _ => return false,
@@ -1095,19 +1139,27 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => Ok(self.get_snapshot().await),
       }
     } else if key.provider_id.is_muse() {
+      let mut effective_cookie = cookie_header.clone();
       let mut outcome =
-        crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await;
+        crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &effective_cookie).await;
       if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) && was_authenticated {
         self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
         if let Ok(fresh_cookie) = self.read_protocol_cookie_header_for_key(app, &key).await {
-          if !fresh_cookie.trim().is_empty() && fresh_cookie != cookie_header {
+          if !fresh_cookie.trim().is_empty() && fresh_cookie != effective_cookie {
+            effective_cookie = fresh_cookie;
             outcome =
-              crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &fresh_cookie).await;
+              crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &effective_cookie).await;
           }
         }
       }
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
+          if self
+            .persist_rotated_muse_cookie_if_any(app, &key, &effective_cookie, proxy_url.as_ref())
+            .await
+          {
+            self.schedule_auth_cloud_push(app);
+          }
           let _ = self
             .apply_detected_metadata(
               app,
@@ -2640,6 +2692,7 @@ impl SessionManager {
       if use_muse_side_chat {
         mgr
           .send_muse_side_chat_with_tracking(
+            app_handle,
             target_key,
             crate::protocol_muse::BRAIN_SIDE_CHAT_TITLE,
             proxy_url.as_ref(),
@@ -2653,6 +2706,7 @@ impl SessionManager {
       } else {
         mgr
           .send_muse_protocol_with_tracking(
+            app_handle,
             target_key,
             proxy_url.as_ref(),
             &cookie_header,
@@ -2758,17 +2812,18 @@ impl SessionManager {
         },
       }
     };
-    let outcome = auto_resolve_protocol_approvals(
-      &target_key.provider_id,
-      proxy_url.as_ref(),
-      &cookie_header,
-      bound_thread_url,
-      &mgr.auto_approve,
-      true,
-      initial_outcome,
-      Some(prog_tx),
-    )
-    .await;
+    let outcome = mgr
+      .auto_resolve_protocol_approvals_for_key(
+        app_handle,
+        target_key,
+        proxy_url.as_ref(),
+        &cookie_header,
+        bound_thread_url,
+        true,
+        initial_outcome,
+        Some(prog_tx),
+      )
+      .await;
     DirectOutcomeData::Protocol {
       target_key: target_key.clone(),
       proxy_url,
@@ -3517,6 +3572,7 @@ impl SessionManager {
             let mut muse_res = if ephemeral_session {
               mgr
                 .send_muse_fresh_session_with_tracking(
+                  &app_handle,
                   &key,
                   proxy_url.as_ref(),
                   &cookie_header,
@@ -3529,6 +3585,7 @@ impl SessionManager {
             } else {
               mgr
                 .send_muse_protocol_with_tracking(
+                  &app_handle,
                   &key,
                   proxy_url.as_ref(),
                   &cookie_header,
@@ -3543,21 +3600,22 @@ impl SessionManager {
             let mut tried_uuids: HashSet<String> = HashSet::from([key.uuid.clone()]);
             let mut switch_count = 0u8;
             loop {
-              let resolved_muse = auto_resolve_protocol_approvals(
-                &effective_key.provider_id,
-                effective_proxy_url.as_ref(),
-                &effective_cookie_header,
-                if switch_count == 0 {
-                  bound_thread_url.as_deref()
-                } else {
-                  None
-                },
-                &mgr.auto_approve,
-                true,
-                muse_res,
-                Some(prog_tx.clone()),
-              )
-              .await;
+              let resolved_muse = mgr
+                .auto_resolve_protocol_approvals_for_key(
+                  &app_handle,
+                  &effective_key,
+                  effective_proxy_url.as_ref(),
+                  &effective_cookie_header,
+                  if switch_count == 0 {
+                    bound_thread_url.as_deref()
+                  } else {
+                    None
+                  },
+                  true,
+                  muse_res,
+                  Some(prog_tx.clone()),
+                )
+                .await;
               let is_video_limit = match &resolved_muse {
                 crate::protocol_client::ProtocolOutcome::Ok(r) => {
                   !r.media.iter().any(|m| m.kind == "video")
@@ -3608,6 +3666,7 @@ impl SessionManager {
               muse_res = if ephemeral_session {
                 mgr
                   .send_muse_fresh_session_with_tracking(
+                    &app_handle,
                     &effective_key,
                     effective_proxy_url.as_ref(),
                     &effective_cookie_header,
@@ -3620,6 +3679,7 @@ impl SessionManager {
               } else {
                 mgr
                   .send_muse_protocol_with_tracking(
+                    &app_handle,
                     &effective_key,
                     effective_proxy_url.as_ref(),
                     &effective_cookie_header,
@@ -4827,6 +4887,7 @@ impl SessionManager {
               });
             mgr
               .resolve_muse_approval_with_tracking(
+                &app_handle,
                 &key,
                 proxy_url.as_ref(),
                 &cookie_header,
@@ -4842,17 +4903,18 @@ impl SessionManager {
           } else {
             crate::protocol_client::ProtocolOutcome::FallbackWebView("该服务暂不支持原地授权确认".to_string())
           };
-          auto_resolve_protocol_approvals(
-            &key.provider_id,
-            proxy_url.as_ref(),
-            &cookie_header,
-            bound_thread_url.as_deref(),
-            &mgr.auto_approve,
-            is_positive_approval_decision(&clean_decision),
-            initial_outcome,
-            Some(prog_tx),
-          )
-          .await
+          mgr
+            .auto_resolve_protocol_approvals_for_key(
+              &app_handle,
+              &key,
+              proxy_url.as_ref(),
+              &cookie_header,
+              bound_thread_url.as_deref(),
+              is_positive_approval_decision(&clean_decision),
+              initial_outcome,
+              Some(prog_tx),
+            )
+            .await
         } => Some(res),
       };
 
@@ -5295,6 +5357,7 @@ impl SessionManager {
               .map(ToString::to_string)
           });
         Box::pin(mgr.resolve_muse_approval_with_tracking(
+          &app_handle,
           &member_key,
           proxy_url.as_ref(),
           &cookie_header,
@@ -5311,12 +5374,12 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::FallbackWebView("该服务暂不支持原地授权确认".to_string())
       };
 
-      let outcome = Box::pin(auto_resolve_protocol_approvals(
-        &member_key.provider_id,
+      let outcome = Box::pin(mgr.auto_resolve_protocol_approvals_for_key(
+        &app_handle,
+        &member_key,
         proxy_url.as_ref(),
         &cookie_header,
         bound_thread_url.as_deref(),
-        &mgr.auto_approve,
         is_positive_approval_decision(&clean_decision),
         initial_outcome,
         Some(prog_tx),

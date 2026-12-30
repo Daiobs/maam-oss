@@ -2802,6 +2802,13 @@ impl SessionManager {
       }
 
       let _ = poller_handle.await;
+      let muse_key = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: muse_uuid.clone(),
+      };
+      let _ = mgr
+        .persist_rotated_muse_cookie_if_any(&app_h, &muse_key, &cookie_header, proxy_url.as_ref())
+        .await;
       if let Ok(mut map) = mgr.group_muse_watchers.lock() {
         if let Some(cur_tx) = map.get(&watcher_key) {
           if cur_tx.same_channel(&cancel_tx) {

@@ -1340,6 +1340,8 @@ pub struct SessionManager {
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
   protocol_cookie_read_lock: tokio::sync::Mutex<()>,
   windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
+  muse_cookie_rotation_locks:
+    std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
   #[cfg(any(desktop, target_os = "android"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
@@ -1549,6 +1551,7 @@ impl SessionManager {
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
       protocol_cookie_read_lock: tokio::sync::Mutex::new(()),
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
+      muse_cookie_rotation_locks: std::sync::Mutex::new(HashMap::new()),
       #[cfg(any(desktop, target_os = "android"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
@@ -1734,8 +1737,55 @@ impl SessionManager {
     self.acquire_account_protocol_channel(key).await
   }
 
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn auto_resolve_protocol_approvals_for_key(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    bound_thread_url: Option<&str>,
+    allow_auto_approve: bool,
+    initial_outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let effective_cookie = if base_key.provider_id.is_muse() {
+      self
+        .windows_protocol_cookie_cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&base_key).map(|(hdr, _)| hdr.clone()))
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| cookie_header.to_string())
+    } else {
+      cookie_header.to_string()
+    };
+    let out = Box::pin(auto_resolve_protocol_approvals(
+      &base_key.provider_id,
+      proxy_url,
+      &effective_cookie,
+      bound_thread_url,
+      &self.auto_approve,
+      allow_auto_approve,
+      initial_outcome,
+      progress_tx,
+    ))
+    .await;
+    if base_key.provider_id.is_muse()
+      && !matches!(out, crate::protocol_client::ProtocolOutcome::NeedsAuth(_))
+    {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, &base_key, &effective_cookie, proxy_url)
+        .await;
+    }
+    out
+  }
+
+  #[allow(clippy::too_many_arguments)]
   async fn send_muse_protocol_with_tracking(
     &self,
+    app: &AppHandle,
     key: &AccountKey,
     proxy_url: Option<&Url>,
     cookie_header: &str,
@@ -1765,6 +1815,11 @@ impl SessionManager {
       checkpoint,
     ))
     .await;
+    if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, key, cookie_header, proxy_url)
+        .await;
+    }
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1775,8 +1830,10 @@ impl SessionManager {
     res
   }
 
+  #[allow(clippy::too_many_arguments)]
   async fn send_muse_fresh_session_with_tracking(
     &self,
+    app: &AppHandle,
     key: &AccountKey,
     proxy_url: Option<&Url>,
     cookie_header: &str,
@@ -1806,6 +1863,11 @@ impl SessionManager {
       checkpoint,
     ))
     .await;
+    if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, key, cookie_header, proxy_url)
+        .await;
+    }
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1819,6 +1881,7 @@ impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn send_muse_side_chat_with_tracking(
     &self,
+    app: &AppHandle,
     key: &AccountKey,
     title: &str,
     proxy_url: Option<&Url>,
@@ -1851,6 +1914,11 @@ impl SessionManager {
       checkpoint,
     ))
     .await;
+    if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, key, cookie_header, proxy_url)
+        .await;
+    }
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1864,6 +1932,7 @@ impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn send_muse_group_protocol_with_tracking(
     &self,
+    app: &AppHandle,
     key: &AccountKey,
     group_title: &str,
     bound_thread_url: Option<&str>,
@@ -1901,6 +1970,11 @@ impl SessionManager {
       checkpoint,
     ))
     .await;
+    if !matches!(res.0, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, key, cookie_header, proxy_url)
+        .await;
+    }
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1914,6 +1988,7 @@ impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(crate) async fn resolve_muse_approval_with_tracking(
     &self,
+    app: &AppHandle,
     key: &AccountKey,
     proxy_url: Option<&Url>,
     cookie_header: &str,
@@ -1949,6 +2024,11 @@ impl SessionManager {
       allow_inline_auto.then_some(&muse_auto),
     ))
     .await;
+    if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+      let _ = self
+        .persist_rotated_muse_cookie_if_any(app, key, cookie_header, proxy_url)
+        .await;
+    }
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -2301,7 +2381,17 @@ impl SessionManager {
             )
             .await
             {
-              Ok(Ok((count, has_more))) => (key, is_cold, count, has_more, false),
+              Ok(Ok((count, has_more))) => {
+                let _ = mgr_item
+                  .persist_rotated_muse_cookie_if_any(
+                    &app_item,
+                    &key,
+                    &cookie_header,
+                    proxy_url.as_ref(),
+                  )
+                  .await;
+                (key, is_cold, count, has_more, false)
+              }
               Ok(Err(_)) => {
                 mgr_item.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
                 (key, is_cold, 0usize, false, true)

@@ -1,4 +1,6 @@
 use super::*;
+use crate::providers::ProviderId;
+use crate::storage::AccountKey;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
@@ -857,6 +859,8 @@ fn spawn_isolated_muse_session_task(
   mut cancel_rx: oneshot::Receiver<()>,
 ) {
   let account_uuid = params.account_uuid.clone();
+  let sent_cookie = params.cookie_header.clone();
+  let sent_proxy = params.proxy_url.clone();
   tauri::async_runtime::spawn(async move {
     let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let fwd_handle = spawn_isolated_progress_forwarder(Arc::clone(&state_arc), prog_rx);
@@ -876,6 +880,18 @@ fn spawn_isolated_muse_session_task(
         on_before_send,
       ) => Some(res),
     };
+    if !matches!(
+      outcome_opt,
+      Some(crate::protocol_muse::MuseStudioOutcome::NeedsAuth(_))
+    ) {
+      let muse_key = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: account_uuid.clone(),
+      };
+      let _ = mgr
+        .persist_rotated_muse_cookie_if_any(&app, &muse_key, &sent_cookie, sent_proxy.as_ref())
+        .await;
+    }
     drop(prog_tx);
     let Some(outcome) = outcome_opt else {
       fwd_handle.abort();
@@ -935,6 +951,18 @@ fn spawn_isolated_muse_approval_resume_task(
         Some(prog_tx.clone()),
       ) => Some(res),
     };
+    if !matches!(
+      outcome_opt,
+      Some(crate::protocol_muse::MuseStudioOutcome::NeedsAuth(_))
+    ) {
+      let muse_key = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: account_uuid.clone(),
+      };
+      let _ = mgr
+        .persist_rotated_muse_cookie_if_any(&app, &muse_key, &cookie_header, proxy_url.as_ref())
+        .await;
+    }
     drop(prog_tx);
     let Some(outcome) = outcome_opt else {
       fwd_handle.abort();
@@ -1221,6 +1249,13 @@ async fn exec_create_session(
     title,
   )
   .await?;
+  let muse_key = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: ctx.account.uuid.clone(),
+  };
+  let _ = mgr
+    .persist_rotated_muse_cookie_if_any(app, &muse_key, &ctx.cookie_header, ctx.proxy_url.as_ref())
+    .await;
   Ok(json!({
     "ok": true,
     "session_id": sid,
@@ -1327,6 +1362,18 @@ async fn exec_get_session_turn(
     200 * 1024 * 1024,
   )
   .await;
+  if !matches!(
+    inspect_res,
+    crate::protocol_muse::MuseStrictTurnOutcome::NeedsAuth(_)
+  ) {
+    let muse_key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: ctx.account.uuid.clone(),
+    };
+    let _ = mgr
+      .persist_rotated_muse_cookie_if_any(app, &muse_key, &ctx.cookie_header, ctx.proxy_url.as_ref())
+      .await;
+  }
   match inspect_res {
     crate::protocol_muse::MuseStrictTurnOutcome::Found {
       status,
@@ -1629,15 +1676,36 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
     return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
   }
+  let mut effective_cookie_header = ctx.cookie_header;
   let effective_session_id = match session_id_arg {
     Some(existing) => existing,
     None => {
-      crate::protocol_muse::create_isolated_muse_session(
+      let sid = crate::protocol_muse::create_isolated_muse_session(
         ctx.proxy_url.as_ref(),
-        &ctx.cookie_header,
+        &effective_cookie_header,
         "",
       )
-      .await?
+      .await?;
+      let muse_key = AccountKey {
+        provider_id: ProviderId::muse(),
+        uuid: ctx.account.uuid.clone(),
+      };
+      if mgr
+        .persist_rotated_muse_cookie_if_any(
+          app,
+          &muse_key,
+          &effective_cookie_header,
+          ctx.proxy_url.as_ref(),
+        )
+        .await
+      {
+        if let Ok(fresh) = mgr.read_protocol_cookie_header_for_key(app, &muse_key).await {
+          if !fresh.trim().is_empty() {
+            effective_cookie_header = fresh;
+          }
+        }
+      }
+      sid
     }
   };
   let effective_node_id =
@@ -1704,7 +1772,7 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   let params = crate::protocol_muse::MuseStudioSendParams {
     account_uuid: target_uuid,
     proxy_url: ctx.proxy_url,
-    cookie_header: ctx.cookie_header,
+    cookie_header: effective_cookie_header,
     session_id: Some(effective_session_id.clone()),
     session_title: String::new(),
     request_node_id: effective_node_id.clone(),
@@ -1880,6 +1948,7 @@ mod tests {
       quota_detail: None,
       auth_state,
       auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
@@ -2068,6 +2137,7 @@ mod tests {
       quota_detail: None,
       auth_state: AuthState::Authenticated,
       auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: true,
@@ -2915,6 +2985,7 @@ mod tests {
       quota_detail: None,
       auth_state: AuthState::Authenticated,
       auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: true,
@@ -2943,6 +3014,83 @@ mod tests {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0]["active_mcp_tasks"], 2);
     assert_eq!(listed[1]["active_mcp_tasks"], 0);
+    assert!(listed[0]["credential_updated_at_ms"].is_null());
+    assert!(listed[1]["credential_updated_at_ms"].is_null());
+  }
+
+  #[test]
+  fn diehao_list_accounts_exposes_credential_updated_at_ms_compatibly() {
+    let mut acc_with_ts = AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: "u-cred-1".to_string(),
+      alias: "m-cred-1".to_string(),
+      account_email: None,
+      group_name: None,
+      created_at_ms: 1,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: Some(80),
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 1_767_000_000_000,
+      credential_updated_at_ms: Some(1_767_000_123_456),
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: true,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
+    };
+    let mut acc_without_ts = acc_with_ts.clone();
+    acc_without_ts.uuid = "u-cred-2".to_string();
+    acc_without_ts.alias = "m-cred-2".to_string();
+    acc_without_ts.credential_updated_at_ms = None;
+
+    let listed = list_accounts_for_mcp_with_load(
+      &[acc_with_ts.clone(), acc_without_ts],
+      &[],
+      &[],
+      Some("muse"),
+      false,
+      None,
+      None,
+      None,
+      false,
+      1_767_000_200_000,
+      None,
+      None,
+    );
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["credential_updated_at_ms"], 1_767_000_123_456u64);
+    assert!(listed[1]["credential_updated_at_ms"].is_null());
+
+    // Ensure alias/proxy changes on AccountRecord do not alter credential_updated_at_ms in output
+    acc_with_ts.alias = "renamed-alias".to_string();
+    acc_with_ts.proxy_pool_id = Some("pool-x".to_string());
+    let listed_after = list_accounts_for_mcp_with_load(
+      &[acc_with_ts],
+      &[],
+      &[],
+      Some("muse"),
+      false,
+      None,
+      None,
+      None,
+      false,
+      1_767_000_300_000,
+      None,
+      None,
+    );
+    assert_eq!(listed_after[0]["credential_updated_at_ms"], 1_767_000_123_456u64);
   }
 
   #[test]

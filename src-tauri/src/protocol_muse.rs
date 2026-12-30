@@ -38,12 +38,376 @@ const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const MUSE_SUB_ACTION_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(300);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
+const MIN_ROTATED_HATCH_SESS_LEN: usize = 32;
+const ROTATED_HATCH_SESS_TTL: Duration = Duration::from_secs(1800);
+const ROTATED_HATCH_SESS_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RotatedHatchSess {
+  pub value: String,
+  pub domain: String,
+  pub path: String,
+  pub secure: bool,
+  pub http_only: bool,
+  pub same_site: Option<String>,
+  pub max_age_secs: Option<i64>,
+}
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
+static MUSE_ROTATED_HATCH_SESS: OnceLock<Mutex<HashMap<String, (RotatedHatchSess, Instant)>>> =
+  OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MUSE_SUB_ACTION_DISCOVERY_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static MUSE_SUB_ACTION_LAST_DISCOVERY_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn hatch_sess_hash_key(value: &str) -> String {
+  let digest = Sha256::digest(value.as_bytes());
+  format!("{digest:x}")
+}
+
+pub(crate) fn extract_cookie_value_from_header(cookie_header: &str, target_name: &str) -> Option<String> {
+  let mut found: Option<String> = None;
+  for part in cookie_header.split(';') {
+    let trimmed = part.trim();
+    if let Some((k, v)) = trimmed.split_once('=') {
+      if k.trim() == target_name {
+        let val = v.trim().trim_matches('"').trim();
+        if !val.is_empty() {
+          found = Some(val.to_string());
+        }
+      }
+    }
+  }
+  found
+}
+
+pub(crate) fn collect_cookie_values_from_header(cookie_header: &str, target_name: &str) -> Vec<String> {
+  let mut vals = Vec::new();
+  for part in cookie_header.split(';') {
+    let trimmed = part.trim();
+    if let Some((k, v)) = trimmed.split_once('=') {
+      if k.trim() == target_name {
+        let val = v.trim().trim_matches('"').trim();
+        if !val.is_empty() {
+          vals.push(val.to_string());
+        }
+      }
+    }
+  }
+  vals
+}
+
+pub(crate) fn replace_cookie_in_header(cookie_header: &str, name: &str, new_value: &str) -> String {
+  let mut out: Vec<String> = Vec::new();
+  let mut replaced = false;
+  for part in cookie_header.split(';') {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    if let Some((k, _)) = trimmed.split_once('=') {
+      if k.trim() == name {
+        if !replaced {
+          out.push(format!("{name}={new_value}"));
+          replaced = true;
+        }
+        continue;
+      }
+    }
+    out.push(trimmed.to_string());
+  }
+  if !replaced {
+    out.push(format!("{name}={new_value}"));
+  }
+  out.join("; ")
+}
+
+fn days_from_civil_utc(year: i64, month: u32, day: u32) -> i64 {
+  let y = year - if month <= 2 { 1 } else { 0 };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = (y - era * 400) as u64;
+  let m = month as u64;
+  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_http_cookie_expires_unix_secs(raw: &str) -> Option<i64> {
+  let cleaned = raw.trim();
+  let body = cleaned
+    .split_once(',')
+    .map(|(_, rest)| rest.trim())
+    .unwrap_or(cleaned);
+  let normalized = body.replace('-', " ");
+  let parts: Vec<&str> = normalized.split_whitespace().collect();
+  if parts.len() < 4 {
+    return None;
+  }
+  let (day, month, year, time_str) = if parts[0].chars().all(|c| c.is_ascii_digit()) {
+    // IMF-fixdate / RFC 850: "21 Oct 2015 07:28:00 GMT"
+    let d: u32 = parts[0].parse().ok()?;
+    let m = parse_http_month(parts[1])?;
+    let mut y: i64 = parts[2].parse().ok()?;
+    if y < 100 {
+      y += if y >= 70 { 1900 } else { 2000 };
+    }
+    (d, m, y, parts[3])
+  } else if let Some(m) = parse_http_month(parts[0]) {
+    // asctime without weekday: "Nov 6 08:49:37 1994"
+    let d: u32 = parts[1].parse().ok()?;
+    let y: i64 = parts.get(3)?.parse().ok()?;
+    (d, m, y, parts[2])
+  } else if parts.len() >= 5 {
+    // ANSI C asctime with weekday: "Sun Nov  6 08:49:37 1994"
+    let m = parse_http_month(parts[1])?;
+    let d: u32 = parts[2].parse().ok()?;
+    let y: i64 = parts[4].parse().ok()?;
+    (d, m, y, parts[3])
+  } else {
+    return None;
+  };
+  if !(1..=31).contains(&day) || !(1600..=9999).contains(&year) {
+    return None;
+  }
+  let mut tparts = time_str.split(':');
+  let hh: i64 = tparts.next()?.parse().ok()?;
+  let mm: i64 = tparts.next()?.parse().ok()?;
+  let ss: i64 = tparts.next()?.parse().ok()?;
+  if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+    return None;
+  }
+  let days = days_from_civil_utc(year, month, day);
+  Some(days * 86_400 + hh * 3_600 + mm * 60 + ss.min(59))
+}
+
+fn parse_http_month(raw: &str) -> Option<u32> {
+  let prefix: String = raw.chars().take(3).collect::<String>().to_ascii_lowercase();
+  match prefix.as_str() {
+    "jan" => Some(1),
+    "feb" => Some(2),
+    "mar" => Some(3),
+    "apr" => Some(4),
+    "may" => Some(5),
+    "jun" => Some(6),
+    "jul" => Some(7),
+    "aug" => Some(8),
+    "sep" => Some(9),
+    "oct" => Some(10),
+    "nov" => Some(11),
+    "dec" => Some(12),
+    _ => None,
+  }
+}
+
+pub(crate) fn extract_rotated_hatch_sess_at(
+  headers: &reqwest::header::HeaderMap,
+  sent_cookie_header: &str,
+  now_unix_secs: i64,
+) -> Option<RotatedHatchSess> {
+  let old_vals = collect_cookie_values_from_header(sent_cookie_header, "hatch_sess");
+  let mut candidate: Option<RotatedHatchSess> = None;
+
+  for raw in headers.get_all(reqwest::header::SET_COOKIE) {
+    let Ok(line) = raw.to_str() else {
+      continue;
+    };
+    let mut segs = line.split(';');
+    let Some(first) = segs.next() else {
+      continue;
+    };
+    let Some((raw_name, raw_val)) = first.split_once('=') else {
+      continue;
+    };
+    if raw_name.trim() != "hatch_sess" {
+      continue;
+    }
+    let val = raw_val.trim().trim_matches('"').trim();
+    if val.len() < MIN_ROTATED_HATCH_SESS_LEN
+      || val.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b';')
+    {
+      continue;
+    }
+
+    let mut max_age_seen = false;
+    let mut max_age_secs: Option<i64> = None;
+    let mut expires_seen = false;
+    let mut expires_secs: Option<i64> = None;
+    let mut is_clearing = false;
+    let mut domain: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut secure = false;
+    let mut http_only = false;
+    let mut same_site: Option<String> = None;
+
+    for attr in segs {
+      let a = attr.trim();
+      if a.is_empty() {
+        continue;
+      }
+      if a.eq_ignore_ascii_case("secure") {
+        secure = true;
+      } else if a.eq_ignore_ascii_case("httponly") {
+        http_only = true;
+      } else if let Some((k, v)) = a.split_once('=') {
+        let k_low = k.trim().to_ascii_lowercase();
+        let v_clean = v.trim();
+        match k_low.as_str() {
+          "max-age" => {
+            if let Ok(secs) = v_clean.parse::<i64>() {
+              max_age_seen = true;
+              if secs <= 0 {
+                is_clearing = true;
+              } else {
+                max_age_secs = Some(secs.clamp(60, 365 * 86_400));
+              }
+            }
+          }
+          "expires" => {
+            expires_seen = true;
+            if let Some(ts) = parse_http_cookie_expires_unix_secs(v_clean) {
+              expires_secs = Some(ts);
+            }
+          }
+          "domain" => {
+            let d = v_clean.trim().to_ascii_lowercase();
+            if !d.is_empty() {
+              domain = Some(d);
+            }
+          }
+          "path" => {
+            if v_clean.starts_with('/') && !v_clean.bytes().any(|b| b <= 0x20 || b == b';') {
+              path = Some(v_clean.to_string());
+            }
+          }
+          "samesite" => {
+            match v_clean.to_ascii_lowercase().as_str() {
+              "lax" => same_site = Some("lax".to_string()),
+              "strict" => same_site = Some("strict".to_string()),
+              "none" => same_site = Some("none".to_string()),
+              _ => {}
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+
+    if is_clearing {
+      continue;
+    }
+    if !max_age_seen && expires_seen {
+      // Fail-closed: if Expires= was present without Max-Age and failed to parse or is <= now, ignore header.
+      let Some(exp) = expires_secs else {
+        continue;
+      };
+      let delta = exp.saturating_sub(now_unix_secs);
+      if delta <= 0 {
+        continue;
+      }
+      max_age_secs = Some(delta.clamp(60, 365 * 86_400));
+    }
+    let normalized_domain = match domain.as_deref() {
+      None => ".muse.ai".to_string(),
+      Some(".muse.ai") | Some("muse.ai") => ".muse.ai".to_string(),
+      Some(_) => continue,
+    };
+
+    candidate = Some(RotatedHatchSess {
+      value: val.to_string(),
+      domain: normalized_domain,
+      path: path.unwrap_or_else(|| "/".to_string()),
+      secure,
+      http_only,
+      same_site,
+      max_age_secs,
+    });
+  }
+
+  let cand = candidate?;
+  if old_vals.iter().any(|old| old == &cand.value) {
+    return None;
+  }
+  Some(cand)
+}
+
+pub(crate) fn extract_rotated_hatch_sess(
+  headers: &reqwest::header::HeaderMap,
+  sent_cookie_header: &str,
+) -> Option<RotatedHatchSess> {
+  let now_unix_secs = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_secs() as i64)
+    .unwrap_or(0);
+  extract_rotated_hatch_sess_at(headers, sent_cookie_header, now_unix_secs)
+}
+
+fn store_rotated_hatch_sess_for_anchor(anchor_cookie_header: &str, rotated: RotatedHatchSess) {
+  let Some(anchor_val) = extract_cookie_value_from_header(anchor_cookie_header, "hatch_sess") else {
+    return;
+  };
+  if anchor_val == rotated.value {
+    return;
+  }
+  let key = hatch_sess_hash_key(&anchor_val);
+  let map = MUSE_ROTATED_HATCH_SESS.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    let now = Instant::now();
+    guard.retain(|_, (_, exp)| *exp > now);
+    if guard.len() >= ROTATED_HATCH_SESS_MAX_ENTRIES {
+      if let Some(oldest_k) = guard
+        .iter()
+        .min_by_key(|(_, (_, exp))| *exp)
+        .map(|(k, _)| k.clone())
+      {
+        guard.remove(&oldest_k);
+      }
+    }
+    guard.insert(key, (rotated, now + ROTATED_HATCH_SESS_TTL));
+  }
+}
+
+pub(crate) fn record_rotated_hatch_sess_with_anchor(
+  headers: &reqwest::header::HeaderMap,
+  anchor_cookie_header: &str,
+  sent_cookie_header: &str,
+) -> Option<RotatedHatchSess> {
+  let rotated = extract_rotated_hatch_sess(headers, sent_cookie_header)?;
+  store_rotated_hatch_sess_for_anchor(anchor_cookie_header, rotated.clone());
+  Some(rotated)
+}
+
+pub(crate) fn record_rotated_hatch_sess(
+  headers: &reqwest::header::HeaderMap,
+  sent_cookie_header: &str,
+) -> Option<RotatedHatchSess> {
+  record_rotated_hatch_sess_with_anchor(headers, sent_cookie_header, sent_cookie_header)
+}
+
+pub(crate) fn peek_rotated_hatch_sess(anchor_cookie_header: &str) -> Option<RotatedHatchSess> {
+  let anchor_val = extract_cookie_value_from_header(anchor_cookie_header, "hatch_sess")?;
+  let key = hatch_sess_hash_key(&anchor_val);
+  let map = MUSE_ROTATED_HATCH_SESS.get()?;
+  let mut guard = map.lock().ok()?;
+  let now = Instant::now();
+  if let Some((rot, exp)) = guard.get(&key) {
+    if *exp > now {
+      return Some(rot.clone());
+    }
+    guard.remove(&key);
+  }
+  None
+}
+
+pub(crate) fn take_rotated_hatch_sess(anchor_cookie_header: &str) -> Option<RotatedHatchSess> {
+  let anchor_val = extract_cookie_value_from_header(anchor_cookie_header, "hatch_sess")?;
+  let key = hatch_sess_hash_key(&anchor_val);
+  let map = MUSE_ROTATED_HATCH_SESS.get()?;
+  let mut guard = map.lock().ok()?;
+  let now = Instant::now();
+  let (rot, exp) = guard.remove(&key)?;
+  (exp > now).then_some(rot)
+}
 
 fn should_attempt_sub_action_discovery(last_attempt: Option<Instant>, now: Instant) -> bool {
   match last_attempt {
@@ -317,6 +681,42 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+fn evaluate_auth_check_response(
+  status: u16,
+  resp_headers: &reqwest::header::HeaderMap,
+  body_text: &str,
+  cookie_header: &str,
+) -> ProtocolOutcome<bool> {
+  if status == 401 {
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if status == 403 {
+    let trimmed = body_text.trim_start();
+    let low = trimmed.to_ascii_lowercase();
+    let looks_like_waf_html = trimmed.starts_with('<')
+      || low.contains("<!doctype html")
+      || low.contains("<html")
+      || low.contains("just a moment")
+      || low.contains("cloudflare")
+      || low.contains("attention required");
+    if looks_like_waf_html {
+      return ProtocolOutcome::FallbackWebView("Muse 鉴权被风控拦截(403)，请检查代理节点".to_string());
+    }
+    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
+  }
+  if status >= 500 || status == 429 {
+    return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权服务暂不可用 (HTTP {status})"));
+  }
+  if let Ok(v) = serde_json::from_str::<Value>(body_text) {
+    if (200..300).contains(&status) && v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+      let _ = record_rotated_hatch_sess(resp_headers, cookie_header);
+      return ProtocolOutcome::Ok(true);
+    }
+    return ProtocolOutcome::NeedsAuth("Muse 会话未登录".to_string());
+  }
+  ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string())
+}
+
 pub async fn auth_check(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -342,34 +742,9 @@ pub async fn auth_check(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权请求失败: {e}")),
   };
   let status = resp.status().as_u16();
+  let resp_headers = resp.headers().clone();
   let body_text = resp.text().await.unwrap_or_default();
-  if status == 401 {
-    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
-  }
-  if status == 403 {
-    let trimmed = body_text.trim_start();
-    let low = trimmed.to_ascii_lowercase();
-    let looks_like_waf_html = trimmed.starts_with('<')
-      || low.contains("<!doctype html")
-      || low.contains("<html")
-      || low.contains("just a moment")
-      || low.contains("cloudflare")
-      || low.contains("attention required");
-    if looks_like_waf_html {
-      return ProtocolOutcome::FallbackWebView("Muse 鉴权被风控拦截(403)，请检查代理节点".to_string());
-    }
-    return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
-  }
-  if status >= 500 || status == 429 {
-    return ProtocolOutcome::FallbackWebView(format!("Muse 鉴权服务暂不可用 (HTTP {status})"));
-  }
-  if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-      return ProtocolOutcome::Ok(true);
-    }
-    return ProtocolOutcome::NeedsAuth("Muse 会话未登录".to_string());
-  }
-  ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string())
+  evaluate_auth_check_response(status, &resp_headers, &body_text, cookie_header)
 }
 
 fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
@@ -657,6 +1032,7 @@ async fn discover_muse_sub_action_id(
 
 async fn post_muse_sub_action(
   client: &reqwest::Client,
+  anchor_cookie_header: &str,
   cookie_header: &str,
   action_id: &str,
 ) -> Option<(Option<String>, Option<u8>, QuotaDetail)> {
@@ -682,8 +1058,11 @@ async fn post_muse_sub_action(
   if !resp.status().is_success() {
     return None;
   }
+  let resp_headers = resp.headers().clone();
   let body = resp.text().await.ok()?;
-  parse_muse_subscription_response(&body)
+  let parsed = parse_muse_subscription_response(&body)?;
+  let _ = record_rotated_hatch_sess_with_anchor(&resp_headers, anchor_cookie_header, cookie_header);
+  Some(parsed)
 }
 
 pub async fn fetch_account_status(
@@ -695,6 +1074,10 @@ pub async fn fetch_account_status(
     ProtocolOutcome::FallbackWebView(msg) => return ProtocolOutcome::FallbackWebView(msg),
     ProtocolOutcome::Ok(_) | ProtocolOutcome::NeedsApproval { .. } => {}
   }
+  let effective_cookie = match peek_rotated_hatch_sess(cookie_header) {
+    Some(rot) => replace_cookie_in_header(cookie_header, "hatch_sess", &rot.value),
+    None => cookie_header.to_string(),
+  };
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
     return ProtocolOutcome::Ok(MuseAccountStatus {
       quota_text: None,
@@ -709,7 +1092,8 @@ pub async fn fetch_account_status(
     .and_then(|g| g.clone())
     .unwrap_or_else(|| DEFAULT_MUSE_SUB_ACTION_ID.to_string());
 
-  let mut parsed = post_muse_sub_action(&client, cookie_header, &action_id).await;
+  let mut parsed =
+    post_muse_sub_action(&client, cookie_header, &effective_cookie, &action_id).await;
   if parsed.is_none() {
     let retry_action_id: Option<String> = {
       let _discovery_guard = MUSE_SUB_ACTION_DISCOVERY_LOCK
@@ -738,7 +1122,7 @@ pub async fn fetch_account_status(
           {
             *g = Some(now);
           }
-          if let Some(fresh_id) = discover_muse_sub_action_id(&client, cookie_header).await {
+          if let Some(fresh_id) = discover_muse_sub_action_id(&client, &effective_cookie).await {
             if fresh_id != action_id {
               if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
                 *g = Some(fresh_id.clone());
@@ -756,7 +1140,7 @@ pub async fn fetch_account_status(
       }
     };
     if let Some(ref next_id) = retry_action_id {
-      parsed = post_muse_sub_action(&client, cookie_header, next_id).await;
+      parsed = post_muse_sub_action(&client, cookie_header, &effective_cookie, next_id).await;
     }
   }
 
@@ -828,6 +1212,8 @@ pub async fn fetch_gateway_creds(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
+  let mut active_cookie = cookie_header.to_string();
+  let mut pending_rotation: Option<RotatedHatchSess> = None;
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;
   let mut last_lease_err: Option<String> = None;
@@ -844,15 +1230,30 @@ pub async fn fetch_gateway_creds(
     if round % 3 == 0 {
       let wake_url = format!("{MUSE_ORIGIN}/api/hatch/vm/wake");
       let wake_body = serde_json::json!({ "retry_count": round });
-      let _ = post_muse_json_with_retry(
+      if let Ok(wake_resp) = post_muse_json_with_retry(
         client,
         proxy_url,
         &wake_url,
-        cookie_header,
+        &active_cookie,
         &wake_body,
         rem_secs.min(4),
       )
-      .await;
+      .await
+      {
+        if wake_resp.status().is_success() {
+          let wake_headers = wake_resp.headers().clone();
+          if let Ok(wv) = wake_resp.json::<Value>().await {
+            let wake_err = wv.get("ok").and_then(|b| b.as_bool()) == Some(false)
+              || wv.get("error").is_some_and(|e| !e.is_null());
+            if !wake_err {
+              if let Some(rot) = extract_rotated_hatch_sess(&wake_headers, &active_cookie) {
+                active_cookie = replace_cookie_in_header(&active_cookie, "hatch_sess", &rot.value);
+                pending_rotation = Some(rot);
+              }
+            }
+          }
+        }
+      }
     }
 
     for vm_type in ["standard", "hatch_vm"] {
@@ -868,7 +1269,7 @@ pub async fn fetch_gateway_creds(
         client,
         proxy_url,
         &lease_url,
-        cookie_header,
+        &active_cookie,
         &lease_body,
         step_rem_secs.min(15),
       )
@@ -893,6 +1294,7 @@ pub async fn fetch_gateway_creds(
       if !resp.status().is_success() {
         continue;
       }
+      let lease_headers = resp.headers().clone();
       if let Ok(v) = resp.json::<Value>().await {
         let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
         let gw = v.get("gatewayUrl").and_then(|s| s.as_str()).unwrap_or("");
@@ -902,6 +1304,23 @@ pub async fn fetch_gateway_creds(
           .and_then(|s| s.as_str())
           .filter(|s| !s.is_empty())
           .unwrap_or(vm_name);
+        let status_l = status.trim().to_ascii_lowercase();
+        let is_fatal_status = matches!(
+          status_l.as_str(),
+          "error" | "failed" | "disconnected" | "suspended" | "banned" | "denied" | "disabled"
+        );
+        let lease_auth_rejected = v.get("ok").and_then(|b| b.as_bool()) == Some(false)
+          || v.get("error").is_some_and(|e| !e.is_null())
+          || matches!(
+            status_l.as_str(),
+            "unauthorized" | "unauthenticated" | "expired" | "forbidden"
+          );
+        if !is_fatal_status && !lease_auth_rejected && !status_l.is_empty() {
+          if let Some(rot) = extract_rotated_hatch_sess(&lease_headers, &active_cookie) {
+            active_cookie = replace_cookie_in_header(&active_cookie, "hatch_sess", &rot.value);
+            pending_rotation = Some(rot);
+          }
+        }
         if status == "assigned" && !gw.is_empty() && !vm_id.is_empty() {
           leased = Some((
             vm_id.to_string(),
@@ -910,11 +1329,7 @@ pub async fn fetch_gateway_creds(
           ));
           break 'wake_loop;
         }
-        let status_l = status.trim().to_ascii_lowercase();
-        if matches!(
-          status_l.as_str(),
-          "error" | "failed" | "disconnected" | "suspended" | "banned" | "denied" | "disabled"
-        ) {
+        if is_fatal_status {
           fatal_status = Some(status.trim().to_string());
           break 'wake_loop;
         }
@@ -944,7 +1359,7 @@ pub async fn fetch_gateway_creds(
     client,
     proxy_url,
     &token_url,
-    cookie_header,
+    &active_cookie,
     &token_body,
     30,
   )
@@ -973,12 +1388,17 @@ pub async fn fetch_gateway_creds(
   if !(200..300).contains(&tok_status) {
     return ProtocolOutcome::FallbackWebView(format!("Muse 获取 token 失败: HTTP {tok_status}"));
   }
+  let tok_headers = tok_resp.headers().clone();
   let Ok(tok_json) = tok_resp.json::<Value>().await else {
     return ProtocolOutcome::FallbackWebView("Muse token JSON 无效".to_string());
   };
   let Some(auth_token) = tok_json.get("token").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
     return ProtocolOutcome::FallbackWebView("Muse 缺少 gateway auth_token".to_string());
   };
+  if let Some(rot) = extract_rotated_hatch_sess(&tok_headers, &active_cookie) {
+    active_cookie = replace_cookie_in_header(&active_cookie, "hatch_sess", &rot.value);
+    pending_rotation = Some(rot);
+  }
 
   let mut notary_token = tok_json
     .get("notary_token")
@@ -991,18 +1411,25 @@ pub async fn fetch_gateway_creds(
       client,
       proxy_url,
       &notary_url,
-      cookie_header,
+      &active_cookie,
       &notary_body,
       15,
     )
     .await
     {
+      let nr_ok = nr.status().is_success();
+      let nr_headers = nr.headers().clone();
       if let Ok(nv) = nr.json::<Value>().await {
         notary_token = nv
           .get("notaryToken")
           .or_else(|| nv.get("notary_token"))
           .and_then(|s| s.as_str())
           .map(ToString::to_string);
+        if nr_ok && notary_token.is_some() {
+          if let Some(rot) = extract_rotated_hatch_sess(&nr_headers, &active_cookie) {
+            pending_rotation = Some(rot);
+          }
+        }
       }
     }
   }
@@ -1011,6 +1438,10 @@ pub async fn fetch_gateway_creds(
     .is_some_and(|t| t.starts_with("delegation."))
   {
     return ProtocolOutcome::FallbackWebView("机密 VM (CVM) 需网页端证明，自动回退 WebView".to_string());
+  }
+
+  if let Some(rot) = pending_rotation {
+    store_rotated_hatch_sess_for_anchor(cookie_header, rot);
   }
 
   ProtocolOutcome::Ok(MuseGatewayCreds {
@@ -1200,6 +1631,13 @@ pub fn invalidate_account_caches(account_uuid: &str) {
       }
     }
   }
+}
+
+pub(crate) fn evict_muse_creds_cache_for_cookie(
+  cookie_header: &str,
+  proxy_url: Option<&url::Url>,
+) {
+  evict_muse_creds_cache(cookie_header, proxy_url);
 }
 
 fn evict_muse_creds_cache(cookie_header: &str, proxy_url: Option<&url::Url>) {
@@ -13911,5 +14349,192 @@ mod tests {
     assert!(!muse_text_promises_async_media(
       "不要生成视频了，我只是先问问方案。"
     ));
+  }
+
+  #[test]
+  fn extract_rotated_hatch_sess_handles_double_set_cookie_clear_and_new_in_both_orders() {
+    let old_tok = "old_hatch_sess_token_0123456789abcdef_0123456789abcdef";
+    let new_tok = "new_hatch_sess_token_fedcba9876543210_fedcba9876543210";
+    let sent = format!("other=1; hatch_sess={old_tok}");
+
+    // Order 1: real muse.ai sequence — clear host-only first, then issue .muse.ai token
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static(
+        "hatch_sess=; Max-Age=0; Path=/; SameSite=Lax; HttpOnly; Secure",
+      ),
+    );
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Max-Age=2592000; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"
+      ))
+      .unwrap(),
+    );
+    let rot = extract_rotated_hatch_sess_at(&headers, &sent, 1_767_000_000)
+      .expect("must extract new hatch_sess after Max-Age=0 clear header");
+    assert_eq!(rot.value, new_tok);
+    assert_eq!(rot.domain, ".muse.ai");
+    assert_eq!(rot.path, "/");
+    assert!(rot.secure);
+    assert!(rot.http_only);
+    assert_eq!(rot.same_site.as_deref(), Some("lax"));
+    assert_eq!(rot.max_age_secs, Some(2_592_000));
+
+    // Order 2: reverse sequence — new token first, then clear header must NOT erase it
+    let mut rev_headers = reqwest::header::HeaderMap::new();
+    rev_headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Max-Age=2592000; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"
+      ))
+      .unwrap(),
+    );
+    rev_headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static(
+        "hatch_sess=; Max-Age=0; Path=/; SameSite=Lax; HttpOnly; Secure",
+      ),
+    );
+    let rot_rev = extract_rotated_hatch_sess_at(&rev_headers, &sent, 1_767_000_000)
+      .expect("reverse order clear header must not clear extracted token");
+    assert_eq!(rot_rev.value, new_tok);
+  }
+
+  #[test]
+  fn extract_rotated_hatch_sess_rejects_clearing_invalid_same_and_foreign_domain() {
+    let old_tok = "old_hatch_sess_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let new_tok = "new_hatch_sess_token_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sent = format!("hatch_sess={old_tok}");
+    let now_secs = 1_767_000_000;
+
+    // Clearing-only (Max-Age=0)
+    let mut h_clear = reqwest::header::HeaderMap::new();
+    h_clear.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static("hatch_sess=; Max-Age=0; Path=/"),
+    );
+    assert!(extract_rotated_hatch_sess_at(&h_clear, &sent, now_secs).is_none());
+
+    // Negative Max-Age even with long value
+    let mut h_neg = reqwest::header::HeaderMap::new();
+    h_neg.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Max-Age=-1; Path=/; Domain=.muse.ai"
+      ))
+      .unwrap(),
+    );
+    assert!(extract_rotated_hatch_sess_at(&h_neg, &sent, now_secs).is_none());
+
+    // Expired HTTP date without Max-Age (IMF-fixdate, pre-1970, ANSI C asctime, and unparseable fail-closed)
+    for bad_exp in [
+      "Thu, 01 Jan 1970 00:00:00 GMT",
+      "Wed, 31 Dec 1969 23:59:59 GMT",
+      "Sun Nov  6 08:49:37 1994",
+      "not-a-valid-http-date",
+    ] {
+      let mut h_past = reqwest::header::HeaderMap::new();
+      h_past.append(
+        reqwest::header::SET_COOKIE,
+        reqwest::header::HeaderValue::from_str(&format!(
+          "hatch_sess={new_tok}; Expires={bad_exp}; Path=/; Domain=.muse.ai"
+        ))
+        .unwrap(),
+      );
+      assert!(
+        extract_rotated_hatch_sess_at(&h_past, &sent, now_secs).is_none(),
+        "must reject expired or unparseable Expires={bad_exp}"
+      );
+    }
+
+    // Future HTTP date without Max-Age should succeed
+    let mut h_future = reqwest::header::HeaderMap::new();
+    h_future.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Expires=Wed, 30 Dec 2099 12:00:00 GMT; Path=/; Domain=.muse.ai; Secure; HttpOnly"
+      ))
+      .unwrap(),
+    );
+    let fut = extract_rotated_hatch_sess_at(&h_future, &sent, now_secs)
+      .expect("future Expires must yield valid rotated token");
+    assert_eq!(fut.value, new_tok);
+    assert!(fut.max_age_secs.is_some_and(|s| s >= 60));
+
+    // Too short (< 32 chars)
+    let mut h_short = reqwest::header::HeaderMap::new();
+    h_short.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static("hatch_sess=short_val; Max-Age=2592000; Domain=.muse.ai"),
+    );
+    assert!(extract_rotated_hatch_sess_at(&h_short, &sent, now_secs).is_none());
+
+    // Identical value (no rotation)
+    let mut h_same = reqwest::header::HeaderMap::new();
+    h_same.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={old_tok}; Max-Age=2592000; Domain=.muse.ai"
+      ))
+      .unwrap(),
+    );
+    assert!(extract_rotated_hatch_sess_at(&h_same, &sent, now_secs).is_none());
+
+    // Foreign or subdomain scope
+    for bad_dom in [".evil.com", "sub.muse.ai", "notmuse.ai"] {
+      let mut h_dom = reqwest::header::HeaderMap::new();
+      h_dom.append(
+        reqwest::header::SET_COOKIE,
+        reqwest::header::HeaderValue::from_str(&format!(
+          "hatch_sess={new_tok}; Max-Age=2592000; Domain={bad_dom}"
+        ))
+        .unwrap(),
+      );
+      assert!(
+        extract_rotated_hatch_sess_at(&h_dom, &sent, now_secs).is_none(),
+        "must reject domain {bad_dom}"
+      );
+    }
+  }
+
+  #[test]
+  fn evaluate_auth_check_response_only_records_rotation_on_2xx_and_ok_true() {
+    let old_tok = "auth_gate_old_hatch_sess_0000000000000000000000000001";
+    let new_tok = "auth_gate_new_hatch_sess_0000000000000000000000000002";
+    let sent = format!("hatch_sess={old_tok}");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static("hatch_sess=; Max-Age=0; Path=/"),
+    );
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Max-Age=2592000; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"
+      ))
+      .unwrap(),
+    );
+
+    // 401, 403, 500, and 200+ok:false must NEVER record rotation
+    let _ = evaluate_auth_check_response(401, &headers, r#"{"ok":true}"#, &sent);
+    assert!(take_rotated_hatch_sess(&sent).is_none());
+
+    let _ = evaluate_auth_check_response(403, &headers, r#"{"ok":true}"#, &sent);
+    assert!(take_rotated_hatch_sess(&sent).is_none());
+
+    let _ = evaluate_auth_check_response(500, &headers, r#"{"ok":true}"#, &sent);
+    assert!(take_rotated_hatch_sess(&sent).is_none());
+
+    let _ = evaluate_auth_check_response(200, &headers, r#"{"ok":false}"#, &sent);
+    assert!(take_rotated_hatch_sess(&sent).is_none());
+
+    // Only 200 + ok:true records rotation
+    let out = evaluate_auth_check_response(200, &headers, r#"{"ok":true}"#, &sent);
+    assert!(matches!(out, ProtocolOutcome::Ok(true)));
+    let rot = take_rotated_hatch_sess(&sent).expect("200 + ok:true must record rotated token");
+    assert_eq!(rot.value, new_tok);
+    assert!(take_rotated_hatch_sess(&sent).is_none());
   }
 }

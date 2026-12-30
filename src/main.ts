@@ -12569,6 +12569,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { label: t("5 分钟"), val: 5 },
       { label: t("15 分钟"), val: 15 },
       { label: t("30 分钟"), val: 30 },
+      { label: t("6 小时"), val: 360 },
+      { label: t("12 小时"), val: 720 },
       { label: t("仅手动"), val: 0 },
     ];
     const maxWarmPresets = [
@@ -12895,7 +12897,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="setting-field-head">
           <label class="modal-desc" for="modal-sync-interval-input">${tHtml("后台静默保活 / 额度检测间隔（分钟）")}</label>
         </div>
-        <input id="modal-sync-interval-input" class="modal-input" type="number" min="0" max="120" step="1" value="${escapeHtml(String(modal.silentSyncIntervalMins))}" ${saving ? "disabled" : ""} />
+        <input id="modal-sync-interval-input" class="modal-input" type="number" min="0" max="1440" step="1" value="${escapeHtml(String(modal.silentSyncIntervalMins))}" ${saving ? "disabled" : ""} />
         <div class="preset-chips">
           ${intervalPresets
             .map(
@@ -31393,7 +31395,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind === "settings") {
       const parsed = Number.parseInt((ev.currentTarget as HTMLInputElement).value, 10);
       modal.silentSyncIntervalMins = Number.isFinite(parsed)
-        ? Math.min(120, Math.max(0, parsed))
+        ? Math.min(1440, Math.max(0, parsed))
         : 0;
     }
   });
@@ -31403,7 +31405,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "settings" || modal.saving) return;
       const parsed = Number.parseInt(btn.dataset.syncIntervalPreset ?? "15", 10);
       modal.silentSyncIntervalMins = Number.isFinite(parsed)
-        ? Math.min(120, Math.max(0, parsed))
+        ? Math.min(1440, Math.max(0, parsed))
         : 15;
       const input = document.querySelector<HTMLInputElement>("#modal-sync-interval-input");
       if (input) input.value = String(modal.silentSyncIntervalMins);

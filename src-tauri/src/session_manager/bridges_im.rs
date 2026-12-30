@@ -219,6 +219,7 @@ impl SessionManager {
           if let Some(side_title) = muse_side_chat_title.map(str::trim).filter(|s| !s.is_empty()) {
             self
               .send_muse_side_chat_with_tracking(
+                app,
                 &key,
                 side_title,
                 proxy_url.as_ref(),
@@ -232,6 +233,7 @@ impl SessionManager {
           } else {
             self
               .send_muse_protocol_with_tracking(
+                app,
                 &key,
                 proxy_url.as_ref(),
                 &cookie_header,
@@ -290,17 +292,18 @@ impl SessionManager {
           )
           .await
         };
-        auto_resolve_protocol_approvals(
-          &key.provider_id,
-          proxy_url.as_ref(),
-          &cookie_header,
-          None,
-          &self.auto_approve,
-          true,
-          initial,
-          progress_tx,
-        )
-        .await
+        self
+          .auto_resolve_protocol_approvals_for_key(
+            app,
+            &key,
+            proxy_url.as_ref(),
+            &cookie_header,
+            None,
+            true,
+            initial,
+            progress_tx,
+          )
+          .await
       } => out,
     };
 

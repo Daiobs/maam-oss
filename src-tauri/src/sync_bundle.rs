@@ -2641,6 +2641,7 @@ mod tests {
         quota_detail: None,
         auth_state: AuthState::Authenticated,
         auth_updated_at_ms: 0,
+        credential_updated_at_ms: None,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: false,

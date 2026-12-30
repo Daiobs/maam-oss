@@ -31,6 +31,27 @@ fn should_reload_live_view_after_cookie_sync(
   has_live_view && !skip_direct_reload && !was_authenticated_before_sync
 }
 
+pub(super) fn apply_synced_cookie_account_state(
+  target: &mut AccountRecord,
+  was_authenticated: bool,
+  accepted_ts: Option<u64>,
+  sync_mark_ts: u64,
+) {
+  target.auth_state = if target.provider_id.is_custom() || was_authenticated {
+    AuthState::Authenticated
+  } else {
+    AuthState::Unknown
+  };
+  if let Some(ts) = accepted_ts {
+    if ts > target.auth_updated_at_ms {
+      target.auth_updated_at_ms = ts;
+    }
+  }
+  target.credential_updated_at_ms = Some(sync_mark_ts);
+  target.cookie_expires_at_ms = None;
+  target.cookie_session_only = false;
+}
+
 impl SessionManager {
   #[allow(dead_code)]
   pub(super) fn collect_provider_cookie_urls(spec: &ProviderSpec) -> Vec<Url> {
@@ -362,11 +383,16 @@ impl SessionManager {
           let locked = self.inner.lock().await;
           locked.warm_pool.contains_key(&key)
         };
+        let mut deferred_overlay: Option<Vec<platform::ImportedCookieSpec>> = None;
         if !in_warm_pool {
           if let Some(deferred) =
             Self::load_deferred_windows_cookies(&profiles_root.join(&acc.uuid))
           {
-            cookie_specs = deferred.specs;
+            if deferred.merge_only {
+              deferred_overlay = Some(deferred.specs);
+            } else {
+              cookie_specs = deferred.specs;
+            }
           }
         }
         if cookie_specs.is_empty() {
@@ -381,6 +407,13 @@ impl SessionManager {
           {
             cookie_specs = list;
           }
+        }
+        if let Some(overlay) = deferred_overlay {
+          cookie_specs = if cookie_specs.is_empty() {
+            overlay
+          } else {
+            Self::overlay_deferred_specs(&cookie_specs, &overlay)
+          };
         }
       }
 
@@ -937,6 +970,7 @@ impl SessionManager {
           updated_accounts += 1;
         } else {
           let mut rec = incoming;
+          rec.credential_updated_at_ms = None;
           accepted_cookie_ts.insert(
             (rec.provider_id.clone(), rec.uuid.clone()),
             rec.auth_updated_at_ms,
@@ -1481,7 +1515,7 @@ impl SessionManager {
               s.idle_reclaim_mins = crate::storage::normalize_idle_reclaim_mins(v);
             }
             if let Some(v) = prefs.silent_sync_interval_mins {
-              s.silent_sync_interval_mins = v.min(120);
+              s.silent_sync_interval_mins = crate::storage::normalize_silent_sync_interval_mins(v);
             }
             if let Some(v) = prefs.enable_protocol_transport {
               s.enable_protocol_transport = v;
@@ -1739,6 +1773,11 @@ impl SessionManager {
           });
         }
       }
+      let _muse_rot_guard = if key.provider_id.is_muse() {
+        Some(self.muse_cookie_rotation_lock(&key.uuid).lock_owned().await)
+      } else {
+        None
+      };
       #[cfg(windows)]
       {
         let in_warm_pool = {
@@ -1863,19 +1902,14 @@ impl SessionManager {
           .iter_mut()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          target.auth_state =
-            if target.provider_id.is_custom() || was_authenticated_before_sync.contains(key) {
-              AuthState::Authenticated
-            } else {
-              AuthState::Unknown
-            };
-          if let Some(&ts) = accepted_cookie_ts.get(&(key.provider_id.clone(), key.uuid.clone())) {
-            if ts > target.auth_updated_at_ms {
-              target.auth_updated_at_ms = ts;
-            }
-          }
-          target.cookie_expires_at_ms = None;
-          target.cookie_session_only = false;
+          apply_synced_cookie_account_state(
+            target,
+            was_authenticated_before_sync.contains(key),
+            accepted_cookie_ts
+              .get(&(key.provider_id.clone(), key.uuid.clone()))
+              .copied(),
+            sync_mark_ts,
+          );
         }
       }
       if restored_app_config {

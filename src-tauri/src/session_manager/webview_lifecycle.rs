@@ -5818,8 +5818,12 @@ impl SessionManager {
 
     if target.auth_state != AuthState::Authenticated {
       target.auth_state = AuthState::Authenticated;
+      let ts = now_ms();
       if !suppressed_by_recent_sync || target.auth_updated_at_ms == 0 {
-        target.auth_updated_at_ms = now_ms();
+        target.auth_updated_at_ms = ts;
+      }
+      if view_instance_id > 0 && !suppressed_by_recent_sync {
+        target.credential_updated_at_ms = Some(ts);
       }
       became_authenticated = true;
       changed = true;
@@ -6076,6 +6080,14 @@ impl SessionManager {
             if let crate::protocol_client::ProtocolOutcome::Ok(st) =
               crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await
             {
+              let _ = mgr_muse
+                .persist_rotated_muse_cookie_if_any(
+                  &app_muse,
+                  &key_muse,
+                  &cookie_header,
+                  proxy_url.as_ref(),
+                )
+                .await;
               if st.quota_text.is_some() || st.quota_percent.is_some() || st.quota_detail.is_some() {
                 let snap_opt = {
                   let mut locked = mgr_muse.inner.lock().await;

@@ -40,6 +40,12 @@ pub fn is_local_brain_channel_key(key: &AccountKey) -> bool {
   key.provider_id.is_api() && key.uuid == local_brain_channel_uuid()
 }
 
+pub const MAX_SILENT_SYNC_INTERVAL_MINS: u16 = 1440;
+
+pub fn normalize_silent_sync_interval_mins(raw: u16) -> u16 {
+  raw.min(MAX_SILENT_SYNC_INTERVAL_MINS)
+}
+
 fn default_silent_sync_interval_mins() -> u16 {
   15
 }
@@ -1193,6 +1199,8 @@ pub struct AccountRecord {
   pub auth_state: AuthState,
   #[serde(default)]
   pub auth_updated_at_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub credential_updated_at_ms: Option<u64>,
   #[serde(default)]
   pub cookie_expires_at_ms: Option<u64>,
   #[serde(default)]
@@ -2449,6 +2457,11 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("auth_updated_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let credential_updated_at_ms = item_obj
+        .get("credentialUpdatedAtMs")
+        .or_else(|| item_obj.get("credential_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0);
       let account_email = item_obj
         .get("accountEmail")
         .or_else(|| item_obj.get("account_email"))
@@ -2488,6 +2501,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         quota_detail,
         auth_state,
         auth_updated_at_ms,
+        credential_updated_at_ms,
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
@@ -2617,7 +2631,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .or_else(|| settings_obj.get("silent_sync_interval_mins"))
       .and_then(|v| v.as_u64())
     {
-      settings.silent_sync_interval_mins = interval.min(120) as u16;
+      settings.silent_sync_interval_mins =
+        normalize_silent_sync_interval_mins(interval.min(u16::MAX as u64) as u16);
     }
     if let Some(max_mb) = settings_obj
       .get("mediaCacheMaxMb")

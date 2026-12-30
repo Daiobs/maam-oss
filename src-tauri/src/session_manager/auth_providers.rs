@@ -279,6 +279,18 @@ impl SessionManager {
     self
       .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &specs, &clear_hosts)
       .await?;
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(target) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        target.credential_updated_at_ms = Some(now_ms());
+        locked.persist_or_notify(MessageWrites::Unchanged);
+      }
+    }
 
     let resolved_id = identity.email.or(identity.name);
     let _ = self
@@ -2273,6 +2285,18 @@ impl SessionManager {
         let win_cold_summary = self
           .write_imported_cookies_to_store(app, &key, &entry_url, &proxy_raw, &profile_dir, &cookies, &clear_hosts)
           .await?;
+        {
+          let mut locked = self.inner.lock().await;
+          if let Some(target) = locked
+            .store
+            .accounts
+            .iter_mut()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          {
+            target.credential_updated_at_ms = Some(now_ms());
+            locked.persist_or_notify(MessageWrites::Unchanged);
+          }
+        }
         #[cfg(desktop)]
         if let Some(summary) = win_cold_summary {
           self.apply_cookie_expiry_summary(app, &key, summary).await;
@@ -2394,6 +2418,18 @@ impl SessionManager {
         &clear_hosts,
       )
       .await?;
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(target) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        target.credential_updated_at_ms = Some(now_ms());
+        locked.persist_or_notify(MessageWrites::Unchanged);
+      }
+    }
     #[cfg(desktop)]
     if let Some(summary) = win_cold_summary {
       self.apply_cookie_expiry_summary(app, &key, summary).await;
@@ -2540,6 +2576,18 @@ impl SessionManager {
               if let Some(w) = app_bg.get_webview_window(&label_bg) {
                 let _ = w.close();
               }
+              {
+                let mut locked = mgr.inner.lock().await;
+                if let Some(target) = locked
+                  .store
+                  .accounts
+                  .iter_mut()
+                  .find(|a| a.provider_id == key_bg.provider_id && a.uuid == key_bg.uuid)
+                {
+                  target.credential_updated_at_ms = Some(now_ms());
+                  locked.persist_or_notify(MessageWrites::Unchanged);
+                }
+              }
               tokio::time::sleep(std::time::Duration::from_millis(150)).await;
               let _ = mgr.refresh_lightweight_account_status(&app_bg, key_bg.clone(), true).await;
               break;
@@ -2630,6 +2678,18 @@ impl SessionManager {
           if let Ok(hdr) = mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await {
             if crate::protocol_xiaodou::extract_xiaodou_session(&hdr).is_some() {
               let _ = crate::platform::mobile::close_active_session(&app_bg, expected_seq).await;
+              {
+                let mut locked = mgr.inner.lock().await;
+                if let Some(target) = locked
+                  .store
+                  .accounts
+                  .iter_mut()
+                  .find(|a| a.provider_id == key_bg.provider_id && a.uuid == key_bg.uuid)
+                {
+                  target.credential_updated_at_ms = Some(now_ms());
+                  locked.persist_or_notify(MessageWrites::Unchanged);
+                }
+              }
               tokio::time::sleep(std::time::Duration::from_millis(150)).await;
               let _ = mgr.refresh_lightweight_account_status(&app_bg, key_bg.clone(), true).await;
               break;
@@ -2743,7 +2803,9 @@ impl SessionManager {
         .iter_mut()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       {
-        target.auth_updated_at_ms = now_ms();
+        let oauth_ts = now_ms();
+        target.auth_updated_at_ms = oauth_ts;
+        target.credential_updated_at_ms = Some(oauth_ts);
       }
       locked.persist_or_notify(MessageWrites::Unchanged);
     }

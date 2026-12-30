@@ -3124,12 +3124,18 @@ impl SessionManager {
         let session_id = bound_url
           .as_deref()
           .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-        crate::protocol_muse::sync_session_reply_or_approval(
+        let res = crate::protocol_muse::sync_session_reply_or_approval(
           proxy_url.as_ref(),
           &cookie_header,
           session_id.as_deref(),
         )
-        .await
+        .await;
+        if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+          let _ = self
+            .persist_rotated_muse_cookie_if_any(app, &base_key, &cookie_header, proxy_url.as_ref())
+            .await;
+        }
+        res
       };
       match outcome {
         crate::protocol_client::ProtocolOutcome::NeedsApproval {

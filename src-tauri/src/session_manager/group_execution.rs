@@ -487,6 +487,7 @@ impl SessionManager {
         self.cancel_group_muse_watcher(&base_key.uuid, group_id);
         if muse_session_mode == "main" {
           Box::pin(self.send_muse_protocol_with_tracking(
+            app,
             &base_key,
             proxy_url.as_ref(),
             &cookie_header,
@@ -499,6 +500,7 @@ impl SessionManager {
         } else {
           let muse_group_title = format!("叠号群聊 · {group_name}");
           let (res, resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
+            app,
             &base_key,
             &muse_group_title,
             bound_thread_url.as_deref(),
@@ -571,12 +573,12 @@ impl SessionManager {
         .map(|a| a.alias.clone())
         .unwrap_or_else(|| base_key.uuid.clone())
     };
-    let mut outcome = Box::pin(auto_resolve_protocol_approvals(
-      &member_key.provider_id,
+    let mut outcome = Box::pin(self.auto_resolve_protocol_approvals_for_key(
+      app,
+      member_key,
       proxy_url.as_ref(),
       &cookie_header,
       approval_bound_url,
-      &self.auto_approve,
       true,
       initial_outcome,
       Some(prog_tx.clone()),
@@ -636,6 +638,7 @@ impl SessionManager {
         let _switch_channel_guard = self.acquire_account_protocol_channel(&active_muse_key).await;
         let muse_group_title = format!("叠号群聊 · {group_name}");
         let (next_initial, next_resolved_turl) = Box::pin(self.send_muse_group_protocol_with_tracking(
+          app,
           &active_muse_key,
           &muse_group_title,
           None,
@@ -647,12 +650,12 @@ impl SessionManager {
           Some(&checkpoint),
         ))
         .await;
-        outcome = Box::pin(auto_resolve_protocol_approvals(
-          &active_muse_key.provider_id,
+        outcome = Box::pin(self.auto_resolve_protocol_approvals_for_key(
+          app,
+          &active_muse_key,
           active_proxy_url.as_ref(),
           &active_cookie_header,
           next_resolved_turl.as_deref(),
-          &self.auto_approve,
           true,
           next_initial,
           Some(prog_tx.clone()),

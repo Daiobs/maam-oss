@@ -3221,10 +3221,16 @@ impl SessionManager {
     }
     let probe = async {
       if key.provider_id.is_muse() {
-        matches!(
+        let ok = matches!(
           crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await,
           crate::protocol_client::ProtocolOutcome::Ok(_)
-        )
+        );
+        if ok {
+          let _ = self
+            .persist_rotated_muse_cookie_if_any(app, key, &cookie_header, proxy_url.as_ref())
+            .await;
+        }
+        ok
       } else if key.provider_id.is_hark() {
         matches!(
           crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await,
@@ -3578,7 +3584,7 @@ impl SessionManager {
         .map(normalize_idle_reclaim_mins)
         .unwrap_or_else(|| normalize_idle_reclaim_mins(previous.idle_reclaim_mins));
       let next_interval = silent_sync_interval_mins
-        .map(|v| v.min(120))
+        .map(crate::storage::normalize_silent_sync_interval_mins)
         .unwrap_or(previous.silent_sync_interval_mins);
       let next_media_cache_max_mb = media_cache_max_mb
         .map(crate::storage::normalize_media_cache_max_mb)
@@ -3974,13 +3980,19 @@ impl SessionManager {
               }
             };
             if key.provider_id.is_muse() {
-              crate::protocol_muse::send_side_chat_prompt(
+              let res = crate::protocol_muse::send_side_chat_prompt(
                 &key.uuid,
                 proxy.as_ref(),
                 &cookie_header,
                 &prompt,
               )
-              .await
+              .await;
+              if !matches!(res, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) {
+                let _ = self
+                  .persist_rotated_muse_cookie_if_any(app, key, &cookie_header, proxy.as_ref())
+                  .await;
+              }
+              res
             } else if key.provider_id.is_hark() {
               crate::protocol_hark::send_and_poll_reply(
                 proxy.as_ref(),

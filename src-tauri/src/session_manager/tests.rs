@@ -24,6 +24,7 @@
       quota_detail: None,
       auth_state: AuthState::Unknown,
       auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
@@ -3227,4 +3228,500 @@
       true,
       Some("proxy:Muse 鉴权请求失败"),
     ));
+  }
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn muse_cookie_rotation_persists_cold_deferred_preserves_siblings_and_survives_restart() {
+    let tmp = std::env::temp_dir().join(format!("maam-muse-rot-def-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uuid = "00000000-0000-4000-8000-000000000201";
+    let profile_dir = tmp.join("profiles").join(uuid);
+    let old_tok = "old_muse_tok_000000000000000000000000000000000001";
+    let new_tok = "new_muse_tok_000000000000000000000000000000000002";
+
+    let initial_specs = vec![
+      platform::ImportedCookieSpec {
+        name: "hatch_sess".to_string(),
+        value: old_tok.to_string(),
+        domain: "muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+      platform::ImportedCookieSpec {
+        name: "cf_clearance".to_string(),
+        value: "keep_sibling_cookie".to_string(),
+        domain: ".muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: None,
+        max_age_secs: Some(7200),
+      },
+    ];
+    let orig_clear_hosts = vec!["muse.ai".to_string(), "hatch.ai".to_string()];
+    SessionManager::save_deferred_windows_cookies(&profile_dir, &initial_specs, &orig_clear_hosts)
+      .unwrap();
+
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "muse-rot-1");
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = true;
+    acc.auth_updated_at_ms = 1_000;
+    acc.cookie_expires_at_ms = Some(2_000);
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&tmp.join("accounts.json"), &initial).unwrap();
+
+    let mgr = SessionManager::new(tmp.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let sent_hdr = format!("hatch_sess={old_tok}; cf_clearance=keep_sibling_cookie");
+    mgr
+      .windows_protocol_cookie_cache
+      .lock()
+      .unwrap()
+      .insert(key.clone(), (sent_hdr.clone(), now_ms()));
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_static(
+        "hatch_sess=; Max-Age=0; Path=/; SameSite=Lax; HttpOnly; Secure",
+      ),
+    );
+    headers.append(
+      reqwest::header::SET_COOKIE,
+      reqwest::header::HeaderValue::from_str(&format!(
+        "hatch_sess={new_tok}; Max-Age=2592000; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"
+      ))
+      .unwrap(),
+    );
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&headers, &sent_hdr).is_some());
+
+    assert!(
+      mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_hdr, None)
+        .await,
+      "cold deferred rotation must succeed"
+    );
+
+    // Deferred file updated, sibling cookie & clear_hosts preserved, host-only conflict removed
+    let loaded_def = SessionManager::load_deferred_windows_cookies(&profile_dir)
+      .expect("deferred file must remain present");
+    assert_eq!(loaded_def.clear_hosts, orig_clear_hosts);
+    assert_eq!(loaded_def.specs.len(), 2);
+    let hatch_specs: Vec<_> = loaded_def
+      .specs
+      .iter()
+      .filter(|s| s.name == "hatch_sess")
+      .collect();
+    assert_eq!(hatch_specs.len(), 1);
+    assert_eq!(hatch_specs[0].value, new_tok);
+    assert_eq!(hatch_specs[0].domain, ".muse.ai");
+    assert_eq!(hatch_specs[0].same_site.as_deref(), Some("lax"));
+    assert_eq!(hatch_specs[0].max_age_secs, Some(2_592_000));
+    assert!(loaded_def
+      .specs
+      .iter()
+      .any(|s| s.name == "cf_clearance" && s.value == "keep_sibling_cookie"));
+
+    // Memory caches updated with sibling preserved
+    let cached_hdr = mgr
+      .windows_protocol_cookie_cache
+      .lock()
+      .unwrap()
+      .get(&key)
+      .map(|(h, _)| h.clone())
+      .unwrap_or_default();
+    assert!(cached_hdr.contains(&format!("hatch_sess={new_tok}")));
+    assert!(cached_hdr.contains("cf_clearance=keep_sibling_cookie"));
+    assert!(!cached_hdr.contains(old_tok));
+
+    let sync_specs = mgr
+      .sync_cookie_cache
+      .lock()
+      .unwrap()
+      .get(&format!("muse:{uuid}"))
+      .cloned()
+      .expect("sync_cookie_cache must be updated");
+    assert!(sync_specs
+      .iter()
+      .any(|s| s.name == "hatch_sess" && s.value == new_tok));
+
+    // Account metadata advanced & persisted across restart
+    let cred_ts = {
+      let locked = mgr.inner.lock().await;
+      let a = &locked.store.accounts[0];
+      assert!(a.auth_updated_at_ms > 1_000);
+      assert!(a.cookie_expires_at_ms.is_some_and(|exp| exp > 2_000));
+      a.credential_updated_at_ms
+        .expect("credential_updated_at_ms must be set on Set-Cookie rotation")
+    };
+    drop(mgr);
+
+    let reloaded = SessionManager::new(tmp.clone());
+    let locked_reloaded = reloaded.inner.lock().await;
+    assert_eq!(
+      locked_reloaded.store.accounts[0].credential_updated_at_ms,
+      Some(cred_ts),
+      "credential_updated_at_ms must survive restart"
+    );
+    drop(locked_reloaded);
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn muse_cookie_rotation_cold_without_deferred_uses_empty_clear_hosts_and_cas_guards_races() {
+    let tmp = std::env::temp_dir().join(format!("maam-muse-rot-cas-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uuid = "00000000-0000-4000-8000-000000000202";
+    let profile_dir = tmp.join("profiles").join(uuid);
+    let tok_0 = "cas_muse_tok_000000000000000000000000000000000000";
+    let tok_1 = "cas_muse_tok_111111111111111111111111111111111111";
+    let tok_stale = "cas_muse_tok_999999999999999999999999999999999999";
+
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "muse-rot-cas");
+    acc.auth_state = AuthState::Authenticated;
+    acc.lightweight_chat = true;
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&tmp.join("accounts.json"), &initial).unwrap();
+
+    let mgr = Arc::new(SessionManager::new(tmp.clone()));
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+    let sent_0 = format!("hatch_sess={tok_0}; extra_cookie=stay");
+    mgr
+      .windows_protocol_cookie_cache
+      .lock()
+      .unwrap()
+      .insert(key.clone(), (sent_0.clone(), now_ms()));
+
+    // No .deferred-sync-cookies.json exists yet (e.g., previously flushed to EBWebView)
+    assert!(SessionManager::load_deferred_windows_cookies(&profile_dir).is_none());
+
+    let make_headers = |tok: &str| {
+      let mut h = reqwest::header::HeaderMap::new();
+      h.append(
+        reqwest::header::SET_COOKIE,
+        reqwest::header::HeaderValue::from_str(&format!(
+          "hatch_sess={tok}; Max-Age=2592000; Path=/; Domain=.muse.ai; SameSite=Lax; HttpOnly; Secure"
+        ))
+        .unwrap(),
+      );
+      h
+    };
+    let h1 = make_headers(tok_1);
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&h1, &sent_0).is_some());
+    assert!(
+      mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_0, None)
+        .await
+    );
+
+    let loaded_def = SessionManager::load_deferred_windows_cookies(&profile_dir)
+      .expect("deferred file must be created on cold rotation");
+    assert!(
+      loaded_def.clear_hosts.is_empty(),
+      "cold account without prior deferred file MUST write empty clear_hosts to protect EBWebView sibling cookies"
+    );
+    assert!(
+      loaded_def.merge_only,
+      "cold account without prior deferred file MUST set merge_only=true so exports/reads overlay instead of wiping sibling cookies"
+    );
+    assert_eq!(loaded_def.specs[0].value, tok_1);
+    assert!(
+      mgr
+        .sync_cookie_cache
+        .lock()
+        .unwrap()
+        .get(&format!("muse:{uuid}"))
+        .is_none(),
+      "merge_only rotation must not pollute empty sync_cookie_cache with a 1-cookie jar"
+    );
+
+    // Overlay preserves meta.com SSO and sibling cookies while replacing hatch_sess
+    let base_jar = vec![
+      platform::ImportedCookieSpec {
+        name: "hatch_sess".to_string(),
+        value: tok_0.to_string(),
+        domain: "muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+      platform::ImportedCookieSpec {
+        name: "meta_sso".to_string(),
+        value: "keep_meta_sso".to_string(),
+        domain: ".meta.com".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: None,
+        max_age_secs: Some(7200),
+      },
+    ];
+    let overlaid = SessionManager::overlay_deferred_specs(&base_jar, &loaded_def.specs);
+    assert_eq!(overlaid.len(), 2);
+    assert!(overlaid
+      .iter()
+      .any(|s| s.name == "meta_sso" && s.value == "keep_meta_sso"));
+    assert!(overlaid
+      .iter()
+      .any(|s| s.name == "hatch_sess" && s.domain == ".muse.ai" && s.value == tok_1));
+
+    // Coexisting host-only muse.ai + .muse.ai hatch_sess in deferred file must NOT deadlock CAS
+    let tok_a = "coexist_muse_dot_tok_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tok_b = "coexist_muse_host_tok_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let tok_c = "coexist_muse_new_tok_ccccccccccccccccccccccccccccccc";
+    let coexist_specs = vec![
+      platform::ImportedCookieSpec {
+        name: "hatch_sess".to_string(),
+        value: tok_a.to_string(),
+        domain: ".muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+      platform::ImportedCookieSpec {
+        name: "hatch_sess".to_string(),
+        value: tok_b.to_string(),
+        domain: "muse.ai".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: Some("lax".to_string()),
+        max_age_secs: Some(3600),
+      },
+    ];
+    SessionManager::save_deferred_windows_cookies(&profile_dir, &coexist_specs, &["muse.ai".to_string()])
+      .unwrap();
+    let sent_coexist = format!("hatch_sess={tok_a}; hatch_sess={tok_b}");
+    let hc = make_headers(tok_c);
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&hc, &sent_coexist).is_some());
+    assert!(
+      mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_coexist, None)
+        .await,
+      "CAS must succeed when host-only and .muse.ai hatch_sess coexist"
+    );
+    let collapsed = SessionManager::load_deferred_windows_cookies(&profile_dir).unwrap();
+    assert_eq!(collapsed.specs.len(), 1);
+    assert_eq!(collapsed.specs[0].domain, ".muse.ai");
+    assert_eq!(collapsed.specs[0].value, tok_c);
+
+    // Restore tok_1 on disk for the remaining stale-CAS & LoggedOut checks below
+    SessionManager::save_deferred_windows_cookies_with_mode(
+      &profile_dir,
+      &loaded_def.specs,
+      &[],
+      true,
+    )
+    .unwrap();
+
+    // Stale in-flight response started with tok_0 arrives AFTER tok_1 landed -> CAS must reject!
+    let h_stale = make_headers(tok_stale);
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&h_stale, &sent_0).is_some());
+    assert!(
+      !mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_0, None)
+        .await,
+      "CAS must block stale tok_0 response from overwriting tok_1"
+    );
+    let after_stale = SessionManager::load_deferred_windows_cookies(&profile_dir).unwrap();
+    assert_eq!(after_stale.specs[0].value, tok_1);
+
+    // LoggedOut account must never accept rotation
+    let sent_1 = format!("hatch_sess={tok_1}");
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts[0].auth_state = AuthState::LoggedOut;
+    }
+    let h_after_logout = make_headers(tok_stale);
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&h_after_logout, &sent_1).is_some());
+    assert!(
+      !mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_1, None)
+        .await,
+      "LoggedOut account must reject cookie rotation"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[tokio::test]
+  async fn credential_updated_at_ms_tracks_real_credential_writes_and_ignores_non_credential_edits() {
+    assert_eq!(crate::storage::normalize_silent_sync_interval_mins(0), 0);
+    assert_eq!(crate::storage::normalize_silent_sync_interval_mins(360), 360);
+    assert_eq!(crate::storage::normalize_silent_sync_interval_mins(720), 720);
+    assert_eq!(crate::storage::normalize_silent_sync_interval_mins(1440), 1440);
+    assert_eq!(crate::storage::normalize_silent_sync_interval_mins(2000), 1440);
+
+    let tmp = std::env::temp_dir().join(format!("maam-cred-ts-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uuid = "00000000-0000-4000-8000-000000000203";
+    let mut acc = make_test_account(ProviderId::muse(), uuid, "cred-acc");
+    acc.auth_state = AuthState::Unknown;
+    acc.auth_updated_at_ms = 5_000;
+    acc.credential_updated_at_ms = None;
+
+    // 1. .maam import overwrite sets credential_updated_at_ms even if incoming auth_updated_at_ms is older/0
+    super::cloud_sync::apply_synced_cookie_account_state(&mut acc, false, Some(0), 10_000);
+    assert_eq!(acc.auth_updated_at_ms, 5_000);
+    assert_eq!(acc.credential_updated_at_ms, Some(10_000));
+
+    let initial = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      cloud_account: crate::storage::CloudAccountSession::default(),
+      settings: AppSettings::default(),
+    };
+    save_store_atomic(&tmp.join("accounts.json"), &initial).unwrap();
+
+    let mgr = SessionManager::new(tmp.clone());
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: uuid.to_string(),
+    };
+
+    // 2. Background protocol probe (view_instance_id == 0) confirming auth does NOT bump credential_updated_at_ms
+    {
+      let mut locked = mgr.inner.lock().await;
+      let (_, became_auth, _, _, _) = SessionManager::apply_detected_metadata_locked(
+        &mut locked,
+        &key,
+        0,
+        None,
+        None,
+        None,
+        Some("剩余 90%".to_string()),
+        Some(90),
+        None,
+      );
+      assert!(became_auth);
+      assert_eq!(locked.store.accounts[0].credential_updated_at_ms, Some(10_000));
+
+      // 3. Quota refresh & non-credential edits (alias, group, proxy pool) do NOT bump credential_updated_at_ms
+      SessionManager::apply_quota_only_locked(
+        &mut locked,
+        &key,
+        Some("剩余 80%".to_string()),
+        Some(80),
+        None,
+        false,
+      );
+      locked.store.accounts[0].alias = "renamed-cred-acc".to_string();
+      locked.store.accounts[0].group_name = Some("G1".to_string());
+      locked.store.accounts[0].proxy_pool_id = Some("pool-1".to_string());
+      locked.persist_metadata().unwrap();
+      assert_eq!(locked.store.accounts[0].credential_updated_at_ms, Some(10_000));
+
+      // 4. LoggedOut transition advances auth_updated_at_ms but MUST NOT advance or clear credential_updated_at_ms
+      let _ = SessionManager::apply_logged_out_state_locked(&mut locked, &key, 0);
+      assert_eq!(locked.store.accounts[0].auth_state, AuthState::LoggedOut);
+      assert!(locked.store.accounts[0].auth_updated_at_ms > 5_000);
+      assert_eq!(locked.store.accounts[0].credential_updated_at_ms, Some(10_000));
+
+      // 5. Real interactive WebView re-login (view_instance_id > 0, not suppressed) DOES advance credential_updated_at_ms
+      let vid = 77u64;
+      #[cfg(desktop)]
+      locked.warm_pool.insert(
+        key.clone(),
+        WarmDesktopEntry {
+          account_key: key.clone(),
+          view_instance_id: vid,
+          webview_label: "wv-relogin".to_string(),
+          popup_label: None,
+          paint_ready: true,
+          readiness: tokio::sync::watch::channel(Ok(true)).0,
+          staged_painted: true,
+          navigation_reached: true,
+          load_gen: Arc::new(AtomicU64::new(1)),
+          last_url: None,
+          captured_identity_hint: None,
+          watcher_running: false,
+          probe_notify: Arc::new(tokio::sync::Notify::new()),
+          last_used_ms: 1,
+          proxy_timeout_deadline_ms: 0,
+          alive_flag: Arc::new(AtomicBool::new(true)),
+          suspended: Arc::new(AtomicBool::new(false)),
+        },
+      );
+      #[cfg(not(desktop))]
+      {
+        locked.active_slot = Some(ActiveSessionSlot {
+          account_key: key.clone(),
+          view_instance_id: vid,
+          switch_seq: 1,
+          committed: true,
+        });
+      }
+      let (_, became_auth_2, _, _, _) = SessionManager::apply_detected_metadata_locked(
+        &mut locked,
+        &key,
+        vid,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+      );
+      assert!(became_auth_2);
+      assert!(
+        locked.store.accounts[0]
+          .credential_updated_at_ms
+          .is_some_and(|ts| ts > 10_000),
+        "interactive WebView re-login must advance credential_updated_at_ms"
+      );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
   }

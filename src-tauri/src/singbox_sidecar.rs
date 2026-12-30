@@ -4463,6 +4463,7 @@ default            192.168.1.1        UGScIg                en0
       quota_detail: None,
       auth_state: crate::storage::AuthState::Unknown,
       auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,

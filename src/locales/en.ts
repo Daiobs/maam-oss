@@ -382,6 +382,8 @@ export const english = {
   "5 分钟": "5 min",
   "15 分钟": "15 min",
   "30 分钟": "30 min",
+  "6 小时": "6 hours",
+  "12 小时": "12 hours",
   "仅手动": "Manual only",
   "应用设置": "App settings",
   "桌面端设置": "Desktop settings",

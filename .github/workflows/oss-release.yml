@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.1)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.2)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.1"
+            tag="v${cfg_version}-oss.2"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -120,7 +120,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.1"
+            tag="v${cfg_version}-oss.2"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -257,28 +257,24 @@ jobs:
           win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
-          ## 叠号 OSS 上游 v0.9.16–v0.9.18 高价值补丁同步构建 (__TAG__)
+          ## 叠号 OSS Muse 轻量协议令牌滑动轮换持久化与低频保活增强 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），定向同步上游 `v0.9.16`–`v0.9.18` 底层协议、Windows 稳定性、内存与代理自愈补丁，同时保持 `telemetry_enabled: false` 与完整业务中立 Headless MCP 网关基线。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），本版重点根治 Muse 轻量原生协议模式满 7 天整点集体 `401` 掉线问题，并补齐面向 MCP 编排器的账号凭据更新时间戳信号与低频静默保活档位。
 
           ### 本版核心修复与增强（__TAG__）
-          1. **Windows 稳定性、异步 Cookie 读取与内存/OOM 防护**：
-             - Windows 协议 Cookie 读取改走非阻塞异步 `ICoreWebView2CookieManager`，临时探针 WebView 经 `run_on_main_thread` 安全释放并在异常时冷却 150ms；延长协议 Cookie 缓存 TTL（热池 2m / 冷池 30m / 兜底 60m）且出错不盲目二次冷起 WebView2；
-             - 收敛 Windows 并发工作线程与 Cookie 探针并发上限（`GROUP_MAX_CONCURRENT_WORKERS=2`、`windows_cookie_read_semaphore=1`），`emit_snapshot` 精确投递至 `"manager"`，流式正文推送 60ms 节流；
-             - 前端媒体 Blob URL 缓存引入字节硬上限（桌面 128MB / 移动 32MB，超额 LRU 淘汰），启用桌面 `IntersectionObserver`（320px 预加载）与脱离 DOM 队列裁剪，缓解多图/视频长会话 OOM；
-             - 修复 `fail_initial_proxy_load` 切号竞争导致的展示槽位未提交问题。
-          2. **Muse 协议深度稳定性与 OAuth 增强（适配 Headless 通道）**：
-             - 流式等待与容错窗口扩展（初始空闲 90s→150s、进度刷新 75s→120s、等待上限 180s→300s、视频/图片静默容忍 360s/180s、活跃心跳续命与外源并发事件感知），并在超时/断连兜底前增加历史补拉（已适配 Headless `studio_no_thumb` 通道，避免重复历史拉取）；
-             - 扩充 `is_muse_waiting_activity`（覆盖 `thinking`/`generating`/`rendering` 等 13 种忙碌态）、视频日/周滚动额度识别及两段式异步成片话术识别；
-             - 本地大文件分片追加返回 HTTP 400 且 ≤8MB 时，自动经 `spawn_blocking` 回退单次写入（保持 Tokio 零阻塞），并在多模态提示词中附带已上传 `file_ref` 工作区路径清单；
-             - 收紧嵌入审批识别误报（忽略泛化 `review` 块、新增 `skipped`/`ignored`/`superseded`/`stale` 终态），并在摘要透出 `host` / `short_explanation` / `observed_command`；
-             - 补充 Muse 云浏览器域名（`novnc.com`/`livekit.cloud`/`browserbase.com`/`e2b.dev`/`e2b.app`/`daytona.io`）与 Muse GitHub App / OAuth 弹窗登录白名单。
-          3. **代理硬隔离、TUN 切网自愈与 SQLite O(1) 写路径**：
-             - 显式代理客户端统一加 `.no_proxy().proxy(...)`，防止宿主系统代理环境变量穿透污染账号专属代理；
-             - `sing-box` TUN 模式新增物理默认路由指纹监听（切网/切 VPN 后主窗口聚焦或 5s 后台轮询自动恢复绕行路由）；
-             - SQLite 单消息更新新增 `try_save_single_message` O(1) 快速路径，消除长会话流式保存的整表重写开销。
+          1. **根治 Muse 轻量协议 7 天集体 `401`（`Set-Cookie: hatch_sess` 滑动轮换持久化）**：
+             - 在 `protocol_muse.rs` 全部鉴权 HTTP 出口（`/api/auth/check`、订阅额度 Next Action、`/api/hatch/{vm/wake,lease-vm,token,noise-notary-token}`）解析 `Set-Cookie: hatch_sess` 响应头，严格忽略空值、`len < 32`、非法字符、`Max-Age <= 0` 与过期 `Expires` 清除头，仅在 `2xx` 且业务鉴权通过时采纳新令牌；
+             - 新增每账号异步写锁、唯一临时文件原子落盘与 **CAS 校验**（核对当前持久化令牌仍等于发出时的旧值且账号未 `LoggedOut`），杜绝并发竞态与陈旧响应回滚新 `.maam` 导入；
+             - Windows 按「热 WebView2（直接写入活实例、`clear_hosts=[]`）/ 冷有 deferred（保留兄弟 Cookie 与 `clear_hosts`）/ 冷无 deferred（写 `clear_hosts=[]` 防误清同域 Cookie）」三态安全持久化，同步刷新 `windows_protocol_cookie_cache`、`sync_cookie_cache`、`MUSE_CREDS_CACHE`、`auth_updated_at_ms` 与 `cookie_expires_at_ms`，全链路日志严守零明文。
+          2. **MCP 账号凭据更新时间戳（`credential_updated_at_ms`）**：
+             - 在账号持久化元数据中新增可选字段 `credential_updated_at_ms`（Epoch 毫秒整数，未知时为 `null`，不含任何 Cookie 内容或哈希）；
+             - 仅在真实凭据写入场景更新（`.maam` 导入实际写入 Cookie/OAuth、人工导入 Cookie、网页/扫码/OAuth 重新登录成功、`Set-Cookie: hatch_sess` 轮换落盘），改别名、换代理池、刷额度或掉线均不误刷新；
+             - 在本地 MCP `diehao_list_accounts` 每个账号对象中向下兼容透传 `credential_updated_at_ms`，供上游编排器自动感知凭据刷新并安全解除 `needs_auth` 粘性隔离。
+          3. **后台静默保活间隔扩展至最高 24 小时（1440 分钟）并新增低频档位**：
+             - 保持 `0 = 仅手动` 语义不变，放宽 `silent_sync_interval_mins` 上限（`120` → `1440` 分钟），在设置面板快捷档位新增 **6 小时（360 分钟）** 与 **12 小时（720 分钟）**，方便多号轻量场景以极低开销稳稳命中 Muse 7 天滑动轮换窗口。
 
           ### 既有核心能力基线（100% 保留）
+          - **上游 v0.9.16–v0.9.18 高价值补丁基线（v0.9.18-oss.1）**：Windows 异步 Cookie 读取与防 OOM 媒体缓存上限、Muse 流式等待/回退增强与云浏览器/OAuth 域名、显式代理 `.no_proxy()` 硬隔离、TUN 切网路由自愈、SQLite 单消息 O(1) 快速写；
           - **Headless 媒体保真、幂等与观测（v0.9.15-oss.6 基线）**：消除双倍下载与 `%TEMP%` 视频泄漏、`source_variant`/`download_error` 与 `allow_thumbnail_fallback`、原子防重三元组与 `history_truncated` 语义、敏感报错串脱敏、`diehao_list_accounts.active_mcp_tasks`；
           - **审批安全加固与高并发 MCP 网关（v0.9.15-oss.4 / oss.5 基线）**：根除审批 400/422 意图反转、200MB 流式分片附件直传、同账号多隔离会话真并发、回环 HTTP/1.1 Keep-Alive；
           - **隔离、隐私与自愈基线**：独立标识 `com.daiobs.maam-oss` 100% 目录隔离、遥测默认关闭（`telemetry_enabled: false`）、Issue #129 修复、灰号自动补探、静态代理池故障接管（`proxy_failover.rs`）与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
