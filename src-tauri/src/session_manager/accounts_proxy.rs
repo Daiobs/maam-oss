@@ -2530,6 +2530,84 @@ impl SessionManager {
       .unwrap_or_default()
   }
 
+  pub(super) fn should_spawn_headless_needs_auth_recheck_in(
+    map: &mut HashMap<String, std::time::Instant>,
+    account_uuid: &str,
+    now: std::time::Instant,
+  ) -> bool {
+    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+    let key = account_uuid.trim().to_ascii_lowercase();
+    if key.is_empty() {
+      return false;
+    }
+    if map.len() > 256 {
+      map.retain(|_, ts| now.saturating_duration_since(*ts) < COOLDOWN);
+    }
+    if let Some(prev) = map.get(&key) {
+      if now.saturating_duration_since(*prev) < COOLDOWN {
+        return false;
+      }
+    }
+    map.insert(key, now);
+    true
+  }
+
+  pub(super) fn invalidate_headless_muse_auth_caches(
+    &self,
+    account_uuid: &str,
+    sent_cookie_header: &str,
+    proxy_url: Option<&Url>,
+  ) -> AccountKey {
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: account_uuid.trim().to_string(),
+    };
+    let base_key = base_account_key(&key);
+    self.invalidate_windows_protocol_cookie_cache(&base_key);
+    crate::protocol_muse::evict_muse_creds_cache_for_cookie(sent_cookie_header, proxy_url);
+    base_key
+  }
+
+  pub(crate) fn on_headless_muse_needs_auth(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account_uuid: &str,
+    sent_cookie_header: &str,
+    proxy_url: Option<&Url>,
+  ) {
+    static RECHECK_COOLDOWN: std::sync::OnceLock<
+      std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    let base_key =
+      self.invalidate_headless_muse_auth_caches(account_uuid, sent_cookie_header, proxy_url);
+    let should_spawn = RECHECK_COOLDOWN
+      .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+      .lock()
+      .ok()
+      .map(|mut map| {
+        Self::should_spawn_headless_needs_auth_recheck_in(
+          &mut map,
+          &base_key.uuid,
+          std::time::Instant::now(),
+        )
+      })
+      .unwrap_or(false);
+    if !should_spawn {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+      // Built-in double-check in refresh_lightweight_account_status:
+      // re-reads fresh cookie from storage and only marks LoggedOut if confirmed 401/unauthenticated.
+      let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        mgr.refresh_lightweight_account_status(&app_bg, base_key, false),
+      )
+      .await;
+    });
+  }
+
   pub(crate) async fn persist_rotated_muse_cookie_if_any(
     &self,
     app: &AppHandle,
@@ -2552,12 +2630,13 @@ impl SessionManager {
     if !key.provider_id.is_muse() {
       return false;
     }
-    let Some(rotated) = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header) else {
+    if crate::protocol_muse::peek_rotated_hatch_sess(sent_cookie_header).is_none() {
       return false;
-    };
+    }
     let sent_vals =
       crate::protocol_muse::collect_cookie_values_from_header(sent_cookie_header, "hatch_sess");
-    if sent_vals.is_empty() || sent_vals.iter().any(|v| v == &rotated.value) {
+    if sent_vals.is_empty() {
+      let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
       return false;
     }
     let old_len = sent_vals.last().map(|s| s.len()).unwrap_or(0);
@@ -2565,6 +2644,14 @@ impl SessionManager {
     let base_key = base_account_key(key);
     let rot_lock = self.muse_cookie_rotation_lock(&base_key.uuid);
     let _rot_guard = rot_lock.lock().await;
+
+    let Some(rotated) = crate::protocol_muse::peek_rotated_hatch_sess(sent_cookie_header) else {
+      return false;
+    };
+    if sent_vals.iter().any(|v| v == &rotated.value) {
+      let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+      return false;
+    }
 
     let (profile_dir, in_warm_pool, warm_wv) = {
       let locked = self.inner.lock().await;
@@ -2574,9 +2661,11 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == base_key.provider_id && a.uuid == base_key.uuid)
       else {
+        let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
         return false;
       };
       if acc.auth_state == AuthState::LoggedOut {
+        let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
         return false;
       }
       let pdir = locked.app_data_dir.join("profiles").join(&base_key.uuid);
@@ -2630,6 +2719,9 @@ impl SessionManager {
         };
         let current_vals = Self::collect_muse_hatch_sess_in_specs(&live_specs);
         if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          if !current_vals.is_empty() {
+            let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+          }
           return false;
         }
         if let Err(err) = platform::write_windows_cookie_specs(&wv, &[new_spec.clone()], &[]).await {
@@ -2647,6 +2739,9 @@ impl SessionManager {
       } else if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
         let current_vals = Self::collect_muse_hatch_sess_in_specs(&deferred.specs);
         if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          if !current_vals.is_empty() {
+            let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+          }
           return false;
         }
         let next_specs = Self::merge_rotated_muse_specs(&deferred.specs, new_spec.clone());
@@ -2670,6 +2765,9 @@ impl SessionManager {
       } else {
         let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
         if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+          if !current_vals.is_empty() {
+            let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+          }
           return false;
         }
         let existing_cached_specs = {
@@ -2702,12 +2800,16 @@ impl SessionManager {
       let _ = (&profile_dir, in_warm_pool, warm_wv);
       let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
       if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+        if !current_vals.is_empty() {
+          let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+        }
         return false;
       }
       let Some(app_handle) = app else {
         return false;
       };
       let Ok(parsed_uuid) = Uuid::parse_str(&base_key.uuid) else {
+        let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
         return false;
       };
       if let Err(err) =
@@ -2739,6 +2841,9 @@ impl SessionManager {
       let _ = (&profile_dir, in_warm_pool, warm_wv);
       let current_vals = self.read_cached_muse_hatch_sess_vals(&base_key);
       if !Self::cas_matches_sent_hatch_sess(&current_vals, &sent_vals, &rotated.value) {
+        if !current_vals.is_empty() {
+          let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
+        }
         return false;
       }
       let Some(app_handle) = app else {
@@ -2801,11 +2906,13 @@ impl SessionManager {
         &key_str,
         &new_spec,
       );
+      let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
       return false;
     }
 
     #[cfg(any(windows, target_os = "macos", mobile))]
     {
+      let _ = crate::protocol_muse::take_rotated_hatch_sess(sent_cookie_header);
       let rotated_at = now_ms();
       if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
         let updated_hdr = if let Some((existing_hdr, _)) = cache.get(&base_key) {

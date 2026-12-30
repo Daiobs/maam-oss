@@ -3569,7 +3569,7 @@
     let after_stale = SessionManager::load_deferred_windows_cookies(&profile_dir).unwrap();
     assert_eq!(after_stale.specs[0].value, tok_1);
 
-    // LoggedOut account must never accept rotation
+    // LoggedOut account must never accept rotation and MUST consume the stale pending entry
     let sent_1 = format!("hatch_sess={tok_1}");
     {
       let mut locked = mgr.inner.lock().await;
@@ -3583,6 +3583,83 @@
         .await,
       "LoggedOut account must reject cookie rotation"
     );
+    assert!(
+      crate::protocol_muse::peek_rotated_hatch_sess(&sent_1).is_none(),
+      "terminal LoggedOut rejection must consume pending rotation"
+    );
+
+    // Transient cache miss on cold-without-deferred MUST preserve pending rotation for retry
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts[0].auth_state = AuthState::Authenticated;
+    }
+    SessionManager::clear_deferred_windows_cookies(&profile_dir);
+    mgr.invalidate_windows_protocol_cookie_cache(&key);
+    mgr.invalidate_sync_cookie_cache(&key);
+    let tok_2 = "cas_muse_tok_222222222222222222222222222222222222";
+    let h2 = make_headers(tok_2);
+    assert!(crate::protocol_muse::record_rotated_hatch_sess(&h2, &sent_1).is_some());
+    assert!(
+      !mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_1, None)
+        .await,
+      "empty transient cache must fail closed"
+    );
+    assert!(
+      crate::protocol_muse::peek_rotated_hatch_sess(&sent_1).is_some(),
+      "transient cache miss must NOT prematurely discard pending rotation"
+    );
+    // Restore cache and retry -> succeeds and consumes pending rotation
+    mgr
+      .windows_protocol_cookie_cache
+      .lock()
+      .unwrap()
+      .insert(key.clone(), (sent_1.clone(), now_ms()));
+    assert!(
+      mgr
+        .persist_rotated_muse_cookie_inner(None, &key, &sent_1, None)
+        .await,
+      "retry after cache restore must persist preserved rotation"
+    );
+    assert!(
+      crate::protocol_muse::peek_rotated_hatch_sess(&sent_1).is_none(),
+      "successful persist must consume pending rotation"
+    );
+    assert_eq!(
+      SessionManager::load_deferred_windows_cookies(&profile_dir)
+        .unwrap()
+        .specs[0]
+        .value,
+      tok_2
+    );
+
+    // Headless NeedsAuth helper clears cached cookie and debounces duplicate background rechecks
+    let base_k = mgr.invalidate_headless_muse_auth_caches(uuid, &sent_1, None);
+    assert_eq!(base_k, key);
+    assert!(mgr
+      .windows_protocol_cookie_cache
+      .lock()
+      .unwrap()
+      .get(&key)
+      .is_none());
+
+    let mut cooldown_map = HashMap::new();
+    let t0 = std::time::Instant::now();
+    assert!(SessionManager::should_spawn_headless_needs_auth_recheck_in(
+      &mut cooldown_map,
+      uuid,
+      t0
+    ));
+    assert!(!SessionManager::should_spawn_headless_needs_auth_recheck_in(
+      &mut cooldown_map,
+      uuid,
+      t0 + std::time::Duration::from_secs(3)
+    ));
+    assert!(SessionManager::should_spawn_headless_needs_auth_recheck_in(
+      &mut cooldown_map,
+      uuid,
+      t0 + std::time::Duration::from_secs(11)
+    ));
 
     let _ = std::fs::remove_dir_all(&tmp);
   }

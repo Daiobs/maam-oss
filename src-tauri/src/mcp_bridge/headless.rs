@@ -880,10 +880,12 @@ fn spawn_isolated_muse_session_task(
         on_before_send,
       ) => Some(res),
     };
-    if !matches!(
+    if matches!(
       outcome_opt,
       Some(crate::protocol_muse::MuseStudioOutcome::NeedsAuth(_))
     ) {
+      mgr.on_headless_muse_needs_auth(&app, &account_uuid, &sent_cookie, sent_proxy.as_ref());
+    } else {
       let muse_key = AccountKey {
         provider_id: ProviderId::muse(),
         uuid: account_uuid.clone(),
@@ -951,10 +953,12 @@ fn spawn_isolated_muse_approval_resume_task(
         Some(prog_tx.clone()),
       ) => Some(res),
     };
-    if !matches!(
+    if matches!(
       outcome_opt,
       Some(crate::protocol_muse::MuseStudioOutcome::NeedsAuth(_))
     ) {
+      mgr.on_headless_muse_needs_auth(&app, &account_uuid, &cookie_header, proxy_url.as_ref());
+    } else {
       let muse_key = AccountKey {
         provider_id: ProviderId::muse(),
         uuid: account_uuid.clone(),
@@ -1243,12 +1247,28 @@ async fn exec_create_session(
   if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
     return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
   }
-  let sid = crate::protocol_muse::create_isolated_muse_session(
+  let sid = match crate::protocol_muse::create_isolated_muse_session(
     ctx.proxy_url.as_ref(),
     &ctx.cookie_header,
     title,
   )
-  .await?;
+  .await
+  {
+    Ok(sid) => sid,
+    Err(err) => {
+      if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
+        == Some("auth_expired")
+      {
+        mgr.on_headless_muse_needs_auth(
+          app,
+          &ctx.account.uuid,
+          &ctx.cookie_header,
+          ctx.proxy_url.as_ref(),
+        );
+      }
+      return Err(err);
+    }
+  };
   let muse_key = AccountKey {
     provider_id: ProviderId::muse(),
     uuid: ctx.account.uuid.clone(),
@@ -1362,10 +1382,17 @@ async fn exec_get_session_turn(
     200 * 1024 * 1024,
   )
   .await;
-  if !matches!(
+  if matches!(
     inspect_res,
     crate::protocol_muse::MuseStrictTurnOutcome::NeedsAuth(_)
   ) {
+    mgr.on_headless_muse_needs_auth(
+      app,
+      &ctx.account.uuid,
+      &ctx.cookie_header,
+      ctx.proxy_url.as_ref(),
+    );
+  } else {
     let muse_key = AccountKey {
       provider_id: ProviderId::muse(),
       uuid: ctx.account.uuid.clone(),
@@ -1680,12 +1707,28 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   let effective_session_id = match session_id_arg {
     Some(existing) => existing,
     None => {
-      let sid = crate::protocol_muse::create_isolated_muse_session(
+      let sid = match crate::protocol_muse::create_isolated_muse_session(
         ctx.proxy_url.as_ref(),
         &effective_cookie_header,
         "",
       )
-      .await?;
+      .await
+      {
+        Ok(sid) => sid,
+        Err(err) => {
+          if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
+            == Some("auth_expired")
+          {
+            mgr.on_headless_muse_needs_auth(
+              app,
+              &ctx.account.uuid,
+              &effective_cookie_header,
+              ctx.proxy_url.as_ref(),
+            );
+          }
+          return Err(err);
+        }
+      };
       let muse_key = AccountKey {
         provider_id: ProviderId::muse(),
         uuid: ctx.account.uuid.clone(),

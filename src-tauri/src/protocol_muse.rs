@@ -1212,7 +1212,10 @@ pub async fn fetch_gateway_creds(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
-  let mut active_cookie = cookie_header.to_string();
+  let mut active_cookie = match peek_rotated_hatch_sess(cookie_header) {
+    Some(rot) => replace_cookie_in_header(cookie_header, "hatch_sess", &rot.value),
+    None => cookie_header.to_string(),
+  };
   let mut pending_rotation: Option<RotatedHatchSess> = None;
   let mut leased: Option<(String, String, String)> = None;
   let mut fatal_status: Option<String> = None;

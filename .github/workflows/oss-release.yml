@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.2)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.3)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.2"
+            tag="v${cfg_version}-oss.3"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -122,7 +122,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.2"
+            tag="v${cfg_version}-oss.3"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -264,16 +264,16 @@ jobs:
           基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），本版重点根治 Muse 轻量原生协议模式满 7 天整点集体 `401` 掉线问题，并补齐面向 MCP 编排器的账号凭据更新时间戳信号与低频静默保活档位。
 
           ### 本版核心修复与增强（__TAG__）
-          1. **根治 Muse 轻量协议 7 天集体 `401`（`Set-Cookie: hatch_sess` 滑动轮换持久化）**：
-             - 在 `protocol_muse.rs` 全部鉴权 HTTP 出口（`/api/auth/check`、订阅额度 Next Action、`/api/hatch/{vm/wake,lease-vm,token,noise-notary-token}`）解析 `Set-Cookie: hatch_sess` 响应头，严格忽略空值、`len < 32`、非法字符、`Max-Age <= 0` 与过期 `Expires` 清除头，仅在 `2xx` 且业务鉴权通过时采纳新令牌；
-             - 新增每账号异步写锁、唯一临时文件原子落盘与 **CAS 校验**（核对当前持久化令牌仍等于发出时的旧值且账号未 `LoggedOut`），杜绝并发竞态与陈旧响应回滚新 `.maam` 导入；
-             - Windows 按「热 WebView2（直接写入活实例、`clear_hosts=[]`）/ 冷有 deferred（保留兄弟 Cookie 与 `clear_hosts`）/ 冷无 deferred（写 `clear_hosts=[]` 防误清同域 Cookie）」三态安全持久化，同步刷新 `windows_protocol_cookie_cache`、`sync_cookie_cache`、`MUSE_CREDS_CACHE`、`auth_updated_at_ms` 与 `cookie_expires_at_ms`，全链路日志严守零明文。
-          2. **MCP 账号凭据更新时间戳（`credential_updated_at_ms`）**：
-             - 在账号持久化元数据中新增可选字段 `credential_updated_at_ms`（Epoch 毫秒整数，未知时为 `null`，不含任何 Cookie 内容或哈希）；
-             - 仅在真实凭据写入场景更新（`.maam` 导入实际写入 Cookie/OAuth、人工导入 Cookie、网页/扫码/OAuth 重新登录成功、`Set-Cookie: hatch_sess` 轮换落盘），改别名、换代理池、刷额度或掉线均不误刷新；
-             - 在本地 MCP `diehao_list_accounts` 每个账号对象中向下兼容透传 `credential_updated_at_ms`，供上游编排器自动感知凭据刷新并安全解除 `needs_auth` 粘性隔离。
-          3. **后台静默保活间隔扩展至最高 24 小时（1440 分钟）并新增低频档位**：
-             - 保持 `0 = 仅手动` 语义不变，放宽 `silent_sync_interval_mins` 上限（`120` → `1440` 分钟），在设置面板快捷档位新增 **6 小时（360 分钟）** 与 **12 小时（720 分钟）**，方便多号轻量场景以极低开销稳稳命中 Muse 7 天滑动轮换窗口。
+          1. **Headless MCP `NeedsAuth` 缓存清理与 `LoggedOut` 状态联动闭环（`.3` 新增）**：
+             - 当 Headless MCP（`diehao_start_task` / `diehao_ask_account` / `diehao_create_session` / `diehao_get_session_turn` / `diehao_resolve_session_approval`）率先撞上 Muse `401 NeedsAuth` 时，立即失效 `windows_protocol_cookie_cache` 与 `MUSE_CREDS_CACHE`，并按每账号 10s 防抖在后台触发一次带二次无缓存复核的 `refresh_lightweight_account_status`；
+             - 确认失效后自动将账号标回 `LoggedOut`，彻底消除旧时间戳 `.maam` 补导被 `skip_due_to_newer_local_auth` 跳过、以及网页重登未跨态时不刷新 `credential_updated_at_ms` 两条恢复死角。
+          2. **Muse 轻量协议 `Set-Cookie: hatch_sess` 轮换持久化加固（`.3` 收口）**：
+             - `persist_rotated_muse_cookie_inner` 升级为锁内先 `peek`、仅在成功落盘或明确 CAS 冲突/`LoggedOut` 终态后才 `take`，瞬态热 WebView2 不可用或缓存 miss 不再提前丢失待写令牌；
+             - `fetch_gateway_creds` 入口同步 `peek_rotated_hatch_sess`，长任务流中 WS 断线重连直接沿用本轮新签发令牌；
+             - 完整保留 `.2` 全部全出口 `Set-Cookie` 解析门控、Windows 三态（含冷无 deferred `merge_only` 叠加）与并发 CAS 保护。
+          3. **MCP 账号凭据更新时间戳（`credential_updated_at_ms`）与 6h/12h 低频保活档位**：
+             - `diehao_list_accounts` 向下兼容透传 `credential_updated_at_ms`（`number | null`，仅真实凭据写入时更新，改别名/换代理池/刷额度/掉线均不误刷）；
+             - 保持 `0 = 仅手动` 语义不变，`silent_sync_interval_mins` 上限放宽至 `1440` 分钟，新增 **6 小时（360 分钟）** 与 **12 小时（720 分钟）** 快捷档位。
 
           ### 既有核心能力基线（100% 保留）
           - **上游 v0.9.16–v0.9.18 高价值补丁基线（v0.9.18-oss.1）**：Windows 异步 Cookie 读取与防 OOM 媒体缓存上限、Muse 流式等待/回退增强与云浏览器/OAuth 域名、显式代理 `.no_proxy()` 硬隔离、TUN 切网路由自愈、SQLite 单消息 O(1) 快速写；
