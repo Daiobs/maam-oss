@@ -74,7 +74,9 @@ jobs:
         shell: bash
         run: |
           npm run build
-          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          # Tauri/rfd imports TaskDialogIndirect from ComCtl32 v6; Windows `--lib` test harnesses do not receive tauri-build's bin-only resource.lib manifest.
+          CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' '-C' 'link-arg=/MANIFEST:EMBED' '-C' "link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")" \
+            cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Build clean OSS Tauri Windows installer
         run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
       - uses: actions/upload-artifact@v7
