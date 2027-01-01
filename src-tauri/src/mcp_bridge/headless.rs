@@ -665,19 +665,56 @@ pub(super) fn log_mcp_tool_audit(
 pub(super) async fn count_active_mcp_tasks_by_account(
   tasks: &LocalMcpTaskMap,
 ) -> HashMap<String, u32> {
-  let snapshot: Vec<(String, Option<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>)> = {
+  let snapshot: Vec<(
+    String,
+    Option<String>,
+    Option<String>,
+    Option<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>,
+  )> = {
     let guard = tasks.lock().await;
     guard
       .values()
       .filter(|rec| rec.kind == "session")
-      .map(|rec| (rec.account_uuid.clone(), rec.isolated_state.clone()))
+      .map(|rec| {
+        (
+          rec.account_uuid.clone(),
+          rec.session_id.clone(),
+          rec.request_node_id.clone(),
+          rec.isolated_state.clone(),
+        )
+      })
       .collect()
   };
   let mut counts: HashMap<String, u32> = HashMap::new();
-  for (acct_uuid, st_opt) in snapshot {
+  let mut seen_activity_ptrs: HashSet<usize> = HashSet::new();
+  let mut seen_turn_keys: HashSet<(String, String, String)> = HashSet::new();
+  for (acct_uuid, rec_sid, rec_rnid, st_opt) in snapshot {
     if let Some(st_arc) = st_opt {
       let st = st_arc.lock().await;
       if !st.done {
+        // Approval-resume mirrors share the same `Arc<MuseActivitySink>` and
+        // `(account_uuid, session_id, request_node_id)` with the original task; count once.
+        let act_ptr = Arc::as_ptr(&st.activity) as usize;
+        if !seen_activity_ptrs.insert(act_ptr) {
+          continue;
+        }
+        let eff_sid = st
+          .session_id
+          .as_deref()
+          .or(rec_sid.as_deref())
+          .map(str::trim)
+          .unwrap_or("");
+        let eff_rnid = if !st.request_node_id.trim().is_empty() {
+          st.request_node_id.trim()
+        } else {
+          rec_rnid.as_deref().map(str::trim).unwrap_or("")
+        };
+        if !eff_sid.is_empty() && !eff_rnid.is_empty() {
+          let turn_key = (acct_uuid.clone(), eff_sid.to_string(), eff_rnid.to_string());
+          if !seen_turn_keys.insert(turn_key) {
+            continue;
+          }
+        }
         *counts.entry(acct_uuid).or_insert(0) += 1;
       }
     }
@@ -4020,5 +4057,56 @@ mod tests {
         "{tool_name} must expose boolean allow_thumbnail_fallback"
       );
     }
+  }
+
+  #[tokio::test]
+  async fn count_active_mcp_tasks_deduplicates_mirrored_approval_resume_tasks() {
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let shared_activity = Arc::new(crate::protocol_muse::MuseActivitySink::new("streaming"));
+
+    // Original task A reactivated as mirror during approval resume
+    let mut st_orig = IsolatedSessionTaskState::new(Some("sid-1".to_string()), "req-1".to_string(), Some(true));
+    st_orig.activity = Arc::clone(&shared_activity);
+    // Resumed task B sharing activity + (acct-1, sid-1, req-1)
+    let mut st_resume = IsolatedSessionTaskState::new(Some("sid-1".to_string()), "req-1".to_string(), Some(true));
+    st_resume.activity = Arc::clone(&shared_activity);
+    // Independent concurrent session C on same account acct-1
+    let st_other = IsolatedSessionTaskState::new(Some("sid-2".to_string()), "req-2".to_string(), Some(true));
+    // Completed task D on acct-1 (must not count)
+    let mut st_done = IsolatedSessionTaskState::new(Some("sid-3".to_string()), "req-3".to_string(), Some(true));
+    st_done.done = true;
+
+    let mk_rec = |tid: &str, acct: &str, sid: &str, rnid: &str, st: IsolatedSessionTaskState| {
+      LocalMcpTaskRecord {
+        task_id: tid.to_string(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: acct.to_string(),
+        account_alias: acct.to_string(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some(sid.to_string()),
+        request_node_id: Some(rnid.to_string()),
+        isolated_state: Some(Arc::new(tokio::sync::Mutex::new(st))),
+        cancel_tx: None,
+        created_at_ms: 1_767_000_000_000,
+      }
+    };
+
+    {
+      let mut g = tasks.lock().await;
+      g.insert("t-orig".to_string(), mk_rec("t-orig", "acct-1", "sid-1", "req-1", st_orig));
+      g.insert("t-resume".to_string(), mk_rec("t-resume", "acct-1", "sid-1", "req-1", st_resume));
+      g.insert("t-other".to_string(), mk_rec("t-other", "acct-1", "sid-2", "req-2", st_other));
+      g.insert("t-done".to_string(), mk_rec("t-done", "acct-1", "sid-3", "req-3", st_done));
+    }
+
+    let counts = count_active_mcp_tasks_by_account(&tasks).await;
+    assert_eq!(
+      counts.get("acct-1").copied(),
+      Some(2),
+      "mirrored approval-resume pair (t-orig + t-resume) must count as 1, plus 1 independent session = 2"
+    );
   }
 }

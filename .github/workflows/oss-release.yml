@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.5)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.6)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.5"
+            tag="v${cfg_version}-oss.6"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -122,7 +122,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.5"
+            tag="v${cfg_version}-oss.6"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -273,9 +273,9 @@ jobs:
              - **审批 5 连缺陷根治**：补齐 `resolve_studio_muse_approval_and_resume` 会话锁、策略传递、原 `waiting_approval` 任务回写与审批后严格历史对账防截断；隔离 Headless `auto_approve=false` 免受后台自动审批抢答与跨会话劫持；新增 `auto_approve_policy`（`off` / `safe_once` / `safe_always`）与结构化 Sentinel 审批元数据；
              - **`lease-vm` 429/403/451 防风暴**：消除 HTTP 429 84× 放大、区分 403 WAF/地区风控与真掉线、显式归类 `error_kind=vm_unallocated`；
              - **额度 Chunk 发现修复**：扩大 Next.js chunk 扫描范围并优先匹配订阅/设置 chunk，恢复批量账号实时额度采集。
-          3. **通用 MCP 观测、长轮询、工作区原语与附件去重（Phase 1）**：
+          3. **通用 MCP 观测、长轮询、工作区原语、负载精准去重与附件去重（Phase 1）**：
              - `diehao_get_task` / `diehao_get_tasks` 新增无状态 `wait_ms`（0–25000ms）长轮询与结构化 `activity`（阶段/活动码/子代理数/活跃工具）；
-             - `resolve_target_account` 接入 `active_mcp_tasks` 负载均衡；新增通用原语 `diehao_list_sessions` / `diehao_delete_session` / `diehao_read_workspace_file`（严格 `workspace/` 沙箱越权防护）与 `media[].remote_path`；
+             - `resolve_target_account` 接入 `active_mcp_tasks` 负载均衡，并对审批恢复镜像任务按共享活动句柄与 `(account_uuid, session_id, request_node_id)` 去重，杜绝单次执行双重计载；新增通用原语 `diehao_list_sessions` / `diehao_delete_session` / `diehao_read_workspace_file`（严格 `workspace/` 沙箱越权防护）与 `media[].remote_path`；
              - 同 VM 透明 SHA-256 附件去重复用，Headless `attachment_paths` 上限提至 12；实时 HTTP `tools/list` 按需裁剪未启用工具。
 
           ### 既有核心能力基线（100% 保留）
