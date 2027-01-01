@@ -1567,8 +1567,10 @@ pub(crate) enum MuseStrictTurnOutcome {
     session_id: String,
     request_node_id: String,
     is_latest_turn: bool,
+    turn_completed_at_ms: Option<u64>,
     text: String,
     media: Vec<MuseStudioMediaItem>,
+    widgets: Vec<Value>,
     pending_approval: Option<DirectApprovalRequest>,
     history_event_count: usize,
     history_truncated: bool,
@@ -1683,10 +1685,167 @@ pub(super) struct StrictTurnAnalysis {
   pub(super) found: bool,
   pub(super) is_latest_turn: bool,
   pub(super) still_in_progress: bool,
+  pub(super) turn_completed_at_ms: Option<u64>,
   pub(super) text: String,
   pub(super) cands: Vec<MuseMediaCandidate>,
+  pub(super) raw_widgets: Vec<Value>,
   pub(super) history_event_count: usize,
   pub(super) history_truncated: bool,
+}
+
+fn parse_rfc3339_utc_to_ms(raw: &str) -> Option<u64> {
+  // Lightweight zero-dep UTC ISO-8601/RFC3339 parser (YYYY-MM-DDTHH:MM:SS[.fff]Z or ±HH:MM).
+  let s = raw.trim();
+  if !s.is_ascii() {
+    return None;
+  }
+  let b = s.as_bytes();
+  if b.len() < 19
+    || b[4] != b'-'
+    || b[7] != b'-'
+    || !matches!(b[10], b'T' | b't' | b' ')
+    || b[13] != b':'
+    || b[16] != b':'
+  {
+    return None;
+  }
+  let all_digits = |slice: &[u8]| !slice.is_empty() && slice.iter().all(|c| c.is_ascii_digit());
+  if !all_digits(&b[0..4])
+    || !all_digits(&b[5..7])
+    || !all_digits(&b[8..10])
+    || !all_digits(&b[11..13])
+    || !all_digits(&b[14..16])
+    || !all_digits(&b[17..19])
+  {
+    return None;
+  }
+  let year: i64 = s[0..4].parse().ok()?;
+  let month: i64 = s[5..7].parse().ok()?;
+  let day: i64 = s[8..10].parse().ok()?;
+  let hour: i64 = s[11..13].parse().ok()?;
+  let min: i64 = s[14..16].parse().ok()?;
+  let sec: i64 = s[17..19].parse().ok()?;
+  if !(1970..=2200).contains(&year)
+    || !(1..=12).contains(&month)
+    || !(0..=23).contains(&hour)
+    || !(0..=59).contains(&min)
+    || !(0..=60).contains(&sec)
+  {
+    return None;
+  }
+  let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  let max_day = match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 => {
+      if is_leap {
+        29
+      } else {
+        28
+      }
+    }
+    _ => return None,
+  };
+  if !(1..=max_day).contains(&day) {
+    return None;
+  }
+  let mut rest = &s[19..];
+  let mut millis: i64 = 0;
+  if let Some(after_dot) = rest.strip_prefix('.') {
+    let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+    if digits_len == 0 {
+      return None;
+    }
+    let frac = &after_dot[..digits_len];
+    let mut padded = [b'0'; 3];
+    for (idx, ch) in frac.bytes().take(3).enumerate() {
+      padded[idx] = ch;
+    }
+    millis = std::str::from_utf8(&padded).ok()?.parse().ok()?;
+    rest = &after_dot[digits_len..];
+  }
+  let tz_offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+    0
+  } else if rest.len() == 6
+    && (rest.starts_with('+') || rest.starts_with('-'))
+    && rest.as_bytes()[3] == b':'
+    && all_digits(&rest.as_bytes()[1..3])
+    && all_digits(&rest.as_bytes()[4..6])
+  {
+    let sign = if rest.starts_with('-') { -1 } else { 1 };
+    let oh: i64 = rest[1..3].parse().ok()?;
+    let om: i64 = rest[4..6].parse().ok()?;
+    if oh > 23 || om > 59 {
+      return None;
+    }
+    sign * (oh * 3600 + om * 60)
+  } else {
+    return None;
+  };
+  // Howard Hinnant civil-from-days inverse (days since 1970-01-01).
+  let y = year - if month <= 2 { 1 } else { 0 };
+  let era = y.div_euclid(400);
+  let yoe = y - era * 400;
+  let mp = month + if month > 2 { -3 } else { 9 };
+  let doy = (153 * mp + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  let days = era * 146097 + doe - 719468;
+  let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+  if total_secs < 0 {
+    return None;
+  }
+  Some((total_secs as u64).saturating_mul(1000).saturating_add(millis as u64))
+}
+
+fn normalize_epoch_to_ms(n: u64) -> Option<u64> {
+  if n >= 10_000_000_000_000_000 {
+    Some(n / 1_000_000)
+  } else if n >= 10_000_000_000_000 {
+    Some(n / 1_000)
+  } else if n >= 1_000_000_000_000 {
+    Some(n)
+  } else if n >= 1_000_000_000 {
+    Some(n.saturating_mul(1_000))
+  } else {
+    None
+  }
+}
+
+fn extract_history_event_timestamp_ms(ev: &Value) -> Option<u64> {
+  let payload = ev.get("payload").unwrap_or(ev);
+  for container in [payload, ev] {
+    for key in [
+      "display_text_updated_at_ms",
+      "occurred_at_ms",
+      "updated_at_ms",
+      "created_at_ms",
+      "timestamp_ms",
+      "ts_ms",
+      "occurredAtMs",
+      "updatedAtMs",
+      "createdAtMs",
+    ] {
+      if let Some(ms) = container.get(key).and_then(Value::as_u64).and_then(normalize_epoch_to_ms) {
+        return Some(ms);
+      }
+    }
+    for key in ["updated_at", "created_at", "updatedAt", "createdAt", "timestamp", "ts"] {
+      if let Some(v) = container.get(key) {
+        if let Some(ms) = v.as_u64().and_then(normalize_epoch_to_ms) {
+          return Some(ms);
+        } else if let Some(s) = v.as_str() {
+          if let Ok(n) = s.trim().parse::<u64>() {
+            if let Some(ms) = normalize_epoch_to_ms(n) {
+              return Some(ms);
+            }
+          } else if let Some(ms) = parse_rfc3339_utc_to_ms(s) {
+            return Some(ms);
+          }
+        }
+      }
+    }
+  }
+  None
 }
 
 pub(super) fn analyze_strict_muse_history_turn(
@@ -1698,15 +1857,17 @@ pub(super) fn analyze_strict_muse_history_turn(
   let history_event_count = all_entries.len();
   let history_truncated = history_event_count >= history_limit;
   let clean_nid = request_node_id.trim();
-  let Some((_, turn_entries, is_latest_turn)) =
+  let Some((user_entry, turn_entries, is_latest_turn)) =
     muse_history_turn_window_with_meta(hist_val, clean_nid)
   else {
     return StrictTurnAnalysis {
       found: false,
       is_latest_turn: false,
       still_in_progress: false,
+      turn_completed_at_ms: None,
       text: String::new(),
       cands: Vec::new(),
+      raw_widgets: Vec::new(),
       history_event_count,
       history_truncated,
     };
@@ -1732,16 +1893,26 @@ pub(super) fn analyze_strict_muse_history_turn(
           "streaming" | "pending" | "in_progress" | "running" | "generating"
         ) || muse_message_done_has_pending_work(payload)
       });
-  let (raw_text, cands) = collect_studio_candidates_and_text_from_entries(turn_entries);
+  let turn_completed_at_ms = turn_entries
+    .iter()
+    .chain(std::iter::once(&user_entry))
+    .filter_map(|ev| extract_history_event_timestamp_ms(ev))
+    .max();
+  let mut raw_widgets = Vec::new();
+  let (raw_text, cands) = collect_studio_candidates_and_text_from_entries(turn_entries.clone());
+  collect_turn_scoped_raw_widgets(hist_val, &turn_entries, &raw_text, &mut raw_widgets);
   let text = strip_muse_sandbox_markdown_placeholders(&raw_text);
-  let still_in_progress =
-    is_latest_turn && (last_asst_in_progress || (text.trim().is_empty() && cands.is_empty()));
+  let still_in_progress = is_latest_turn
+    && (last_asst_in_progress
+      || (text.trim().is_empty() && cands.is_empty() && raw_widgets.is_empty()));
   StrictTurnAnalysis {
     found: true,
     is_latest_turn,
     still_in_progress,
+    turn_completed_at_ms,
     text,
     cands,
+    raw_widgets,
     history_event_count,
     history_truncated,
   }
@@ -1916,8 +2087,10 @@ pub(crate) async fn inspect_isolated_muse_session_turn_with_options(
         session_id: clean_sid.to_string(),
         request_node_id: clean_nid.to_string(),
         is_latest_turn: true,
+        turn_completed_at_ms: analysis.turn_completed_at_ms,
         text: analysis.text,
         media: Vec::new(),
+        widgets: analysis.raw_widgets,
         pending_approval: Some(approval),
         history_event_count: analysis.history_event_count,
         history_truncated: analysis.history_truncated,
@@ -1932,8 +2105,10 @@ pub(crate) async fn inspect_isolated_muse_session_turn_with_options(
       session_id: clean_sid.to_string(),
       request_node_id: clean_nid.to_string(),
       is_latest_turn: analysis.is_latest_turn,
+      turn_completed_at_ms: analysis.turn_completed_at_ms,
       text: analysis.text,
       media: Vec::new(),
+      widgets: analysis.raw_widgets,
       pending_approval: None,
       history_event_count: analysis.history_event_count,
       history_truncated: analysis.history_truncated,
@@ -1961,8 +2136,10 @@ pub(crate) async fn inspect_isolated_muse_session_turn_with_options(
     session_id: clean_sid.to_string(),
     request_node_id: clean_nid.to_string(),
     is_latest_turn: analysis.is_latest_turn,
+    turn_completed_at_ms: analysis.turn_completed_at_ms,
     text: analysis.text,
     media,
+    widgets: analysis.raw_widgets,
     pending_approval: None,
     history_event_count: analysis.history_event_count,
     history_truncated: analysis.history_truncated,
@@ -2304,5 +2481,38 @@ mod tests {
         user_path.0
       );
     }
+
+    // Timestamp parser hardening: never panics on non-ASCII UTF-8, validates leap years/tz, normalizes us/ns.
+    assert!(parse_rfc3339_utc_to_ms("2026-01-01T00:00:00中文").is_none());
+    assert!(parse_rfc3339_utc_to_ms("中文-01-01T00:00:00Z").is_none());
+    assert!(parse_rfc3339_utc_to_ms("2026-02-29T00:00:00Z").is_none());
+    assert!(parse_rfc3339_utc_to_ms("2024-02-29t00:00:00.5z").is_some());
+    assert!(parse_rfc3339_utc_to_ms("2026-01-01T00:00:00+08:00junk").is_none());
+    assert!(parse_rfc3339_utc_to_ms("2026-01-01T00:00:00+25:00").is_none());
+    assert!(parse_rfc3339_utc_to_ms("2026-01-01T00:00:00.Z").is_none());
+    assert_eq!(
+      parse_rfc3339_utc_to_ms("1970-01-01T08:00:01.25+08:00"),
+      Some(1_250)
+    );
+    assert_eq!(
+      extract_history_event_timestamp_ms(&serde_json::json!({ "ts": 1_767_000_000_123_456u64 })),
+      Some(1_767_000_000_123)
+    );
+    assert_eq!(
+      extract_history_event_timestamp_ms(&serde_json::json!({ "ts": 1_767_000_000_123_456_789u64 })),
+      Some(1_767_000_000_123)
+    );
+    // Real Muse /chat/history wire keys (`display_text_updated_at_ms` & `occurred_at_ms`).
+    assert_eq!(
+      extract_history_event_timestamp_ms(&serde_json::json!({
+        "occurred_at_ms": 1_798_828_580_335u64,
+        "payload": { "display_text_updated_at_ms": 1_798_828_580_752u64 }
+      })),
+      Some(1_798_828_580_752)
+    );
+    assert_eq!(
+      extract_history_event_timestamp_ms(&serde_json::json!({ "occurred_at_ms": 1_798_828_580_335u64 })),
+      Some(1_798_828_580_335)
+    );
   }
 }

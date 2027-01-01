@@ -124,6 +124,9 @@ pub(super) struct IsolatedSessionTaskState {
   pub(super) media: Vec<crate::session_manager::CachedMcpMediaItem>,
   pub(super) media_total_count: usize,
   pub(super) media_truncated: bool,
+  pub(super) artifact_source: Option<&'static str>,
+  pub(super) artifact_stale_warning: bool,
+  pub(super) artifact_stale_reason: Option<&'static str>,
   pub(super) widgets: Vec<Value>,
   pub(super) pending_approval: Option<crate::storage::DirectApprovalRequest>,
   pub(super) error: Option<String>,
@@ -152,6 +155,9 @@ impl IsolatedSessionTaskState {
       media: Vec::new(),
       media_total_count: 0,
       media_truncated: false,
+      artifact_source: None,
+      artifact_stale_warning: false,
+      artifact_stale_reason: None,
       widgets: Vec::new(),
       pending_approval: None,
       error: None,
@@ -1116,10 +1122,282 @@ pub(super) async fn try_reserve_isolated_session_task_scoped(
   Ok(())
 }
 
+struct ResolvedRecoveredTurnArtifacts {
+  batch: crate::session_manager::CachedMcpMediaBatch,
+  widgets: Vec<Value>,
+  artifact_source: Option<&'static str>,
+  artifact_stale_warning: bool,
+  artifact_stale_reason: Option<&'static str>,
+}
+
+/// Unified artifact & widget resolver shared by BOTH remote idempotent replay (`send_studio_muse_request`)
+/// and history recovery (`diehao_get_session_turn`):
+/// 1. Prefers an intact immutable `turn_snapshot` whenever present and valid (zero cross-session overwrite risk).
+/// 2. Detects SHA-256 drift against prior snapshots AND cross-session ownership conflicts in `McpTurnArtifactStore`.
+/// 3. Never overwrites a prior snapshot without cryptographic SHA-256 verification, and never forges a new
+///    `workspace/` `turn_snapshot` from retroactive `live_vm` reads.
+/// 4. Consistently merges persisted snapshot widgets with live history widgets.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_recovered_turn_artifacts(
+  mgr: &SessionManager,
+  account_uuid: &str,
+  session_id: &str,
+  request_node_id: &str,
+  is_latest_turn: bool,
+  turn_completed_at_ms: Option<u64>,
+  allow_thumbnail_fallback: bool,
+  prior_snapshot: Option<&crate::session_manager::McpTurnArtifactSnapshot>,
+  live_media: Vec<crate::protocol_muse::MuseStudioMediaItem>,
+  live_widgets: Vec<Value>,
+) -> ResolvedRecoveredTurnArtifacts {
+  let merged_widgets = if let Some(snap) = prior_snapshot {
+    crate::protocol_muse::merge_raw_widgets(&snap.widgets, &live_widgets)
+  } else {
+    live_widgets
+  };
+
+  if let Some(snap) = prior_snapshot {
+    if mgr.is_turn_snapshot_media_usable(snap, allow_thumbnail_fallback) {
+      let batch = mgr.snapshot_to_cached_media_batch(snap);
+      return ResolvedRecoveredTurnArtifacts {
+        batch,
+        widgets: merged_widgets,
+        artifact_source: Some("turn_snapshot"),
+        artifact_stale_warning: false,
+        artifact_stale_reason: None,
+      };
+    }
+  }
+
+  let mut batch = mgr.cache_studio_media_items_for_mcp(live_media).await;
+  if batch.items.is_empty() {
+    if let Some(snap) = prior_snapshot.filter(|s| !s.items.is_empty()) {
+      let fallback_batch = mgr.snapshot_to_cached_media_batch(snap);
+      return ResolvedRecoveredTurnArtifacts {
+        batch: fallback_batch,
+        widgets: merged_widgets,
+        artifact_source: Some("turn_snapshot"),
+        artifact_stale_warning: true,
+        artifact_stale_reason: Some("turn_snapshot_cache_evicted"),
+      };
+    }
+    return ResolvedRecoveredTurnArtifacts {
+      batch,
+      widgets: merged_widgets,
+      artifact_source: None,
+      artifact_stale_warning: false,
+      artifact_stale_reason: None,
+    };
+  }
+
+  let mut stale_warning = false;
+  let mut stale_reason: Option<&'static str> = None;
+
+  if let Some(snap) = prior_snapshot.filter(|s| !s.items.is_empty()) {
+    let mut snap_hashes: HashMap<String, &str> = HashMap::new();
+    let mut snap_ws_hashed_paths: HashSet<String> = HashSet::new();
+    for it in &snap.items {
+      let Some(rp) = it.remote_path.as_deref() else {
+        continue;
+      };
+      let canon_ws = crate::session_manager::canonical_workspace_remote_path(rp);
+      let key = canon_ws
+        .clone()
+        .unwrap_or_else(|| rp.trim().to_string());
+      if key.is_empty() {
+        continue;
+      }
+      if let Some(sha) = it.sha256.as_deref().filter(|s| !s.is_empty()) {
+        snap_hashes.insert(key.clone(), sha);
+        if let Some(ws_key) = canon_ws {
+          snap_ws_hashed_paths.insert(ws_key);
+        }
+      }
+    }
+    let mut matched_ws_paths: HashSet<String> = HashSet::new();
+    let mut has_unverified_ws = false;
+
+    for item in &batch.items {
+      let Some(rp) = item.remote_path.as_deref() else {
+        continue;
+      };
+      let canon_ws = crate::session_manager::canonical_workspace_remote_path(rp);
+      let lookup_key = canon_ws
+        .clone()
+        .unwrap_or_else(|| rp.trim().to_string());
+      if lookup_key.is_empty() {
+        continue;
+      }
+      if let Some(&orig_sha) = snap_hashes.get(&lookup_key) {
+        if item.sha256.as_deref() == Some(orig_sha) {
+          if let Some(ws_key) = canon_ws {
+            matched_ws_paths.insert(ws_key);
+          }
+        } else {
+          stale_warning = true;
+          stale_reason = Some("sha256_mismatch_with_turn_snapshot");
+          break;
+        }
+      } else if let Some(ref ws_key) = canon_ws {
+        has_unverified_ws = true;
+        if mgr.has_conflicting_workspace_snapshot_owner(
+          account_uuid,
+          session_id,
+          request_node_id,
+          ws_key,
+          item.sha256.as_deref(),
+          turn_completed_at_ms,
+        ) {
+          stale_warning = true;
+          stale_reason = Some("cross_session_workspace_overwritten");
+          break;
+        }
+      }
+    }
+
+    // Preserve any snapshot items not present in live history (e.g. `workspace_diff`-only files),
+    // keeping intact cached siblings and flagging eviction when a sibling lost its local cache file.
+    let mut batch_keys: HashSet<String> = HashSet::new();
+    for item in &batch.items {
+      if let Some(rp) = item.remote_path.as_deref() {
+        let key = crate::session_manager::canonical_workspace_remote_path(rp)
+          .unwrap_or_else(|| rp.trim().to_string());
+        if !key.is_empty() {
+          batch_keys.insert(key);
+        }
+      } else if !item.attachment.url.trim().is_empty() {
+        batch_keys.insert(item.attachment.url.trim().to_string());
+      }
+    }
+    let snap_batch = mgr.snapshot_to_cached_media_batch(snap);
+    let mut has_evicted_snap_item = false;
+    for snap_item in snap_batch.items {
+      let snap_key = snap_item
+        .remote_path
+        .as_deref()
+        .and_then(|rp| {
+          let k = crate::session_manager::canonical_workspace_remote_path(rp)
+            .unwrap_or_else(|| rp.trim().to_string());
+          (!k.is_empty()).then_some(k)
+        })
+        .or_else(|| {
+          let u = snap_item.attachment.url.trim();
+          (!u.is_empty()).then(|| u.to_string())
+        });
+      if snap_key.as_deref().is_some_and(|k| batch_keys.contains(k)) {
+        continue;
+      }
+      let snap_usable = snap_item.download_error.is_none()
+        && (allow_thumbnail_fallback || snap_item.source_variant.as_deref() != Some("thumbnail"))
+        && (snap_item.attachment.local_path.is_some()
+          || snap_item.attachment.url.starts_with("http"));
+      if snap_usable {
+        if let (Some(ws_key), Some(sha)) = (
+          snap_item
+            .remote_path
+            .as_deref()
+            .and_then(crate::session_manager::canonical_workspace_remote_path),
+          snap_item.sha256.as_deref().filter(|s| !s.is_empty()),
+        ) {
+          if snap_hashes.get(&ws_key) == Some(&sha) {
+            matched_ws_paths.insert(ws_key);
+          }
+        }
+      } else {
+        has_evicted_snap_item = true;
+      }
+      if let Some(k) = snap_key {
+        batch_keys.insert(k);
+      }
+      batch.items.push(snap_item);
+    }
+    batch.total_count = batch.total_count.max(batch.items.len());
+
+    if !stale_warning && !is_latest_turn && has_unverified_ws {
+      stale_warning = true;
+      stale_reason = Some("live_workspace_non_latest_turn");
+    }
+    if !stale_warning && has_evicted_snap_item {
+      stale_warning = true;
+      stale_reason = Some("turn_snapshot_cache_evicted");
+    }
+
+    // Only refresh evicted cache filenames on an existing snapshot when every recorded
+    // workspace SHA-256 cryptographically matched (never overwrite on `is_latest_turn` alone!),
+    // preserving the original `snap.captured_at_ms` so LRU & temporal conflict checks stay invariant.
+    let has_any_ws = batch.items.iter().any(|it| {
+      it.remote_path
+        .as_deref()
+        .and_then(crate::session_manager::canonical_workspace_remote_path)
+        .is_some()
+    });
+    let can_refresh_evicted_snapshot = !stale_warning
+      && !has_unverified_ws
+      && !has_evicted_snap_item
+      && matched_ws_paths.len() == snap_ws_hashed_paths.len()
+      && (!snap_ws_hashed_paths.is_empty() || !has_any_ws);
+    if can_refresh_evicted_snapshot {
+      mgr.refresh_mcp_turn_artifact_snapshot_preserving_timestamp(
+        account_uuid,
+        session_id,
+        request_node_id,
+        &batch,
+        &merged_widgets,
+        snap.captured_at_ms,
+      );
+    }
+  } else {
+    // No prior media snapshot exists: check cross-session conflicts and non-latest staleness.
+    // NEVER forge a new `workspace/` turn_snapshot from retroactive `live_vm` recovery.
+    for item in &batch.items {
+      if let Some(ws_key) = item
+        .remote_path
+        .as_deref()
+        .and_then(crate::session_manager::canonical_workspace_remote_path)
+      {
+        if mgr.has_conflicting_workspace_snapshot_owner(
+          account_uuid,
+          session_id,
+          request_node_id,
+          &ws_key,
+          item.sha256.as_deref(),
+          turn_completed_at_ms,
+        ) {
+          stale_warning = true;
+          stale_reason = Some("cross_session_workspace_overwritten");
+          break;
+        }
+      }
+    }
+    if !stale_warning
+      && !is_latest_turn
+      && batch.items.iter().any(|it| {
+        it.remote_path
+          .as_deref()
+          .and_then(crate::session_manager::canonical_workspace_remote_path)
+          .is_some()
+      })
+    {
+      stale_warning = true;
+      stale_reason = Some("live_workspace_non_latest_turn");
+    }
+  }
+
+  ResolvedRecoveredTurnArtifacts {
+    batch,
+    widgets: merged_widgets,
+    artifact_source: Some("live_vm"),
+    artifact_stale_warning: stale_warning,
+    artifact_stale_reason: stale_reason,
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_studio_outcome_to_isolated_state(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
   account_uuid: &str,
+  allow_thumbnail_fallback: bool,
   state_arc: &Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
   mirrored_states: &[Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>],
   outcome: crate::protocol_muse::MuseStudioOutcome,
@@ -1137,20 +1415,56 @@ async fn apply_studio_outcome_to_isolated_state(
       text,
       media,
       widgets,
-      preserve_existing_snapshot,
+      from_remote_history,
+      is_latest_turn,
+      turn_completed_at_ms,
     } => {
-      let cached_batch = mgr.cache_studio_media_items_for_mcp(media).await;
+      let resolved = if from_remote_history {
+        let prior_snapshot =
+          mgr.lookup_mcp_turn_artifact_snapshot(account_uuid, &session_id, &request_node_id);
+        resolve_recovered_turn_artifacts(
+          mgr,
+          account_uuid,
+          &session_id,
+          &request_node_id,
+          is_latest_turn,
+          turn_completed_at_ms,
+          allow_thumbnail_fallback,
+          prior_snapshot.as_ref(),
+          media,
+          widgets,
+        )
+        .await
+      } else {
+        let cached_batch = mgr.cache_studio_media_items_for_mcp(media).await;
+        if shared_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+          return;
+        }
+        mgr.record_mcp_turn_artifact_snapshot(
+          account_uuid,
+          &session_id,
+          &request_node_id,
+          &cached_batch,
+          &widgets,
+        );
+        let src = if !cached_batch.items.is_empty() {
+          Some("turn_snapshot")
+        } else {
+          None
+        };
+        ResolvedRecoveredTurnArtifacts {
+          batch: cached_batch,
+          widgets,
+          artifact_source: src,
+          artifact_stale_warning: false,
+          artifact_stale_reason: None,
+        }
+      };
       if shared_cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return;
       }
-      mgr.record_mcp_turn_artifact_snapshot_with_policy(
-        account_uuid,
-        &session_id,
-        &request_node_id,
-        &cached_batch,
-        !preserve_existing_snapshot,
-      );
-      let has_delivered_video = cached_batch
+      let has_delivered_video = resolved
+        .batch
         .items
         .iter()
         .any(|m| m.attachment.kind == "video" && has_delivered_media(&m.attachment));
@@ -1173,10 +1487,13 @@ async fn apply_studio_outcome_to_isolated_state(
         st.status = GroupReplyStatus::Done;
         st.done = true;
         st.content = text.clone();
-        st.media = cached_batch.items.clone();
-        st.media_total_count = cached_batch.total_count;
-        st.media_truncated = cached_batch.truncated;
-        st.widgets = widgets.clone();
+        st.media = resolved.batch.items.clone();
+        st.media_total_count = resolved.batch.total_count;
+        st.media_truncated = resolved.batch.truncated;
+        st.artifact_source = resolved.artifact_source;
+        st.artifact_stale_warning = resolved.artifact_stale_warning;
+        st.artifact_stale_reason = resolved.artifact_stale_reason;
+        st.widgets = resolved.widgets.clone();
         st.pending_approval = None;
         st.error = None;
         st.error_kind_override = None;
@@ -1415,6 +1732,7 @@ fn spawn_isolated_muse_session_task(
     };
     let cancel_fut = await_explicit_cancel_only(cancel_rx);
     tokio::pin!(cancel_fut);
+    let allow_thumbnail_fallback = params.allow_thumbnail_fallback;
     let outcome_opt = tokio::select! {
       _ = &mut cancel_fut => None,
       res = crate::protocol_muse::send_studio_muse_request(
@@ -1455,8 +1773,16 @@ fn spawn_isolated_muse_session_task(
       return;
     };
     let _ = fwd_handle.await;
-    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, &[], outcome)
-      .await;
+    apply_studio_outcome_to_isolated_state(
+      &app,
+      &mgr,
+      &account_uuid,
+      allow_thumbnail_fallback,
+      &state_arc,
+      &[],
+      outcome,
+    )
+    .await;
   });
 }
 
@@ -1550,6 +1876,7 @@ fn spawn_isolated_muse_approval_resume_task(
       &app,
       &mgr,
       &account_uuid,
+      allow_thumbnail_fallback,
       &state_arc,
       &mirrored_states,
       outcome,
@@ -1571,6 +1898,9 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     media,
     media_total_count,
     media_truncated,
+    artifact_source,
+    artifact_stale_warning,
+    artifact_stale_reason,
     widgets,
     pending_approval,
     error,
@@ -1601,6 +1931,9 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
       st.media.clone(),
       st.media_total_count,
       st.media_truncated,
+      st.artifact_source,
+      st.artifact_stale_warning,
+      st.artifact_stale_reason,
       st.widgets.clone(),
       st.pending_approval.clone(),
       st.error.clone(),
@@ -1639,6 +1972,9 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     "media": media_json,
     "media_total_count": media_total_count,
     "media_truncated": media_truncated,
+    "artifact_source": artifact_source,
+    "artifact_stale_warning": artifact_stale_warning,
+    "artifact_stale_reason": artifact_stale_reason,
     "widgets": widgets,
     "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
     "error": error,
@@ -2402,6 +2738,7 @@ async fn exec_get_session_turn(
       "status": "needs_auth",
       "content": "",
       "media": [],
+      "widgets": [],
       "pending_approval": Value::Null,
       "error": "目标 Muse 账号未登录或缺少登录 Cookie",
       "error_kind": "auth_expired",
@@ -2411,22 +2748,10 @@ async fn exec_get_session_turn(
   }
   let prior_snapshot =
     mgr.lookup_mcp_turn_artifact_snapshot(&ctx.account.uuid, session_id, &request_node_id);
-  let snapshot_usable = prior_snapshot.as_ref().is_some_and(|snap| {
-    !snap.items.is_empty()
-      && snap.items.iter().all(|it| {
-        if it.download_error.is_some() {
-          return false;
-        }
-        if !allow_thumbnail_fallback && it.source_variant.as_deref() == Some("thumbnail") {
-          return false;
-        }
-        match it.local_cache_name.as_deref() {
-          Some(name) => mgr.resolve_existing_mcp_media_cache_file(name).is_some(),
-          None => it.remote_url.as_deref().is_some_and(|u| u.starts_with("http")),
-        }
-      })
-  });
-  let inspect_res = crate::protocol_muse::inspect_isolated_muse_session_turn_with_options(
+  let snapshot_usable = prior_snapshot
+    .as_ref()
+    .is_some_and(|snap| mgr.is_turn_snapshot_media_usable(snap, allow_thumbnail_fallback));
+  let mut inspect_res = crate::protocol_muse::inspect_isolated_muse_session_turn_with_options(
     &ctx.account.uuid,
     ctx.proxy_url.as_ref(),
     &ctx.cookie_header,
@@ -2438,6 +2763,32 @@ async fn exec_get_session_turn(
     snapshot_usable,
   )
   .await;
+  // Guard against TOCTOU LRU cache eviction during the history RTT when media download was skipped.
+  if snapshot_usable
+    && matches!(
+      inspect_res,
+      crate::protocol_muse::MuseStrictTurnOutcome::Found {
+        status: crate::protocol_muse::MuseStrictTurnStatus::Done,
+        ..
+      }
+    )
+    && !prior_snapshot
+      .as_ref()
+      .is_some_and(|snap| mgr.is_turn_snapshot_media_usable(snap, allow_thumbnail_fallback))
+  {
+    inspect_res = crate::protocol_muse::inspect_isolated_muse_session_turn_with_options(
+      &ctx.account.uuid,
+      ctx.proxy_url.as_ref(),
+      &ctx.cookie_header,
+      session_id,
+      &request_node_id,
+      history_limit,
+      allow_thumbnail_fallback,
+      200 * 1024 * 1024,
+      false,
+    )
+    .await;
+  }
   if matches!(
     inspect_res,
     crate::protocol_muse::MuseStrictTurnOutcome::NeedsAuth(_)
@@ -2463,8 +2814,10 @@ async fn exec_get_session_turn(
       session_id: sid,
       request_node_id: nid,
       is_latest_turn,
+      turn_completed_at_ms,
       text,
       media,
+      widgets,
       pending_approval,
       history_event_count,
       history_truncated,
@@ -2478,117 +2831,37 @@ async fn exec_get_session_turn(
         }
         crate::protocol_muse::MuseStrictTurnStatus::Done => ("done", GroupReplyStatus::Done, true),
       };
-      let (
-        media_json,
-        cached_attachments,
-        media_total_count,
-        media_truncated,
-        artifact_source,
-        artifact_stale_warning,
-        artifact_stale_reason,
-      ) = if done && reply_status == GroupReplyStatus::Done && snapshot_usable {
-        let snap = prior_snapshot.as_ref().unwrap();
-        let mut items_json = Vec::with_capacity(snap.items.len());
-        let mut atts = Vec::with_capacity(snap.items.len());
-        for it in &snap.items {
-          let local_abs = it.local_cache_name.as_deref().and_then(|name| {
-            mgr
-              .resolve_existing_mcp_media_cache_file(name)
-              .map(|p| p.to_string_lossy().into_owned())
-          });
-          atts.push(crate::storage::GroupMediaAttachment {
-            kind: it.kind.clone(),
-            url: it.remote_url.clone().unwrap_or_default(),
-            mime_type: it.mime_type.clone(),
-            name: it.name.clone(),
-            local_path: it.local_cache_name.clone(),
-            text_preview: it.text_preview.clone(),
-            size_bytes: it.size_bytes,
-            sync_blob_sha256: None,
-          });
-          items_json.push(json!({
-            "kind": it.kind,
-            "name": it.name,
-            "mime_type": it.mime_type,
-            "url": it.remote_url.clone().unwrap_or_default(),
-            "remote_path": it.remote_path,
-            "local_path": local_abs,
-            "size_bytes": it.size_bytes,
-            "sha256": it.sha256,
-            "captured_at_ms": it.captured_at_ms,
-            "text_preview": it.text_preview,
-            "source_variant": it.source_variant,
-            "discovery_source": it.discovery_source,
-            "download_error": it.download_error,
-          }));
-        }
-        (
-          items_json,
-          atts,
-          snap.total_count,
-          snap.truncated,
-          Some("turn_snapshot"),
-          false,
-          None::<&'static str>,
+      let resolved = if done && reply_status == GroupReplyStatus::Done {
+        resolve_recovered_turn_artifacts(
+          mgr,
+          &ctx.account.uuid,
+          &sid,
+          &nid,
+          is_latest_turn,
+          turn_completed_at_ms,
+          allow_thumbnail_fallback,
+          prior_snapshot.as_ref(),
+          media,
+          widgets,
         )
-      } else if done && reply_status == GroupReplyStatus::Done {
-        let batch = mgr.cache_studio_media_items_for_mcp(media).await;
-        let mut stale_warning = false;
-        let mut stale_reason: Option<&'static str> = None;
-        let mut verified_sha_match = false;
-        if let Some(ref snap) = prior_snapshot {
-          let snap_hashes: HashMap<&str, &str> = snap
-            .items
-            .iter()
-            .filter_map(|it| Some((it.remote_path.as_deref()?, it.sha256.as_deref()?)))
-            .collect();
-          for item in &batch.items {
-            if let (Some(rp), Some(live_sha)) =
-              (item.remote_path.as_deref(), item.sha256.as_deref())
-            {
-              if let Some(&orig_sha) = snap_hashes.get(rp) {
-                if orig_sha != live_sha {
-                  stale_warning = true;
-                  stale_reason = Some("sha256_mismatch_with_turn_snapshot");
-                  break;
-                } else {
-                  verified_sha_match = true;
-                }
-              }
-            }
-          }
-          // Refresh evicted cache filenames only when live bytes match prior snapshot or this is still latest turn.
-          if !stale_warning && !batch.items.is_empty() && (is_latest_turn || verified_sha_match) {
-            mgr.record_mcp_turn_artifact_snapshot(&ctx.account.uuid, &sid, &nid, &batch);
-          }
-        } else if !is_latest_turn
-          && batch.items.iter().any(|it| {
-            it.remote_path
-              .as_deref()
-              .is_some_and(|p| p.starts_with("workspace/"))
-          })
-        {
-          stale_warning = true;
-          stale_reason = Some("live_workspace_non_latest_turn");
-        } else if is_latest_turn && !batch.items.is_empty() {
-          mgr.record_mcp_turn_artifact_snapshot(&ctx.account.uuid, &sid, &nid, &batch);
-        }
-        let atts: Vec<crate::storage::GroupMediaAttachment> =
-          batch.items.iter().map(|m| m.attachment.clone()).collect();
-        let items_json = cached_media_items_to_mcp_json(app, &batch.items);
-        let src = if batch.items.is_empty() { None } else { Some("live_vm") };
-        (
-          items_json,
-          atts,
-          batch.total_count,
-          batch.truncated,
-          src,
-          stale_warning,
-          stale_reason,
-        )
+        .await
       } else {
-        (Vec::new(), Vec::new(), 0, false, None, false, None)
+        let merged_w = if let Some(ref snap) = prior_snapshot {
+          crate::protocol_muse::merge_raw_widgets(&snap.widgets, &widgets)
+        } else {
+          widgets
+        };
+        ResolvedRecoveredTurnArtifacts {
+          batch: crate::session_manager::CachedMcpMediaBatch::default(),
+          widgets: merged_w,
+          artifact_source: None,
+          artifact_stale_warning: false,
+          artifact_stale_reason: None,
+        }
       };
+      let cached_attachments: Vec<crate::storage::GroupMediaAttachment> =
+        resolved.batch.items.iter().map(|m| m.attachment.clone()).collect();
+      let media_json = cached_media_items_to_mcp_json(app, &resolved.batch.items);
       let has_delivered_video = cached_attachments
         .iter()
         .any(|m| m.kind == "video" && has_delivered_media(m));
@@ -2619,11 +2892,12 @@ async fn exec_get_session_turn(
         "status": status_str,
         "content": text,
         "media": media_json,
-        "media_total_count": media_total_count,
-        "media_truncated": media_truncated,
-        "artifact_source": artifact_source,
-        "artifact_stale_warning": artifact_stale_warning,
-        "artifact_stale_reason": artifact_stale_reason,
+        "media_total_count": resolved.batch.total_count,
+        "media_truncated": resolved.batch.truncated,
+        "artifact_source": resolved.artifact_source,
+        "artifact_stale_warning": resolved.artifact_stale_warning,
+        "artifact_stale_reason": resolved.artifact_stale_reason,
+        "widgets": resolved.widgets,
         "pending_approval": pending_approval.as_ref().map(approval_to_mcp_json),
         "error": Value::Null,
         "error_kind": error_kind,
@@ -2648,6 +2922,7 @@ async fn exec_get_session_turn(
       "status": "not_found",
       "content": "",
       "media": [],
+      "widgets": [],
       "pending_approval": Value::Null,
       "error": Value::Null,
       "error_kind": if history_truncated { "history_truncated" } else { "turn_not_found" },
@@ -2669,6 +2944,7 @@ async fn exec_get_session_turn(
       "status": "session_not_found",
       "content": "",
       "media": [],
+      "widgets": [],
       "pending_approval": Value::Null,
       "error": reason,
       "error_kind": "session_not_found",
@@ -2686,6 +2962,7 @@ async fn exec_get_session_turn(
       "status": "needs_auth",
       "content": "",
       "media": [],
+      "widgets": [],
       "pending_approval": Value::Null,
       "error": msg,
       "error_kind": "auth_expired",
@@ -2706,6 +2983,7 @@ async fn exec_get_session_turn(
         "status": "error",
         "content": "",
         "media": [],
+        "widgets": [],
         "pending_approval": Value::Null,
         "error": msg,
         "error_kind": error_kind,
@@ -3078,6 +3356,19 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
     }
     return Ok(cur);
   }
+  let should_skip_remote_dedup_media_download: Option<
+    Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+  > = if caller_supplied_request_node_id {
+    let mgr_check = Arc::clone(mgr);
+    let acct_check = target_uuid.clone();
+    Some(Arc::new(move |sid: &str, nid: &str| {
+      mgr_check
+        .lookup_mcp_turn_artifact_snapshot(&acct_check, sid, nid)
+        .is_some_and(|snap| mgr_check.is_turn_snapshot_media_usable(&snap, allow_thumbnail_fallback))
+    }))
+  } else {
+    None
+  };
   let params = crate::protocol_muse::MuseStudioSendParams {
     account_uuid: target_uuid,
     proxy_url: ctx.proxy_url,
@@ -3093,6 +3384,7 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
     auto_approve_policy,
     expected_media_kind: None,
     inject_file_manifest,
+    should_skip_remote_dedup_media_download,
     activity_sink: Some(activity_sink),
   };
   spawn_isolated_muse_session_task(
@@ -5020,4 +5312,365 @@ mod tests {
     }
     assert!(evict_tasks.lock().await.contains_key("mcp_needs_verify_old"));
   }
+
+  #[tokio::test]
+  async fn recovered_turn_artifacts_prevent_cross_session_overwrite_and_preserve_widgets() {
+    let tmp = std::env::temp_dir().join(format!(
+      "maam-recovered-artifacts-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create tmp app_data_dir");
+    let mgr = SessionManager::new(tmp.clone());
+
+    let mk_live_json = |body: &str| {
+      vec![crate::protocol_muse::MuseStudioMediaItem {
+        kind: "document".to_string(),
+        name: Some("shared.json".to_string()),
+        mime_type: Some("application/json".to_string()),
+        remote_path: Some("workspace/shared.json".to_string()),
+        remote_url: None,
+        bytes: Some(body.as_bytes().to_vec()),
+        source_variant: Some("original".to_string()),
+        discovery_source: Some("workspace_diff".to_string()),
+        download_error: None,
+      }]
+    };
+
+    // 1. Session 1 Turn 1 completes in real time, saving ver=1 + widget w1 into immutable turn snapshot.
+    let batch_s1 = mgr
+      .cache_studio_media_items_for_mcp(mk_live_json("{\"ver\":1,\"from\":\"s1\"}"))
+      .await;
+    let sha_v1 = batch_s1.items[0].sha256.clone().expect("sha v1");
+    let w1 = json!({ "widget_id": "w-s1", "kind": "options", "data": { "options": ["Go"] } });
+    mgr.record_mcp_turn_artifact_snapshot("acct-1", "sess-1", "node-1", &batch_s1, &[w1.clone()]);
+
+    // 2. Session 2 Turn 2 overwrites workspace/shared.json with ver=2 and records its own snapshot.
+    let batch_s2 = mgr
+      .cache_studio_media_items_for_mcp(mk_live_json("{\"ver\":2,\"from\":\"s2\"}"))
+      .await;
+    let sha_v2 = batch_s2.items[0].sha256.clone().expect("sha v2");
+    assert_ne!(sha_v1, sha_v2);
+    mgr.record_mcp_turn_artifact_snapshot("acct-1", "sess-2", "node-2", &batch_s2, &[]);
+
+    // 3. Idempotent replay / history recovery of Session 1 Turn 1 (EVEN THOUGH is_latest_turn=true in sess-1!):
+    //    MUST serve intact ver=1 + w1 from turn_snapshot and NEVER overwrite the ver=1 snapshot with ver=2!
+    let snap_s1 = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-1", "node-1")
+      .expect("snap s1");
+    let replay_hit = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-1",
+      "node-1",
+      true,
+      Some(1_000),
+      false,
+      Some(&snap_s1),
+      mk_live_json("{\"ver\":2,\"from\":\"s2\"}"),
+      Vec::new(),
+    )
+    .await;
+    assert_eq!(replay_hit.artifact_source, Some("turn_snapshot"));
+    assert!(!replay_hit.artifact_stale_warning);
+    assert_eq!(replay_hit.batch.items[0].sha256.as_deref(), Some(sha_v1.as_str()));
+    assert_eq!(replay_hit.widgets.len(), 1);
+    assert_eq!(replay_hit.widgets[0]["widget_id"], "w-s1");
+    let snap_after_replay = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-1", "node-1")
+      .expect("snap s1 preserved");
+    assert_eq!(snap_after_replay.items[0].sha256.as_deref(), Some(sha_v1.as_str()));
+
+    // 4. Simulate LRU cache eviction of Turn 1's cached file + recovery when live VM has ver=2:
+    //    MUST flag sha256_mismatch_with_turn_snapshot and MUST NOT overwrite snap_s1 with ver=2!
+    let cached_name = snap_s1.items[0].local_cache_name.as_deref().expect("cache name");
+    let cached_file = mgr.resolve_mcp_media_cache_path(cached_name).expect("cache path");
+    std::fs::remove_file(&cached_file).expect("evict cached file");
+    let evicted_res = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-1",
+      "node-1",
+      true,
+      Some(1_000),
+      false,
+      Some(&snap_s1),
+      mk_live_json("{\"ver\":2,\"from\":\"s2\"}"),
+      vec![json!({ "widget_id": "w-hist", "kind": "card", "data": { "k": 1 } })],
+    )
+    .await;
+    assert_eq!(evicted_res.artifact_source, Some("live_vm"));
+    assert!(evicted_res.artifact_stale_warning);
+    assert_eq!(
+      evicted_res.artifact_stale_reason,
+      Some("sha256_mismatch_with_turn_snapshot")
+    );
+    assert_eq!(evicted_res.widgets.len(), 2, "must merge persisted w-s1 with history w-hist");
+    let snap_still_v1 = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-1", "node-1")
+      .expect("snap s1 still intact");
+    assert_eq!(snap_still_v1.items[0].sha256.as_deref(), Some(sha_v1.as_str()));
+
+    // 5. Crash before local capture (prior_snapshot=None) on Session 3 Turn 1 (is_latest_turn=true!),
+    //    while Session 2 already overwrote workspace/shared.json with ver=2:
+    //    MUST detect cross_session_workspace_overwritten and MUST NOT forge a turn_snapshot for sess-3!
+    let crash_res = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-3",
+      "node-3",
+      true,
+      Some(1_000),
+      false,
+      None,
+      mk_live_json("{\"ver\":2,\"from\":\"s2\"}"),
+      Vec::new(),
+    )
+    .await;
+    assert_eq!(crash_res.artifact_source, Some("live_vm"));
+    assert!(crash_res.artifact_stale_warning);
+    assert_eq!(
+      crash_res.artifact_stale_reason,
+      Some("cross_session_workspace_overwritten")
+    );
+    assert!(
+      mgr
+        .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-3", "node-3")
+        .is_none(),
+      "retroactive live_vm recovery must NEVER forge a workspace/ turn_snapshot"
+    );
+
+    // 6. workspace_diff-only artifact evicted from media_cache + live_media empty from history:
+    //    MUST fall back to turn_snapshot metadata with artifact_stale_reason="turn_snapshot_cache_evicted"
+    //    instead of silently returning media: [] with stale=false.
+    let ws_diff_evicted = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-1",
+      "node-1",
+      true,
+      Some(1_000),
+      false,
+      Some(&snap_s1),
+      Vec::new(),
+      Vec::new(),
+    )
+    .await;
+    assert_eq!(ws_diff_evicted.artifact_source, Some("turn_snapshot"));
+    assert!(ws_diff_evicted.artifact_stale_warning);
+    assert_eq!(
+      ws_diff_evicted.artifact_stale_reason,
+      Some("turn_snapshot_cache_evicted")
+    );
+    assert_eq!(ws_diff_evicted.batch.items.len(), 1);
+    assert_eq!(ws_diff_evicted.batch.items[0].sha256.as_deref(), Some(sha_v1.as_str()));
+    assert!(ws_diff_evicted.batch.items[0].attachment.local_path.is_none());
+
+    // 7. Bare daemon filename (`shared.json`) without workspace/ prefix still catches cross-session conflict.
+    let bare_conflict = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-3",
+      "node-3b",
+      true,
+      Some(1_000),
+      false,
+      None,
+      vec![crate::protocol_muse::MuseStudioMediaItem {
+        kind: "document".to_string(),
+        name: Some("shared.json".to_string()),
+        mime_type: Some("application/json".to_string()),
+        remote_path: Some("shared.json".to_string()),
+        remote_url: None,
+        bytes: Some(b"{\"ver\":2,\"from\":\"s2\"}".to_vec()),
+        source_variant: Some("original".to_string()),
+        discovery_source: None,
+        download_error: None,
+      }],
+      Vec::new(),
+    )
+    .await;
+    assert!(bare_conflict.artifact_stale_warning);
+    assert_eq!(
+      bare_conflict.artifact_stale_reason,
+      Some("cross_session_workspace_overwritten")
+    );
+
+    // 8. Cache refresh with matching SHA-256 preserves original snap.captured_at_ms (no LRU/temporal corruption),
+    //    and duplicate remote_path items cannot spoof a missing sibling's hash match.
+    let orig_ts = snap_s1.captured_at_ms;
+    let refreshed = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-1",
+      "node-1",
+      true,
+      Some(1_000),
+      false,
+      Some(&snap_s1),
+      mk_live_json("{\"ver\":1,\"from\":\"s1\"}"),
+      Vec::new(),
+    )
+    .await;
+    assert!(!refreshed.artifact_stale_warning);
+    let snap_refreshed = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-1", "node-1")
+      .expect("snap refreshed");
+    assert_eq!(
+      snap_refreshed.captured_at_ms, orig_ts,
+      "cache refresh MUST preserve original snapshot captured_at_ms"
+    );
+
+    // 9. Prior snapshot with unhashed failed item + !is_latest_turn MUST flag live_workspace_non_latest_turn.
+    let mut failed_snap = snap_s1.clone();
+    failed_snap.session_id = "sess-4".to_string();
+    failed_snap.request_node_id = "node-4".to_string();
+    failed_snap.items[0].sha256 = None;
+    failed_snap.items[0].local_cache_name = None;
+    failed_snap.items[0].download_error = Some("timeout".to_string());
+    failed_snap.items[0].remote_path = Some("workspace/unhashed.json".to_string());
+    let unhashed_non_latest = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-4",
+      "node-4",
+      false,
+      Some(50_000),
+      false,
+      Some(&failed_snap),
+      vec![crate::protocol_muse::MuseStudioMediaItem {
+        kind: "document".to_string(),
+        name: Some("unhashed.json".to_string()),
+        mime_type: Some("application/json".to_string()),
+        remote_path: Some("workspace/unhashed.json".to_string()),
+        remote_url: None,
+        bytes: Some(b"{\"ver\":99}".to_vec()),
+        source_variant: Some("original".to_string()),
+        discovery_source: None,
+        download_error: None,
+      }],
+      Vec::new(),
+    )
+    .await;
+    assert!(unhashed_non_latest.artifact_stale_warning);
+    assert_eq!(
+      unhashed_non_latest.artifact_stale_reason,
+      Some("live_workspace_non_latest_turn")
+    );
+
+    // 10. Duplicate remote_path in live_media must NOT spoof a missing sibling's SHA-256 match,
+    //     and a surviving workspace_diff sibling from turn_snapshot is preserved alongside a re-downloaded file.
+    let batch_two = mgr
+      .cache_studio_media_items_for_mcp(vec![
+        crate::protocol_muse::MuseStudioMediaItem {
+          kind: "document".to_string(),
+          name: Some("a.json".to_string()),
+          mime_type: Some("application/json".to_string()),
+          remote_path: Some("workspace/a.json".to_string()),
+          remote_url: None,
+          bytes: Some(b"{\"file\":\"a\"}".to_vec()),
+          source_variant: Some("original".to_string()),
+          discovery_source: None,
+          download_error: None,
+        },
+        crate::protocol_muse::MuseStudioMediaItem {
+          kind: "document".to_string(),
+          name: Some("b_diff.csv".to_string()),
+          mime_type: Some("text/csv".to_string()),
+          remote_path: Some("workspace/b_diff.csv".to_string()),
+          remote_url: None,
+          bytes: Some(b"x,y\n1,2\n".to_vec()),
+          source_variant: Some("original".to_string()),
+          discovery_source: Some("workspace_diff".to_string()),
+          download_error: None,
+        },
+      ])
+      .await;
+    mgr.record_mcp_turn_artifact_snapshot("acct-1", "sess-5", "node-5", &batch_two, &[]);
+    let snap_two = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-5", "node-5")
+      .expect("snap two");
+    // Evict ONLY a.json from cache (b_diff.csv remains intact in cache) and pass duplicate a.json from live_vm.
+    let a_cache = mgr
+      .resolve_mcp_media_cache_path(snap_two.items[0].local_cache_name.as_deref().unwrap())
+      .unwrap();
+    std::fs::remove_file(&a_cache).expect("evict a.json");
+    let dup_a = crate::protocol_muse::MuseStudioMediaItem {
+      kind: "document".to_string(),
+      name: Some("a.json".to_string()),
+      mime_type: Some("application/json".to_string()),
+      remote_path: Some("workspace/a.json".to_string()),
+      remote_url: None,
+      bytes: Some(b"{\"file\":\"a\"}".to_vec()),
+      source_variant: Some("original".to_string()),
+      discovery_source: None,
+      download_error: None,
+    };
+    let partial_recovered = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-5",
+      "node-5",
+      true,
+      Some(5_000),
+      false,
+      Some(&snap_two),
+      vec![dup_a.clone(), dup_a],
+      Vec::new(),
+    )
+    .await;
+    assert!(!partial_recovered.artifact_stale_warning);
+    assert!(
+      partial_recovered
+        .batch
+        .items
+        .iter()
+        .any(|it| it.remote_path.as_deref() == Some("workspace/b_diff.csv") && it.attachment.local_path.is_some()),
+      "surviving workspace_diff sibling must be preserved alongside re-downloaded history item"
+    );
+    // Now evict BOTH a.json and b_diff.csv, and pass duplicate a.json only: MUST flag turn_snapshot_cache_evicted
+    // and MUST NOT overwrite snap_two!
+    let snap_two_after = mgr
+      .lookup_mcp_turn_artifact_snapshot("acct-1", "sess-5", "node-5")
+      .expect("snap two after");
+    for it in &snap_two_after.items {
+      if let Some(name) = it.local_cache_name.as_deref() {
+        if let Some(p) = mgr.resolve_mcp_media_cache_path(name) {
+          let _ = std::fs::remove_file(&p);
+        }
+      }
+    }
+    let dup_a2 = crate::protocol_muse::MuseStudioMediaItem {
+      kind: "document".to_string(),
+      name: Some("a.json".to_string()),
+      mime_type: Some("application/json".to_string()),
+      remote_path: Some("workspace/a.json".to_string()),
+      remote_url: None,
+      bytes: Some(b"{\"file\":\"a\"}".to_vec()),
+      source_variant: Some("original".to_string()),
+      discovery_source: None,
+      download_error: None,
+    };
+    let evicted_sibling_res = resolve_recovered_turn_artifacts(
+      &mgr,
+      "acct-1",
+      "sess-5",
+      "node-5",
+      true,
+      Some(5_000),
+      false,
+      Some(&snap_two_after),
+      vec![dup_a2.clone(), dup_a2],
+      Vec::new(),
+    )
+    .await;
+    assert!(evicted_sibling_res.artifact_stale_warning);
+    assert_eq!(
+      evicted_sibling_res.artifact_stale_reason,
+      Some("turn_snapshot_cache_evicted")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
 }

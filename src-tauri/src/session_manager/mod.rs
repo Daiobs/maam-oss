@@ -99,7 +99,10 @@ mod group_execution;
 mod media_cache;
 mod mcp_headless_bridge;
 #[cfg(desktop)]
-pub(crate) use mcp_headless_bridge::{CachedMcpMediaItem, MAX_MCP_CACHED_MEDIA_ITEMS_PER_TURN};
+pub(crate) use mcp_headless_bridge::{
+  canonical_workspace_remote_path, CachedMcpMediaBatch, CachedMcpMediaItem,
+  McpTurnArtifactSnapshot, MAX_MCP_CACHED_MEDIA_ITEMS_PER_TURN,
+};
 mod notes_desktop_tools;
 mod webview_lifecycle;
 

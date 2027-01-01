@@ -85,6 +85,8 @@ pub(crate) struct McpTurnArtifactSnapshot {
   pub total_count: usize,
   pub truncated: bool,
   pub items: Vec<McpTurnArtifactItem>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub widgets: Vec<serde_json::Value>,
 }
 
 #[cfg(desktop)]
@@ -192,6 +194,78 @@ pub(crate) fn compute_sha256_hex(bytes: &[u8]) -> String {
   out
 }
 
+#[cfg(any(desktop, test))]
+pub(crate) fn canonical_workspace_remote_path(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty()
+    || trimmed.starts_with('/')
+    || trimmed.starts_with('~')
+    || trimmed.contains('\\')
+    || trimmed.contains('\0')
+  {
+    return None;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") {
+    return None;
+  }
+  if trimmed
+    .split('/')
+    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+  {
+    return None;
+  }
+  if trimmed.starts_with("workspace/") && trimmed.len() > "workspace/".len() {
+    Some(trimmed.to_string())
+  } else if !trimmed.contains('/') && !trimmed.starts_with('.') && !trimmed.contains(':') {
+    Some(format!("workspace/{trimmed}"))
+  } else {
+    None
+  }
+}
+
+#[cfg(any(desktop, test))]
+const MAX_PERSISTED_WIDGETS_JSON_BYTES: usize = 24 * 1024;
+
+#[cfg(any(desktop, test))]
+fn bound_persisted_widgets(widgets: &[serde_json::Value]) -> Vec<serde_json::Value> {
+  let mut out = Vec::with_capacity(widgets.len().min(32));
+  let mut used_bytes = 2usize; // "[]"
+  for w in widgets.iter().take(32) {
+    let encoded_len = serde_json::to_vec(w).map(|b| b.len()).unwrap_or(usize::MAX);
+    if used_bytes.saturating_add(encoded_len).saturating_add(1) <= MAX_PERSISTED_WIDGETS_JSON_BYTES {
+      used_bytes = used_bytes.saturating_add(encoded_len).saturating_add(1);
+      out.push(w.clone());
+    } else if let Some(obj) = w.as_object() {
+      // Fall back to a compact identifier stub if an individual widget exceeds the disk cap.
+      let mut stub = serde_json::Map::new();
+      if let Some(wid) = obj.get("widget_id").and_then(serde_json::Value::as_str) {
+        stub.insert(
+          "widget_id".to_string(),
+          serde_json::Value::String(wid.chars().take(128).collect()),
+        );
+      }
+      if let Some(kind) = obj.get("kind").and_then(serde_json::Value::as_str) {
+        stub.insert(
+          "kind".to_string(),
+          serde_json::Value::String(kind.chars().take(64).collect()),
+        );
+      }
+      if !stub.is_empty() {
+        let stub_val = serde_json::Value::Object(stub);
+        let stub_len = serde_json::to_vec(&stub_val)
+          .map(|b| b.len())
+          .unwrap_or(usize::MAX);
+        if used_bytes.saturating_add(stub_len).saturating_add(1) <= MAX_PERSISTED_WIDGETS_JSON_BYTES {
+          used_bytes = used_bytes.saturating_add(stub_len).saturating_add(1);
+          out.push(stub_val);
+        }
+      }
+    }
+  }
+  out
+}
+
 #[cfg(desktop)]
 impl McpTurnArtifactStore {
   fn load_from_dir(app_data_dir: &Path) -> Self {
@@ -213,6 +287,7 @@ impl McpTurnArtifactStore {
           it.text_preview = None;
         }
       }
+      s.widgets = bound_persisted_widgets(&s.widgets);
       entries.insert(k.clone(), s);
     }
     Self { entries }
@@ -262,6 +337,59 @@ impl McpTurnArtifactStore {
         self.entries.remove(&k);
       }
     }
+  }
+
+  /// Checks whether another `(session_id, request_node_id)` on the same account owns a snapshot
+  /// for `remote_path` that conflicts with retroactively attributing live VM bytes to this turn.
+  fn has_conflicting_workspace_owner(
+    &self,
+    account_uuid: &str,
+    session_id: &str,
+    request_node_id: &str,
+    remote_path: &str,
+    live_sha256: Option<&str>,
+    turn_completed_at_ms: Option<u64>,
+  ) -> bool {
+    let acc = account_uuid.trim();
+    let sid = session_id.trim();
+    let req = request_node_id.trim();
+    let Some(rp) = canonical_workspace_remote_path(remote_path) else {
+      return false;
+    };
+    if acc.is_empty() {
+      return false;
+    }
+    self.entries.values().any(|snap| {
+      if snap.account_uuid != acc {
+        return false;
+      }
+      if snap.session_id == sid && snap.request_node_id == req {
+        return false;
+      }
+      snap.items.iter().any(|it| {
+        if it
+          .remote_path
+          .as_deref()
+          .and_then(canonical_workspace_remote_path)
+          .as_deref()
+          != Some(rp.as_str())
+        {
+          return false;
+        }
+        // 1. Cryptographic proof: another turn on this account captured these exact live bytes.
+        if let (Some(live), Some(other_sha)) = (live_sha256, it.sha256.as_deref()) {
+          if !live.is_empty() && other_sha == live {
+            return true;
+          }
+        }
+        // 2. Temporal conflict (or unknown turn timestamp): another turn wrote this path at or
+        //    after this turn completed (5s clock-skew margin), so live VM bytes cannot be trusted.
+        match turn_completed_at_ms {
+          Some(t_ms) => snap.captured_at_ms.saturating_add(5_000) >= t_ms,
+          None => true,
+        }
+      })
+    })
   }
 }
 
@@ -569,38 +697,67 @@ impl SessionManager {
     session_id: &str,
     request_node_id: &str,
     batch: &CachedMcpMediaBatch,
+    widgets: &[serde_json::Value],
   ) {
     self.record_mcp_turn_artifact_snapshot_with_policy(
       account_uuid,
       session_id,
       request_node_id,
       batch,
+      widgets,
       true,
+      None,
     );
   }
 
   #[cfg(desktop)]
+  pub(crate) fn refresh_mcp_turn_artifact_snapshot_preserving_timestamp(
+    &self,
+    account_uuid: &str,
+    session_id: &str,
+    request_node_id: &str,
+    batch: &CachedMcpMediaBatch,
+    widgets: &[serde_json::Value],
+    original_captured_at_ms: u64,
+  ) {
+    self.record_mcp_turn_artifact_snapshot_with_policy(
+      account_uuid,
+      session_id,
+      request_node_id,
+      batch,
+      widgets,
+      true,
+      Some(original_captured_at_ms),
+    );
+  }
+
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
   pub(crate) fn record_mcp_turn_artifact_snapshot_with_policy(
     &self,
     account_uuid: &str,
     session_id: &str,
     request_node_id: &str,
     batch: &CachedMcpMediaBatch,
+    widgets: &[serde_json::Value],
     allow_overwrite_existing: bool,
+    captured_at_ms_override: Option<u64>,
   ) {
     let acc = account_uuid.trim();
     let sid = session_id.trim();
     let req = request_node_id.trim();
-    if acc.is_empty() || sid.is_empty() || req.is_empty() || batch.items.is_empty() {
+    if acc.is_empty() || sid.is_empty() || req.is_empty() || (batch.items.is_empty() && widgets.is_empty()) {
       return;
     }
     let key = turn_artifact_store_key(acc, sid, req);
-    let captured_at_ms = batch
-      .items
-      .iter()
-      .filter_map(|i| i.captured_at_ms)
-      .max()
-      .unwrap_or_else(now_ms);
+    let captured_at_ms = captured_at_ms_override.unwrap_or_else(|| {
+      batch
+        .items
+        .iter()
+        .filter_map(|i| i.captured_at_ms)
+        .max()
+        .unwrap_or_else(now_ms)
+    });
     let snapshot = McpTurnArtifactSnapshot {
       account_uuid: acc.to_string(),
       session_id: sid.to_string(),
@@ -631,6 +788,7 @@ impl SessionManager {
           download_error: item.download_error.clone(),
         })
         .collect(),
+      widgets: bound_persisted_widgets(widgets),
     };
     let updated = {
       let mut guard = self
@@ -650,6 +808,95 @@ impl SessionManager {
       self
         .mcp_turn_artifacts
         .schedule_coalesced_flush(self.app_data_dir.clone());
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn has_conflicting_workspace_snapshot_owner(
+    &self,
+    account_uuid: &str,
+    session_id: &str,
+    request_node_id: &str,
+    remote_path: &str,
+    live_sha256: Option<&str>,
+    turn_completed_at_ms: Option<u64>,
+  ) -> bool {
+    let mut guard = self
+      .mcp_turn_artifacts
+      .store
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let store =
+      guard.get_or_insert_with(|| McpTurnArtifactStore::load_from_dir(&self.app_data_dir));
+    store.has_conflicting_workspace_owner(
+      account_uuid,
+      session_id,
+      request_node_id,
+      remote_path,
+      live_sha256,
+      turn_completed_at_ms,
+    )
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn is_turn_snapshot_media_usable(
+    &self,
+    snap: &McpTurnArtifactSnapshot,
+    allow_thumbnail_fallback: bool,
+  ) -> bool {
+    !snap.items.is_empty()
+      && snap.items.iter().all(|it| {
+        if it.download_error.is_some() {
+          return false;
+        }
+        if !allow_thumbnail_fallback && it.source_variant.as_deref() == Some("thumbnail") {
+          return false;
+        }
+        match it.local_cache_name.as_deref() {
+          Some(name) => self.resolve_existing_mcp_media_cache_file(name).is_some(),
+          None => it.remote_url.as_deref().is_some_and(|u| u.starts_with("http")),
+        }
+      })
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn snapshot_to_cached_media_batch(
+    &self,
+    snap: &McpTurnArtifactSnapshot,
+  ) -> CachedMcpMediaBatch {
+    let items = snap
+      .items
+      .iter()
+      .map(|it| {
+        let valid_local = it
+          .local_cache_name
+          .as_deref()
+          .filter(|name| self.resolve_existing_mcp_media_cache_file(name).is_some())
+          .map(ToString::to_string);
+        CachedMcpMediaItem {
+          attachment: GroupMediaAttachment {
+            kind: it.kind.clone(),
+            url: it.remote_url.clone().unwrap_or_default(),
+            mime_type: it.mime_type.clone(),
+            name: it.name.clone(),
+            local_path: valid_local,
+            text_preview: it.text_preview.clone(),
+            size_bytes: it.size_bytes,
+            sync_blob_sha256: None,
+          },
+          remote_path: it.remote_path.clone(),
+          sha256: it.sha256.clone(),
+          captured_at_ms: it.captured_at_ms,
+          source_variant: it.source_variant.clone(),
+          discovery_source: it.discovery_source.clone(),
+          download_error: it.download_error.clone(),
+        }
+      })
+      .collect();
+    CachedMcpMediaBatch {
+      items,
+      total_count: snap.total_count,
+      truncated: snap.truncated,
     }
   }
 
@@ -889,6 +1136,11 @@ mod tests {
         text_preview: Some("{\"ver\":1}".to_string()),
         download_error: None,
       }],
+      widgets: vec![serde_json::json!({
+        "widget_id": "w-turn1",
+        "kind": "options",
+        "data": { "options": ["A", "B"] }
+      })],
     });
     store.upsert(super::McpTurnArtifactSnapshot {
       account_uuid: "acc-1".to_string(),
@@ -912,6 +1164,7 @@ mod tests {
         text_preview: Some("{\"ver\":2}".to_string()),
         download_error: None,
       }],
+      widgets: Vec::new(),
     });
     store.save_to_dir(&tmp).expect("save turn artifact store");
     let reloaded = super::McpTurnArtifactStore::load_from_dir(&tmp);
@@ -919,11 +1172,78 @@ mod tests {
     let k2 = super::turn_artifact_store_key("acc-1", "sess-2", "node-2");
     assert_eq!(reloaded.entries[&k1].items[0].sha256.as_deref(), Some(sha_v1.as_str()));
     assert_eq!(reloaded.entries[&k1].items[0].text_preview.as_deref(), Some("{\"ver\":1}"));
+    assert_eq!(reloaded.entries[&k1].widgets.len(), 1);
+    assert_eq!(reloaded.entries[&k1].widgets[0]["widget_id"], "w-turn1");
     assert_eq!(reloaded.entries[&k2].items[0].sha256.as_deref(), Some(sha_v2.as_str()));
 
-    // Compact disk clone strips bulky text_preview when local_cache_name exists, and path guard blocks traversal.
+    // Cross-session workspace conflict detection:
+    // - sess-1 recovering live sha_v2 (owned by sess-2) MUST flag conflict.
+    assert!(reloaded.has_conflicting_workspace_owner(
+      "acc-1",
+      "sess-1",
+      "node-1",
+      "workspace/shared.json",
+      Some(sha_v2.as_str()),
+      Some(1_000),
+    ));
+    // - sess-1 recovering unknown sha3 when sess-2 wrote at t=2000 >= t=1000 MUST flag conflict.
+    assert!(reloaded.has_conflicting_workspace_owner(
+      "acc-1",
+      "sess-1",
+      "node-1",
+      "workspace/shared.json",
+      Some("deadbeef"),
+      Some(1_000),
+    ));
+    // - A newer turn sess-3 at t=20_000 with brand new sha_v3 must NOT false-positive on older sess-1/sess-2.
+    assert!(!reloaded.has_conflicting_workspace_owner(
+      "acc-1",
+      "sess-3",
+      "node-3",
+      "workspace/shared.json",
+      Some("fresh_sha_v3"),
+      Some(20_000),
+    ));
+
+    // Bare daemon filenames (without workspace/ prefix) canonicalize and still detect cross-session conflict.
+    assert_eq!(
+      super::canonical_workspace_remote_path("shared.json").as_deref(),
+      Some("workspace/shared.json")
+    );
+    assert_eq!(
+      super::canonical_workspace_remote_path("workspace/sub/a.png").as_deref(),
+      Some("workspace/sub/a.png")
+    );
+    assert!(super::canonical_workspace_remote_path("https://example.com/a.png").is_none());
+    assert!(super::canonical_workspace_remote_path("../secret.txt").is_none());
+    assert!(reloaded.has_conflicting_workspace_owner(
+      "acc-1",
+      "sess-1",
+      "node-1",
+      "shared.json",
+      Some(sha_v2.as_str()),
+      Some(1_000),
+    ));
+
+    // Persisted widgets per turn are strictly capped at 24 KiB serialized JSON.
+    let huge_widgets: Vec<serde_json::Value> = (0..10)
+      .map(|i| {
+        serde_json::json!({
+          "widget_id": format!("w-big-{i}"),
+          "kind": "chart",
+          "data": { "blob": "x".repeat(5_000) }
+        })
+      })
+      .collect();
+    let bounded = super::bound_persisted_widgets(&huge_widgets);
+    let bounded_bytes = serde_json::to_vec(&bounded).expect("serialize bounded").len();
+    assert!(bounded_bytes <= super::MAX_PERSISTED_WIDGETS_JSON_BYTES);
+    assert!(!bounded.is_empty());
+
+    // Compact disk clone preserves widgets while stripping bulky text_preview when local_cache_name exists.
     let compact = store.compact_disk_clone();
     assert!(compact.entries[&k1].items[0].text_preview.is_none());
+    assert_eq!(compact.entries[&k1].widgets.len(), 1);
     assert!(super::is_safe_single_cache_filename("abc123.json"));
     assert!(!super::is_safe_single_cache_filename("../secret.json"));
     assert!(!super::is_safe_single_cache_filename("/etc/passwd"));

@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.7)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.8)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.7"
+            tag="v${cfg_version}-oss.8"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -122,7 +122,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.7"
+            tag="v${cfg_version}-oss.8"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -264,7 +264,14 @@ jobs:
           基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），本版围绕 **原生多模态能力无损透传、云端 VM 工作区原件可靠发现与防覆写快照、动态 MCP 能力发现、审批/取消/防重交闭环以及百账号规模并发传输** 进行架构级升级。
 
           ### 本版核心修复与增强（__TAG__）
-          1. **云端 VM 工作区原件发现、读取与不可变轮次快照**：
+          1. **跨会话共享工作区防覆写快照与三通道一致恢复（`oss.8` 增量修复）**：
+             - 根治同账号跨会话共享 `workspace/` 下，原会话仍是单会话 `is_latest_turn` 时因进程重启/远端 `request_node_id` 幂等重放或历史恢复误绑定新文件甚至覆盖已有正确快照的问题；
+             - 统一远端幂等重放与 `diehao_get_session_turn` 走同一不可变快照解析器（优先命中本地完整 `turn_snapshot` 跳过冗余下载；缓存淘汰时仅在所有工作区文件 SHA-256 精确匹配时刷新；无先验快照的回溯恢复绝不伪造 `workspace/` 不可变快照，并通过跨账号快照索引精准识别 `cross_session_workspace_overwritten` 漂移）；
+             - `diehao_get_task` / `diehao_get_tasks` 同步透出 `artifact_source` / `artifact_stale_warning` / `artifact_stale_reason`。
+          2. **原生 `widgets[]` 全通道无损对齐与轮次隔离（`oss.8` 增量修复）**：
+             - `McpTurnArtifactSnapshot` 持久化 `widgets[]`（向下兼容旧版索引）；远端幂等重放、`diehao_get_session_turn`、`merge_studio_history_into_stream_state` 与审批恢复最终对账全部对齐提取并合并本轮原生 `widgets[]`；
+             - 修复 `finalize_muse_reply_media` / `try_recover_muse_reply_from_history` 跨轮次串入旧 widget、同 `widget_id` 稀疏更新帧覆盖富 `data` 载荷及匿名 widget 重复问题。
+          3. **云端 VM 工作区原件发现、读取与不可变轮次快照（`oss.7` 基线）**：
              - 新增 `diehao_list_workspace_files`（递归深度 1–4、安全过滤 `.git`/`node_modules`/`__pycache__` 与 `workspace/` 沙箱围栏）及 `diehao_read_workspace_file` 统一 `timeout_secs`（5–300s）与清晰 `workspace_file_not_found`（404）错误归类；
              - 独占回合前后自动执行轻量 `workspace/` 快照差分（并发多会话或基线截断时 Fail-Closed 跳过，杜绝跨会话串文件），自动捕获静默写入工作区的多模态与文本/数据原件（`discovery_source="workspace_diff"`）；
              - 新增持久化有界不可变轮次产物索引（`mcp_turn_artifacts.json` + SHA-256 + `captured_at_ms`），彻底消除跨会话同名文件覆写污染，并在缓存淘汰时通过 SHA-256 校验与 `artifact_stale_warning` 显式告警；

@@ -7075,7 +7075,67 @@ fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplaceme
   None
 }
 
-fn upsert_raw_widget_entry(raw_widgets: &mut Vec<Value>, candidate: &Value) {
+fn is_empty_widget_placeholder(v: &Value) -> bool {
+  match v {
+    Value::Null => true,
+    Value::String(s) => s.trim().is_empty(),
+    Value::Array(a) => a.is_empty(),
+    Value::Object(m) => m.is_empty(),
+    _ => false,
+  }
+}
+
+fn merge_widget_object_non_destructive(
+  dst: &mut serde_json::Map<String, Value>,
+  src: &serde_json::Map<String, Value>,
+  overwrite_existing: bool,
+) {
+  for (k, v) in src {
+    if v.is_null() {
+      continue;
+    }
+    match dst.get_mut(k) {
+      None => {
+        dst.insert(k.clone(), v.clone());
+      }
+      Some(existing_v) => {
+        if k == "data" {
+          if let (Some(ex_data), Some(new_data)) = (existing_v.as_object_mut(), v.as_object()) {
+            for (dk, dv) in new_data {
+              if dv.is_null() {
+                continue;
+              }
+              match ex_data.get_mut(dk) {
+                None => {
+                  ex_data.insert(dk.clone(), dv.clone());
+                }
+                Some(old_dv) => {
+                  if overwrite_existing {
+                    if !(is_empty_widget_placeholder(dv) && !is_empty_widget_placeholder(old_dv)) {
+                      *old_dv = dv.clone();
+                    }
+                  } else if is_empty_widget_placeholder(old_dv) && !is_empty_widget_placeholder(dv) {
+                    *old_dv = dv.clone();
+                  }
+                }
+              }
+            }
+            continue;
+          }
+        }
+        if overwrite_existing {
+          if !(is_empty_widget_placeholder(v) && !is_empty_widget_placeholder(existing_v)) {
+            *existing_v = v.clone();
+          }
+        } else if is_empty_widget_placeholder(existing_v) && !is_empty_widget_placeholder(v) {
+          *existing_v = v.clone();
+        }
+      }
+    }
+  }
+}
+
+fn build_sanitized_raw_widget(candidate: &Value) -> Option<Value> {
   let payload = candidate.get("payload").filter(|v| v.is_object()).unwrap_or(candidate);
   let widget_id = [
     payload.get("widget_id"),
@@ -7101,47 +7161,301 @@ fn upsert_raw_widget_entry(raw_widgets: &mut Vec<Value>, candidate: &Value) {
     .map(str::trim)
     .filter(|s| !s.is_empty());
   if widget_id.is_none() && kind.is_none() {
-    return;
+    return None;
   }
-  let mut obj = serde_json::Map::new();
+  let mut budget = 16_384usize;
+  let mut clean_map = serde_json::Map::new();
   if let Some(wid) = widget_id {
-    obj.insert("widget_id".to_string(), Value::String(wid.to_string()));
-  }
-  if let Some(k) = kind {
-    obj.insert("kind".to_string(), Value::String(k.to_string()));
-  }
-  if !data_val.is_null() {
-    obj.insert("data".to_string(), sanitize_raw_approval_value(&data_val, 0));
-  }
-  let built = Value::Object(obj);
-  if let Some(wid) = widget_id {
-    if let Some(existing) = raw_widgets
-      .iter_mut()
-      .find(|w| w.get("widget_id").and_then(|v| v.as_str()) == Some(wid))
-    {
-      *existing = built;
-      return;
+    let clean_wid = sanitize_muse_error_text(wid, 256);
+    if !clean_wid.is_empty() {
+      budget = budget.saturating_sub(clean_wid.len().saturating_add(16));
+      clean_map.insert("widget_id".to_string(), Value::String(clean_wid));
     }
   }
-  if raw_widgets.len() < 32 {
+  if let Some(k) = kind {
+    let clean_kind = sanitize_muse_error_text(k, 128);
+    if !clean_kind.is_empty() {
+      budget = budget.saturating_sub(clean_kind.len().saturating_add(12));
+      clean_map.insert("kind".to_string(), Value::String(clean_kind));
+    }
+  }
+  if !clean_map.contains_key("widget_id") && !clean_map.contains_key("kind") {
+    return None;
+  }
+  // Preserve outer host_message_id / message_id even when payload is a nested object.
+  for link_key in ["host_message_id", "message_id"] {
+    if let Some(mid) = payload
+      .get(link_key)
+      .or_else(|| candidate.get(link_key))
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      let clean_mid = sanitize_muse_error_text(mid, 256);
+      if !clean_mid.is_empty() {
+        budget = budget.saturating_sub(clean_mid.len().saturating_add(link_key.len()).saturating_add(6));
+        clean_map.insert(link_key.to_string(), Value::String(clean_mid));
+      }
+    }
+  }
+  // Preserve extra non-envelope widget payload fields and `data` under ONE shared 16 KiB budget,
+  // AFTER core identifiers (`widget_id`, `kind`, `host_message_id`, `message_id`) are secured so
+  // BTreeMap alphabetical ordering (`data` / `f0` before `widget_id`) can never evict identifiers.
+  let mut extra_obj = serde_json::Map::new();
+  if let Some(pmap) = payload.as_object() {
+    for (k, v) in pmap {
+      if extra_obj.len() >= 60 {
+        break;
+      }
+      if v.is_null()
+        || clean_map.contains_key(k)
+        || matches!(
+          k.as_str(),
+          "widget_id"
+            | "presentation_id"
+            | "id"
+            | "kind"
+            | "data"
+            | "event"
+            | "type"
+            | "seq"
+            | "timestamp"
+            | "created_at"
+            | "updated_at"
+            | "session_id"
+            | "node_id"
+            | "conversation_id"
+            | "thread_id"
+            | "execution_id"
+            | "origin"
+            | "payload"
+        )
+      {
+        continue;
+      }
+      extra_obj.insert(k.clone(), v.clone());
+    }
+  }
+  if !extra_obj.is_empty() && budget > 0 {
+    let sanitized_extra =
+      sanitize_raw_approval_value_budgeted(&Value::Object(extra_obj), 0, &mut budget);
+    if let Some(m) = sanitized_extra.as_object() {
+      for (k, v) in m {
+        if !v.is_null() && !clean_map.contains_key(k) {
+          clean_map.insert(k.clone(), v.clone());
+        }
+      }
+    }
+  }
+  if !data_val.is_null() && budget > 0 {
+    let sanitized_data = sanitize_raw_approval_value_budgeted(&data_val, 0, &mut budget);
+    if !sanitized_data.is_null() {
+      clean_map.insert("data".to_string(), sanitized_data);
+    }
+  }
+  Some(Value::Object(clean_map))
+}
+
+fn upsert_raw_widget_entry_with_mode(
+  raw_widgets: &mut Vec<Value>,
+  candidate: &Value,
+  overwrite_existing: bool,
+  max_entries: Option<usize>,
+) {
+  let Some(built) = build_sanitized_raw_widget(candidate) else {
+    return;
+  };
+  let wid = built.get("widget_id").and_then(Value::as_str);
+  if let Some(wid) = wid {
+    if let Some(existing) = raw_widgets
+      .iter_mut()
+      .find(|w| w.get("widget_id").and_then(Value::as_str) == Some(wid))
+    {
+      if let (Some(ex_map), Some(new_map)) = (existing.as_object_mut(), built.as_object()) {
+        merge_widget_object_non_destructive(ex_map, new_map, overwrite_existing);
+        if serde_json::to_vec(existing).map(|b| b.len()).unwrap_or(usize::MAX) > 16_384 {
+          if let Some(re_built) = build_sanitized_raw_widget(existing) {
+            *existing = re_built;
+          }
+        }
+      } else if overwrite_existing {
+        *existing = built;
+      }
+      return;
+    }
+  } else if raw_widgets.iter().any(|w| w == &built) {
+    return;
+  }
+  if max_entries.is_none_or(|cap| raw_widgets.len() < cap) {
     raw_widgets.push(built);
   }
 }
 
+fn upsert_raw_widget_entry(raw_widgets: &mut Vec<Value>, candidate: &Value) {
+  upsert_raw_widget_entry_with_mode(raw_widgets, candidate, true, Some(32));
+}
+
+pub(crate) fn merge_raw_widgets(primary: &[Value], secondary: &[Value]) -> Vec<Value> {
+  let mut out = Vec::with_capacity(primary.len().saturating_add(secondary.len()).min(32));
+  // Insert primary FIRST so primary's widgets and ordering ALWAYS take priority within the 32 cap.
+  for w in primary {
+    upsert_raw_widget_entry_with_mode(&mut out, w, true, Some(32));
+  }
+  // Backfill missing fields (including missing keys inside `data`) and remaining slots from secondary.
+  for w in secondary {
+    upsert_raw_widget_entry_with_mode(&mut out, w, false, Some(32));
+  }
+  out
+}
+
+fn extract_muse_widget_ids_from_text(text: &str) -> HashSet<String> {
+  let mut ids = HashSet::new();
+  let mut rest = text;
+  while let Some(start) = rest.find("[[hatch_widget:") {
+    let after = &rest[start + "[[hatch_widget:".len()..];
+    if let Some(end) = after.find("]]") {
+      let wid = after[..end].trim();
+      if !wid.is_empty() {
+        ids.insert(wid.to_string());
+      }
+      rest = &after[end + 2..];
+    } else {
+      break;
+    }
+  }
+  ids
+}
+
+fn collect_widget_refs_from_value_texts(val: &Value, referenced_wids: &mut HashSet<String>) {
+  let payload = val.get("payload").unwrap_or(val);
+  for key in ["display_text", "content", "text"] {
+    if let Some(t) = payload
+      .get(key)
+      .or_else(|| val.get(key))
+      .and_then(extract_muse_value_text)
+    {
+      referenced_wids.extend(extract_muse_widget_ids_from_text(&t));
+    }
+  }
+}
+
+/// Strictly scopes raw widget extraction to a single turn's entries (preventing cross-turn
+/// widget leakage from session-wide `/chat/history` top-level `widgets`/`presentations`).
+pub(super) fn collect_turn_scoped_raw_widgets(
+  hist_val: &Value,
+  turn_entries: &[&Value],
+  turn_text: &str,
+  raw_widgets: &mut Vec<Value>,
+) {
+  let mut turn_msg_ids: HashSet<String> = HashSet::new();
+  let mut referenced_wids = extract_muse_widget_ids_from_text(turn_text);
+  for entry in turn_entries {
+    let payload = entry.get("payload").unwrap_or(entry);
+    if is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    collect_muse_raw_widgets_from_value(entry, raw_widgets);
+    let is_assistant = history_entry_role(entry) == "assistant";
+    for key in ["message_id", "host_message_id"] {
+      if let Some(mid) = payload
+        .get(key)
+        .or_else(|| entry.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        turn_msg_ids.insert(mid.to_string());
+      }
+    }
+    if is_assistant {
+      if let Some(mid) = payload
+        .get("id")
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        turn_msg_ids.insert(mid.to_string());
+      }
+    }
+    collect_widget_refs_from_value_texts(entry, &mut referenced_wids);
+    if let Some(transcript) =
+      parse_muse_transcript(payload.get("transcript").or_else(|| entry.get("transcript")))
+    {
+      collect_muse_raw_widgets_from_value(&transcript, raw_widgets);
+      collect_widget_refs_from_value_texts(&transcript, &mut referenced_wids);
+      for arr_key in ["messages", "items", "events"] {
+        if let Some(arr) = transcript.get(arr_key).and_then(Value::as_array) {
+          for item in arr {
+            let item_payload = item.get("payload").unwrap_or(item);
+            if is_muse_subagent_event(item, item_payload) {
+              continue;
+            }
+            collect_muse_raw_widgets_from_value(item, raw_widgets);
+            collect_widget_refs_from_value_texts(item, &mut referenced_wids);
+          }
+        }
+      }
+    }
+  }
+  // Only include top-level hist_val widgets/presentations explicitly linked to THIS turn
+  // via `[[hatch_widget:<id>]]` reference or `host_message_id`/`message_id` membership.
+  if referenced_wids.is_empty() && turn_msg_ids.is_empty() {
+    return;
+  }
+  // Collect uncapped candidates across standard history envelopes BEFORE turn-scoping filter,
+  // so later turns in long sessions (>32 total session widgets) are never truncated away.
+  let mut top_candidates: Vec<Value> = Vec::new();
+  collect_muse_raw_widgets_from_value_with_cap(hist_val, &mut top_candidates, None);
+  for env_key in ["data", "result", "payload"] {
+    if let Some(sub) = hist_val.get(env_key).filter(|v| v.is_object()) {
+      collect_muse_raw_widgets_from_value_with_cap(sub, &mut top_candidates, None);
+      if let Some(inner) = sub.get("data").filter(|v| v.is_object()) {
+        collect_muse_raw_widgets_from_value_with_cap(inner, &mut top_candidates, None);
+      }
+    }
+  }
+  for cand in top_candidates {
+    let wid_match = cand
+      .get("widget_id")
+      .and_then(Value::as_str)
+      .is_some_and(|w| referenced_wids.contains(w));
+    let msg_match = ["host_message_id", "message_id"].iter().any(|k| {
+      cand
+        .get(*k)
+        .and_then(Value::as_str)
+        .is_some_and(|m| turn_msg_ids.contains(m))
+    });
+    if wid_match || msg_match {
+      upsert_raw_widget_entry(raw_widgets, &cand);
+    }
+  }
+}
+
 fn collect_muse_raw_widgets_from_value(val: &Value, raw_widgets: &mut Vec<Value>) {
+  collect_muse_raw_widgets_from_value_with_cap(val, raw_widgets, Some(32));
+}
+
+fn collect_muse_raw_widgets_from_value_with_cap(
+  val: &Value,
+  raw_widgets: &mut Vec<Value>,
+  max_entries: Option<usize>,
+) {
   let payload = val.get("payload").filter(|v| v.is_object()).unwrap_or(val);
   let ev_name = muse_event_name(val);
   if ev_name == "delta.presentation"
     || val.get("widget_id").is_some()
     || payload.get("widget_id").is_some()
+    || val.get("presentation_id").is_some()
+    || payload.get("presentation_id").is_some()
   {
-    upsert_raw_widget_entry(raw_widgets, val);
+    upsert_raw_widget_entry_with_mode(raw_widgets, val, true, max_entries);
   }
   for container in [val, payload] {
     for key in ["widgets", "presentations"] {
       if let Some(arr) = container.get(key).and_then(Value::as_array) {
         for item in arr {
-          upsert_raw_widget_entry(raw_widgets, item);
+          upsert_raw_widget_entry_with_mode(raw_widgets, item, true, max_entries);
         }
       } else if let Some(obj) = container.get(key).and_then(Value::as_object) {
         for (k, v) in obj {
@@ -7149,7 +7463,12 @@ fn collect_muse_raw_widgets_from_value(val: &Value, raw_widgets: &mut Vec<Value>
             v_obj
               .entry("widget_id".to_string())
               .or_insert_with(|| Value::String(k.clone()));
-            upsert_raw_widget_entry(raw_widgets, &Value::Object(v_obj));
+            upsert_raw_widget_entry_with_mode(
+              raw_widgets,
+              &Value::Object(v_obj),
+              true,
+              max_entries,
+            );
           }
         }
       }
@@ -7373,6 +7692,7 @@ async fn merge_studio_history_into_stream_state(
   }
   for entry in &entries {
     collect_muse_widgets_from_value(entry, &mut state.widgets);
+    collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
     if let Some(mid) = muse_field(entry, "message_id").or_else(|| muse_field(entry, "id")) {
       state.seen_message_ids.insert(mid.to_string());
     }
@@ -7548,11 +7868,10 @@ async fn try_recover_muse_reply_from_history(
         entries = muse_history_turn(&hist_val, "", Some(&state.seen_message_ids));
       }
       collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
-      collect_muse_raw_widgets_from_value(&hist_val, &mut state.raw_widgets);
       for entry in &entries {
         collect_muse_widgets_from_value(entry, &mut state.widgets);
-        collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
       }
+      collect_turn_scoped_raw_widgets(&hist_val, &entries, &state.reply_text, &mut state.raw_widgets);
       let recovered = extract_muse_reply_text_from_entries(&entries);
       let rec_trim = recovered.trim();
       let cur_trim = state.reply_text.trim();
@@ -7679,14 +7998,12 @@ async fn finalize_muse_reply_media(
       };
       for entry in &hist_entries {
         collect_muse_widgets_from_value(entry, &mut state.widgets);
-        collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
       }
+      collect_turn_scoped_raw_widgets(&val, &hist_entries, &state.reply_text, &mut state.raw_widgets);
       if state.reply_text.contains("[[hatch_widget:") {
         collect_muse_widgets_from_value(&val, &mut state.widgets);
-        collect_muse_raw_widgets_from_value(&val, &mut state.raw_widgets);
         for entry in muse_history_entries_sorted(&val) {
           collect_muse_widgets_from_value(entry, &mut state.widgets);
-          collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
         }
       }
       let hist_cands = if use_full_turn_window {
@@ -12587,6 +12904,8 @@ pub(crate) struct MuseStudioSendParams {
   pub auto_approve_policy: MuseAutoApprovePolicy,
   pub expected_media_kind: Option<String>,
   pub inject_file_manifest: bool,
+  pub should_skip_remote_dedup_media_download:
+    Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
   pub activity_sink: Option<Arc<MuseActivitySink>>,
 }
 
@@ -12613,9 +12932,12 @@ pub(crate) enum MuseStudioOutcome {
     text: String,
     media: Vec<MuseStudioMediaItem>,
     widgets: Vec<Value>,
-    /// True when returned from a remote-history dedup hit on a non-latest turn (must NOT
-    /// overwrite an existing immutable turn artifact snapshot with current live-VM bytes).
-    preserve_existing_snapshot: bool,
+    /// True when recovered from remote `/chat/history` (idempotent replay / history recovery)
+    /// rather than live real-time execution; triggers immutable snapshot preference & cross-session
+    /// workspace overwrite protection.
+    from_remote_history: bool,
+    is_latest_turn: bool,
+    turn_completed_at_ms: Option<u64>,
   },
   NeedsApproval {
     session_id: String,
@@ -12822,6 +13144,15 @@ async fn resolve_studio_single_candidate(
       }
     }
     MuseMediaSource::DaemonPath(path) => {
+      let canonical_remote_path = normalize_muse_daemon_rel_path(path)
+        .map(|rel| {
+          if rel.starts_with("workspace/") {
+            rel
+          } else {
+            format!("workspace/{rel}")
+          }
+        })
+        .unwrap_or_else(|| path.clone());
       let allow_image_thumb = allow_thumbnail_fallback && cand.kind == "image";
       let mut fetched = conn
         .fetch_daemon_file_bytes_with_source(path, max_bytes, allow_image_thumb)
@@ -12867,7 +13198,7 @@ async fn resolve_studio_single_candidate(
               .map(ToString::to_string)
           }),
           mime_type: mime,
-          remote_path: Some(path.clone()),
+          remote_path: Some(canonical_remote_path),
           remote_url: cand.fallback_http_url.clone(),
           bytes: Some(bytes),
           source_variant: Some(if is_thumb { "thumbnail" } else { "original" }.to_string()),
@@ -12888,7 +13219,7 @@ async fn resolve_studio_single_candidate(
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: Some(mime),
-            remote_path: Some(path.clone()),
+            remote_path: Some(canonical_remote_path),
             remote_url: Some(fallback_url.clone()),
             bytes: Some(bytes),
             source_variant: Some("original".to_string()),
@@ -12910,7 +13241,7 @@ async fn resolve_studio_single_candidate(
                 kind: cand.kind.clone(),
                 name: cand.name.clone(),
                 mime_type: Some(mime),
-                remote_path: Some(path.clone()),
+                remote_path: Some(canonical_remote_path),
                 remote_url: Some(thumb_url.clone()),
                 bytes: Some(bytes),
                 source_variant: Some("thumbnail".to_string()),
@@ -12923,7 +13254,7 @@ async fn resolve_studio_single_candidate(
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: cand.mime_type.clone(),
-            remote_path: Some(path.clone()),
+            remote_path: Some(canonical_remote_path),
             remote_url: Some(fallback_url.clone()),
             bytes: None,
             source_variant: None,
@@ -12935,7 +13266,7 @@ async fn resolve_studio_single_candidate(
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: cand.mime_type.clone(),
-            remote_path: Some(path.clone()),
+            remote_path: Some(canonical_remote_path),
             remote_url: Some(fallback_url.clone()),
             bytes: None,
             source_variant: None,
@@ -12954,7 +13285,7 @@ async fn resolve_studio_single_candidate(
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: Some(mime),
-            remote_path: Some(path.clone()),
+            remote_path: Some(canonical_remote_path),
             remote_url: Some(thumb_url.clone()),
             bytes: Some(bytes),
             source_variant: Some("thumbnail".to_string()),
@@ -12966,7 +13297,7 @@ async fn resolve_studio_single_candidate(
             kind: cand.kind.clone(),
             name: cand.name.clone(),
             mime_type: cand.mime_type.clone(),
-            remote_path: Some(path.clone()),
+            remote_path: Some(canonical_remote_path),
             remote_url: Some(thumb_url.clone()),
             bytes: None,
             source_variant: None,
@@ -12979,7 +13310,7 @@ async fn resolve_studio_single_candidate(
           kind: cand.kind.clone(),
           name: cand.name.clone(),
           mime_type: cand.mime_type.clone(),
-          remote_path: Some(path.clone()),
+          remote_path: Some(canonical_remote_path),
           remote_url: None,
           bytes: None,
           source_variant: None,
@@ -13408,7 +13739,11 @@ where
             }
             let filtered_existing =
               filter_out_muse_uploaded_candidates(existing_turn.cands, &HashSet::new());
-            let media = if filtered_existing.is_empty() {
+            let skip_dedup_download = params
+              .should_skip_remote_dedup_media_download
+              .as_ref()
+              .is_some_and(|check| check(existing, &request_node_id));
+            let media = if skip_dedup_download || filtered_existing.is_empty() {
               Vec::new()
             } else {
               collect_studio_media_items(
@@ -13427,8 +13762,10 @@ where
               request_node_id,
               text: strip_muse_sandbox_markdown_placeholders(&existing_turn.text),
               media,
-              widgets: Vec::new(),
-              preserve_existing_snapshot: !existing_turn.is_latest_turn,
+              widgets: existing_turn.raw_widgets,
+              from_remote_history: true,
+              is_latest_turn: existing_turn.is_latest_turn,
+              turn_completed_at_ms: existing_turn.turn_completed_at_ms,
             };
           }
           if existing_turn.history_event_count == 0 {
@@ -13704,7 +14041,9 @@ where
         text: strip_muse_sandbox_markdown_placeholders(&reply.text),
         media,
         widgets: raw_widgets,
-        preserve_existing_snapshot: false,
+        from_remote_history: false,
+        is_latest_turn: true,
+        turn_completed_at_ms: None,
       }
     }
     ProtocolOutcome::NeedsApproval { approval, .. } => {
@@ -13843,6 +14182,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     };
   }
 
+  let mut was_already_resolved = false;
   match decide_muse_approval_reliable(
     &mut conn,
     clean_aid,
@@ -13865,7 +14205,9 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     }
     MuseDecideOutcome::AlreadyResolved(_) => {
       // If approval was already resolved before we sent decide, the reply may already exist at
-      // seq <= baseline_seq; clear baseline_seq so scoped strict-turn recovery can pick it up.
+      // seq <= baseline_seq; clear baseline_seq so scoped strict-turn recovery can pick it up,
+      // and mark `was_already_resolved` so completion routes through `from_remote_history` protection.
+      was_already_resolved = true;
       baseline_seq = None;
       clear_headless_manual_waiting_approval(
         if effective_policy == MuseAutoApprovePolicy::Off {
@@ -13953,6 +14295,9 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     ProtocolOutcome::Ok(reply) => {
       let mut final_text = reply.text;
       let mut final_cands = cands;
+      let mut final_widgets = raw_widgets;
+      let mut final_is_latest_turn = true;
+      let mut final_turn_completed_at_ms: Option<u64> = None;
       // Final authoritative strict-turn check so short post-approval bubbles never truncate.
       if !request_node_id.trim().is_empty() {
         let hist_path = muse_history_path_with_limit(Some(clean_sid), 60);
@@ -13962,6 +14307,10 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
         {
           if (200..300).contains(&st) {
             let analysis = headless::analyze_strict_muse_history_turn(&hist_val, request_node_id, 60);
+            if analysis.found {
+              final_is_latest_turn = analysis.is_latest_turn;
+              final_turn_completed_at_ms = analysis.turn_completed_at_ms;
+            }
             if analysis.found && analysis.text.trim().len() > final_text.trim().len() {
               final_text = analysis.text;
             }
@@ -13975,12 +14324,15 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
                 push_or_update_muse_candidate(&mut final_cands, &mut existing, cand);
               }
             }
+            if analysis.found && !analysis.raw_widgets.is_empty() {
+              final_widgets = merge_raw_widgets(&final_widgets, &analysis.raw_widgets);
+            }
           }
         }
       }
       let empty_uploads = HashSet::new();
       let mut filtered_cands = filter_out_muse_uploaded_candidates(final_cands, &empty_uploads);
-      if before_ws.is_some() && ws_turn_guard.was_exclusive() {
+      if !was_already_resolved && before_ws.is_some() && ws_turn_guard.was_exclusive() {
         let after_ws =
           headless::snapshot_muse_workspace_files_fast(&mut conn, Duration::from_secs(8)).await;
         if ws_turn_guard.was_exclusive() {
@@ -14012,8 +14364,10 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
         request_node_id: request_node_id.to_string(),
         text: strip_muse_sandbox_markdown_placeholders(&final_text),
         media,
-        widgets: raw_widgets,
-        preserve_existing_snapshot: false,
+        widgets: final_widgets,
+        from_remote_history: was_already_resolved,
+        is_latest_turn: final_is_latest_turn,
+        turn_completed_at_ms: final_turn_completed_at_ms,
       }
     }
     ProtocolOutcome::NeedsApproval { approval, .. } => {
@@ -14098,7 +14452,8 @@ pub(crate) async fn sync_studio_muse_request_result(
       MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string())
     }
     Ok((st, val)) if (200..300).contains(&st) => {
-      let has_user_entry = muse_history_turn_window(&val, clean_nid).is_some();
+      let strict_analysis = headless::analyze_strict_muse_history_turn(&val, clean_nid, 60);
+      let has_user_entry = strict_analysis.found;
       let (mut text, cands) = collect_studio_history_candidates_and_text(&val, clean_nid);
       let mut filtered_cands = filter_out_muse_uploaded_candidates(cands, &HashSet::new());
       if text.trim().is_empty() && filtered_cands.is_empty() && !has_user_entry {
@@ -14123,8 +14478,10 @@ pub(crate) async fn sync_studio_muse_request_result(
           request_node_id: clean_nid.to_string(),
           text: strip_muse_sandbox_markdown_placeholders(&text),
           media,
-          widgets: Vec::new(),
-          preserve_existing_snapshot: false,
+          widgets: strict_analysis.raw_widgets,
+          from_remote_history: true,
+          is_latest_turn: strict_analysis.is_latest_turn,
+          turn_completed_at_ms: strict_analysis.turn_completed_at_ms,
         }
       } else {
         MuseStudioOutcome::NeedsVerify {
@@ -16962,6 +17319,129 @@ mod tests {
     );
     assert_eq!(raw_widgets.len(), 1);
     assert_eq!(raw_widgets[0]["kind"], "future_interactive_chart");
+
+    // Sparse follow-up widget frame for same widget_id must NOT clobber rich data; anonymous widgets dedup.
+    upsert_raw_widget_entry(
+      &mut raw_widgets,
+      &serde_json::json!({
+        "event": "delta.presentation",
+        "payload": {
+          "widget_id": "w-1",
+          "kind": "future_interactive_chart",
+          "status": "finalized"
+        }
+      }),
+    );
+    assert_eq!(raw_widgets.len(), 1);
+    assert_eq!(raw_widgets[0]["data"]["series"], serde_json::json!([1, 2, 3]));
+    assert_eq!(raw_widgets[0]["status"], "finalized");
+    let anon = serde_json::json!({ "kind": "inline_badge", "title": "Verified" });
+    upsert_raw_widget_entry(&mut raw_widgets, &anon);
+    upsert_raw_widget_entry(&mut raw_widgets, &anon);
+    assert_eq!(raw_widgets.len(), 2);
+    assert_eq!(raw_widgets[1]["title"], "Verified");
+
+    // Sparse `data: {}` or partial `data` update must NOT clobber rich `data` keys;
+    // `merge_raw_widgets` prioritizes primary entries even when total > 32, and enforces a single 16 KiB budget.
+    upsert_raw_widget_entry(
+      &mut raw_widgets,
+      &serde_json::json!({
+        "widget_id": "w-1",
+        "kind": "future_interactive_chart",
+        "data": {}
+      }),
+    );
+    assert_eq!(raw_widgets[0]["data"]["series"], serde_json::json!([1, 2, 3]));
+    upsert_raw_widget_entry(
+      &mut raw_widgets,
+      &serde_json::json!({
+        "widget_id": "w-1",
+        "data": { "unit": "ms", "series": [] }
+      }),
+    );
+    assert_eq!(raw_widgets[0]["data"]["series"], serde_json::json!([1, 2, 3]));
+    assert_eq!(raw_widgets[0]["data"]["unit"], "ms");
+
+    let primary_many: Vec<Value> = (0..20)
+      .map(|i| serde_json::json!({ "widget_id": format!("p-{i}"), "kind": "card", "data": { "p": i } }))
+      .collect();
+    let secondary_many: Vec<Value> = (0..25)
+      .map(|i| serde_json::json!({ "widget_id": format!("s-{i}"), "kind": "card", "data": { "s": i } }))
+      .collect();
+    let merged_many = merge_raw_widgets(&primary_many, &secondary_many);
+    assert_eq!(merged_many.len(), 32);
+    for i in 0..20 {
+      assert_eq!(merged_many[i]["widget_id"], format!("p-{i}"));
+    }
+
+    // Envelope-wrapped >32 session widgets + presentation_id + payload.transcript widgets survive turn scoping.
+    let mut big_widgets_map = serde_json::Map::new();
+    for i in 0..40 {
+      big_widgets_map.insert(
+        format!("w-sess-{i:02}"),
+        serde_json::json!({ "presentation_id": format!("w-sess-{i:02}"), "kind": "options", "data": { "idx": i } }),
+      );
+    }
+    let hist_wrapped = serde_json::json!({
+      "result": {
+        "widgets": Value::Object(big_widgets_map),
+        "chat_events": [
+          { "seq": 1, "event": "message.user", "payload": { "node_id": "n-late", "content": "pick" } },
+          {
+            "seq": 2,
+            "event": "message.assistant",
+            "payload": {
+              "message_id": "m-late",
+              "status": "completed",
+              "display_text": "Choose [[hatch_widget:w-sess-38]]",
+              "transcript": "{\"presentations\":[{\"presentation_id\":\"w-tr-1\",\"kind\":\"table\",\"data\":{\"rows\":2}}]}"
+            }
+          }
+        ]
+      }
+    });
+    let late_turn = headless::analyze_strict_muse_history_turn(&hist_wrapped, "n-late", 60);
+    let late_ids: Vec<&str> = late_turn.raw_widgets.iter().filter_map(|w| w["widget_id"].as_str()).collect();
+    assert!(late_ids.contains(&"w-sess-38"), "must find 39th top-level widget inside result envelope");
+    assert!(late_ids.contains(&"w-tr-1"), "must extract presentation_id widget from payload.transcript");
+    assert!(!late_ids.contains(&"w-sess-00"), "must not leak unreferenced earlier session widgets");
+
+    // Single shared 16 KiB budget across many top-level widget fields.
+    let mut giant = serde_json::Map::new();
+    giant.insert("widget_id".to_string(), serde_json::json!("w-giant"));
+    giant.insert("kind".to_string(), serde_json::json!("custom"));
+    for i in 0..30 {
+      giant.insert(format!("f{i}"), serde_json::json!("a".repeat(1500)));
+    }
+    let mut giant_out = Vec::new();
+    upsert_raw_widget_entry(&mut giant_out, &Value::Object(giant));
+    assert_eq!(giant_out.len(), 1);
+    let giant_bytes = serde_json::to_vec(&giant_out[0]).unwrap().len();
+    assert!(giant_bytes <= 18_000, "shared budget must cap total widget bytes, got {giant_bytes}");
+
+    // Turn-scoped widget extraction must NOT leak Turn 1 widgets into Turn 2 or vice versa.
+    let hist_widgets = serde_json::json!({
+      "widgets": {
+        "w-top-1": { "kind": "options", "data": { "options": ["One"] } },
+        "w-top-2": { "kind": "options", "data": { "options": ["Two"] } }
+      },
+      "chat_events": [
+        { "seq": 1, "event": "message.user", "payload": { "node_id": "n-1", "content": "q1" } },
+        { "seq": 2, "event": "delta.presentation", "payload": { "widget_id": "w-ev-1", "kind": "card", "data": { "v": 1 } } },
+        { "seq": 3, "event": "message.assistant", "payload": { "message_id": "m-1", "status": "completed", "display_text": "Pick [[hatch_widget:w-top-1]]" } },
+        { "seq": 4, "event": "message.user", "payload": { "node_id": "n-2", "content": "q2" } },
+        { "seq": 5, "event": "delta.presentation", "payload": { "widget_id": "w-ev-2", "kind": "card", "data": { "v": 2 } } },
+        { "seq": 6, "event": "message.assistant", "payload": { "message_id": "m-2", "status": "completed", "display_text": "Done [[hatch_widget:w-top-2]]" } }
+      ]
+    });
+    let a1 = headless::analyze_strict_muse_history_turn(&hist_widgets, "n-1", 60);
+    let a1_ids: Vec<&str> = a1.raw_widgets.iter().filter_map(|w| w["widget_id"].as_str()).collect();
+    assert!(a1_ids.contains(&"w-ev-1") && a1_ids.contains(&"w-top-1"));
+    assert!(!a1_ids.contains(&"w-ev-2") && !a1_ids.contains(&"w-top-2"));
+    let a2 = headless::analyze_strict_muse_history_turn(&hist_widgets, "n-2", 60);
+    let a2_ids: Vec<&str> = a2.raw_widgets.iter().filter_map(|w| w["widget_id"].as_str()).collect();
+    assert!(a2_ids.contains(&"w-ev-2") && a2_ids.contains(&"w-top-2"));
+    assert!(!a2_ids.contains(&"w-ev-1") && !a2_ids.contains(&"w-top-1"));
 
     // 7. Sub-action discovery transport error uses 30s backoff instead of 300s clean-miss cooldown.
     let t0 = Instant::now();
