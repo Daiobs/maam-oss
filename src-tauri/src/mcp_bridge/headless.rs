@@ -1,6 +1,7 @@
 use super::*;
 use crate::providers::ProviderId;
 use crate::storage::AccountKey;
+use std::collections::HashSet;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub(super) struct IsolatedSessionTaskState {
   pub(super) video_quota_cooldown_until_ms: Option<u64>,
   pub(super) submitted: Option<bool>,
   pub(super) needs_verify: bool,
+  pub(super) activity: Arc<crate::protocol_muse::MuseActivitySink>,
   pub(super) notify: Arc<Notify>,
 }
 
@@ -39,6 +41,7 @@ impl IsolatedSessionTaskState {
       video_quota_cooldown_until_ms: None,
       submitted,
       needs_verify: false,
+      activity: Arc::new(crate::protocol_muse::MuseActivitySink::new("queued")),
       notify: Arc::new(Notify::new()),
     }
   }
@@ -100,14 +103,14 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           json!({
             "type": "array",
             "items": { "type": "string" },
-            "description": "可选，本地附件文件绝对路径列表（最多 6 个；Headless Muse 隔离通道支持最高 200MB 流式分片直传，其余通道上限 50MB）。"
+            "description": "可选，本地附件文件绝对路径列表（Headless Muse 隔离通道最多 12 个、支持 200MB 流式分片直传与同 VM SHA-256 透明去重；其余通道上限 6 个 / 50MB）。"
           }),
         );
         props.insert(
           "new_session".to_string(),
           json!({
             "type": "boolean",
-            "description": "可选，设为 true 时本次调用以独立新会话执行（Muse 原生创建 origin=fresh 独立会话，不拼接历史消息、不复用也不覆盖已绑定线程），避免多任务互串上下文；省略时使用本地 MCP 设置中的默认值。不可与 session_id 同时为 true。"
+            "description": "可选，设为 true 时本次调用以独立新会话执行（Muse 走 Headless 隔离通道并在单次 Noise 连接中异步创建 origin=fresh 持久化会话，不污染桌面聊天窗）；省略时使用本地 MCP 设置中的默认值。不可与 session_id 同时为 true。"
           }),
         );
         props.insert(
@@ -128,7 +131,22 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           "auto_approve".to_string(),
           json!({
             "type": "boolean",
-            "description": "可选，仅 Headless 隔离会话通道生效：控制遇到远端审批挂起时是否自动放行非破坏性操作；省略时跟随叠号全局自动审批开关；设为 false 可立即以 status=waiting_approval 及 pending_approval 返回交由调用方处理。"
+            "description": "可选，仅 Headless 隔离会话通道生效：控制遇到远端审批挂起时是否自动放行非破坏性操作（默认为 safe_once 单次放行，不写入永久规则）；省略时跟随叠号全局自动审批开关；设为 false 可立即以 status=waiting_approval 及 pending_approval 返回交由调用方处理（并屏蔽桌面后台自动审批抢答）。"
+          }),
+        );
+        props.insert(
+          "auto_approve_policy".to_string(),
+          json!({
+            "type": "string",
+            "enum": ["off", "safe_once", "safe_always"],
+            "description": "可选，仅 Headless 隔离会话通道生效（优先级高于 auto_approve）：off=人工挂起等待审批；safe_once=仅自动放行非破坏性单次操作（拒绝永久 allow_always）；safe_always=允许安全项自动放行含持久规则。"
+          }),
+        );
+        props.insert(
+          "hard_timeout_secs".to_string(),
+          json!({
+            "type": "number",
+            "description": "可选，仅 Headless 隔离会话通道生效：远端流式执行硬超时秒数（默认 480，范围 60~1800），适合长视频/长研究任务按需延长。"
           }),
         );
         props.insert(
@@ -153,6 +171,15 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           }),
         );
       }
+      "diehao_get_task" => {
+        props.insert(
+          "wait_ms".to_string(),
+          json!({
+            "type": "number",
+            "description": "可选，无状态长轮询等待毫秒数（默认 0 立即返回，范围 0~25000）。任务仍在执行时将挂起直至任务终态/审批挂起/异步会话 ID 就绪或超时返回，避免客户端高频空轮询。"
+          }),
+        );
+      }
       _ => {}
     }
   }
@@ -170,7 +197,7 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
     }),
     json!({
       "name": "diehao_get_tasks",
-      "description": "按 task_ids 批量查询多个异步任务的最新状态、文本回复与已缓存媒体绝对路径（单次最多 100 个，轻量定向读取）。",
+      "description": "按 task_ids 批量查询多个异步任务的最新状态、结构化 activity 阶段信号、文本回复与已缓存媒体绝对路径（单次最多 100 个，支持可选 wait_ms 无状态长轮询）。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -178,6 +205,10 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
             "type": "array",
             "items": { "type": "string" },
             "description": "要批量查询的 task_id 列表（1~100 个）。"
+          },
+          "wait_ms": {
+            "type": "number",
+            "description": "可选，无状态长轮询等待毫秒数（默认 0 立即返回，范围 0~25000）。当批量中尚无已完成任务时挂起，任一任务到达终态/审批挂起或异步会话 ID 就绪即刻唤醒返回。"
           }
         },
         "required": ["task_ids"]
@@ -212,6 +243,49 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
       }
     }),
     json!({
+      "name": "diehao_list_sessions",
+      "description": "只读列出指定账号（当前支持 muse）云端 VM 中存在的持久化会话元数据列表（session_id、title、created_at、updated_at、status）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "目标账号 UUID（与 alias 至少必填其一）。" },
+          "alias": { "type": "string", "description": "目标账号别名（与 account_uuid 至少必填其一）。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "limit": { "type": "number", "description": "可选，最多返回条数（默认 50，范围 1~200）。" },
+          "include_deleted": { "type": "boolean", "description": "可选，是否包含已删除会话（默认 false）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_delete_session",
+      "description": "删除指定账号（当前支持 muse）云端 VM 上的指定持久化会话（Fail-Closed：若远端 Daemon 不支持删除或会话不存在则返回明确错误）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "目标账号 UUID（与 alias 至少必填其一）。" },
+          "alias": { "type": "string", "description": "目标账号别名（与 account_uuid 至少必填其一）。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "session_id": { "type": "string", "description": "必填，要删除的远端会话 ID。" }
+        },
+        "required": ["session_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_read_workspace_file",
+      "description": "只读拉取指定账号（当前支持 muse）云端 VM 中 workspace/ 目录内的原始文件并落盘到本地 media_cache，返回原始字节对应的 local_path、mime_type、size_bytes 与可选 text_preview（严格限定 workspace/ 沙箱内，禁止路径穿越，不做 JSON 拆包）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_uuid": { "type": "string", "description": "目标账号 UUID（与 alias 至少必填其一）。" },
+          "alias": { "type": "string", "description": "目标账号别名（与 account_uuid 至少必填其一）。" },
+          "provider_id": { "type": "string", "description": "可选，平台 ID（默认 muse）。" },
+          "remote_path": { "type": "string", "description": "必填，远端工作区文件路径（须位于 workspace/ 内，如 workspace/report.json 或 media[].remote_path）。" },
+          "max_bytes": { "type": "number", "description": "可选，最大拉取字节数上限（默认 52428800 即 50MB，范围 1024~209715200）。" }
+        },
+        "required": ["remote_path"]
+      }
+    }),
+    json!({
       "name": "diehao_get_session_turn",
       "description": "无状态只读核查指定账号、指定远端会话中某一精确 request_node_id 的落单与执行结果（跨重启、不依赖本地内存任务表、绝不兜底返回同会话其他轮次回复），用于断流/重启后的防重交与安全恢复。",
       "inputSchema": {
@@ -230,7 +304,7 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
     }),
     json!({
       "name": "diehao_resolve_session_approval",
-      "description": "对 Headless 隔离会话中处于 waiting_approval 状态的远端审批请求提交决策（如 allow_once / allow_always / deny）并继续接收该轮回复（不触碰桌面聊天窗）。",
+      "description": "对 Headless 隔离会话中处于 waiting_approval 状态的远端审批请求提交决策（如 allow_once / allow_always / deny）并继续接收该轮回复（不触碰桌面聊天窗，并自动将恢复结果同步回写原挂起 task_id）。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -243,6 +317,9 @@ pub(super) fn augment_and_append_tools(list: &mut Vec<Value>) {
           "decision": { "type": "string", "description": "必填，审批决策值（如 pending_approval.options[].decision 中的 allow_once / deny）。" },
           "message_revision": { "type": "number", "description": "可选，透传 pending_approval.message_revision。" },
           "allow_always_scope": { "type": "string", "description": "可选，透传 pending_approval.allow_always_scope。" },
+          "auto_approve": { "type": "boolean", "description": "可选，恢复后若触发后续审批是否自动放行（默认 false，保持人工审核）。" },
+          "auto_approve_policy": { "type": "string", "enum": ["off", "safe_once", "safe_always"], "description": "可选，恢复后的自动审批策略（默认 off）。" },
+          "hard_timeout_secs": { "type": "number", "description": "可选，恢复阶段远端流式执行硬超时秒数（默认 480，范围 60~1800）。" },
           "allow_thumbnail_fallback": { "type": "boolean", "description": "可选，默认 true；设为 false 则严格只拉取原件，拒绝图片回退缩略图。" },
           "wait_timeout_secs": { "type": "number", "description": "可选，同步等待恢复完成的超时秒数（默认 90，范围 0~600；0 表示立即异步返回 task_id）。" }
         },
@@ -313,6 +390,11 @@ pub(super) fn approval_to_mcp_json(ap: &crate::storage::DirectApprovalRequest) -
     "conversation_id": ap.conversation_id,
     "summary": ap.summary,
     "display_hint": ap.display_hint,
+    "approval_type": ap.approval_type,
+    "tool_name": ap.tool_name,
+    "target_host": ap.target_host,
+    "observed_command": ap.observed_command,
+    "connector_slug": ap.connector_slug,
     "message_revision": ap.message_revision,
     "allow_always_scope": ap.allow_always_scope,
     "input_mode": ap.input_mode,
@@ -397,7 +479,7 @@ pub(super) fn validate_isolated_session_args(
         .to_string(),
     );
   }
-  Ok(has_sid || has_nid)
+  Ok(has_sid || has_nid || (provider_id.eq_ignore_ascii_case("muse") && effective_new_session))
 }
 
 fn has_delivered_media(m: &crate::storage::GroupMediaAttachment) -> bool {
@@ -470,8 +552,15 @@ pub(super) fn classify_mcp_error_kind(
   {
     return Some("rate_limited");
   }
+  if err_low.contains("vm_unallocated") || err_low.contains("vm 暂未分配") {
+    return Some("vm_unallocated");
+  }
   if err_low.contains("proxy")
     || err_low.contains("代理")
+    || err_low.contains("451")
+    || err_low.contains("地区不可用")
+    || err_low.contains("地区限制")
+    || err_low.contains("站点风控")
     || err_low.contains("502")
     || err_low.contains("503")
     || err_low.contains("504")
@@ -621,6 +710,7 @@ fn cached_media_items_to_mcp_json(
         "name": m.name,
         "mime_type": m.mime_type,
         "url": m.url,
+        "remote_path": item.remote_path,
         "local_path": local_abs,
         "size_bytes": m.size_bytes,
         "source_variant": item.source_variant,
@@ -683,14 +773,17 @@ pub(super) async fn try_reserve_isolated_session_task(
   let target_sid = rec.session_id.as_deref();
   let target_nid = rec.request_node_id.as_deref();
   let mut guard = tasks.lock().await;
-  if let (Some(sid), Some(nid)) = (target_sid, target_nid) {
+  if let Some(nid) = target_nid {
     let mut matching: Vec<&LocalMcpTaskRecord> = guard
       .values()
       .filter(|existing| {
         existing.kind == "session"
           && existing.account_uuid == target_acct
-          && existing.session_id.as_deref() == Some(sid)
           && existing.request_node_id.as_deref() == Some(nid)
+          && match target_sid {
+            Some(sid) => existing.session_id.as_deref() == Some(sid),
+            None => true,
+          }
       })
       .collect();
     // Deterministic newest-first preference (e.g. approval resume task over older waiting_approval).
@@ -717,9 +810,16 @@ async fn apply_studio_outcome_to_isolated_state(
   mgr: &Arc<SessionManager>,
   account_uuid: &str,
   state_arc: &Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  mirrored_states: &[Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>],
   outcome: crate::protocol_muse::MuseStudioOutcome,
 ) {
-  let notify = match outcome {
+  let mut notifies: Vec<Arc<Notify>> = Vec::with_capacity(1 + mirrored_states.len());
+  let mut apply_to_all = |f: &dyn Fn(&mut IsolatedSessionTaskState)| {
+    // helper placeholder replaced by explicit async loop below
+    let _ = f;
+  };
+  let _ = &mut apply_to_all;
+  match outcome {
     crate::protocol_muse::MuseStudioOutcome::Completed {
       session_id,
       request_node_id,
@@ -737,96 +837,115 @@ async fn apply_studio_outcome_to_isolated_state(
         video_quota_cooldown_until_ms =
           Some(mgr.mark_muse_video_quota_cooldown(app, account_uuid).await);
       }
-      let mut st = state_arc.lock().await;
-      st.session_id = Some(session_id);
-      st.request_node_id = request_node_id;
-      st.status = GroupReplyStatus::Done;
-      st.done = true;
-      st.content = text;
-      st.media = cached;
-      st.pending_approval = None;
-      st.error = None;
-      st.error_kind_override = None;
-      st.video_quota_cooldown_until_ms = video_quota_cooldown_until_ms;
-      st.submitted = Some(true);
-      st.needs_verify = false;
-      Arc::clone(&st.notify)
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.session_id = Some(session_id.clone());
+        st.request_node_id = request_node_id.clone();
+        st.status = GroupReplyStatus::Done;
+        st.done = true;
+        st.content = text.clone();
+        st.media = cached.clone();
+        st.pending_approval = None;
+        st.error = None;
+        st.error_kind_override = None;
+        st.video_quota_cooldown_until_ms = video_quota_cooldown_until_ms;
+        st.submitted = Some(true);
+        st.needs_verify = false;
+        st.activity.set_phase("done");
+        notifies.push(Arc::clone(&st.notify));
+      }
     }
     crate::protocol_muse::MuseStudioOutcome::NeedsApproval {
       session_id,
       request_node_id,
       approval,
     } => {
-      let mut st = state_arc.lock().await;
-      st.session_id = Some(session_id);
-      st.request_node_id = request_node_id;
-      st.status = GroupReplyStatus::WaitingApproval;
-      st.done = true;
-      st.pending_approval = Some(approval);
-      st.error = None;
-      st.error_kind_override = None;
-      st.submitted = Some(true);
-      st.needs_verify = false;
-      Arc::clone(&st.notify)
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.session_id = Some(session_id.clone());
+        st.request_node_id = request_node_id.clone();
+        st.status = GroupReplyStatus::WaitingApproval;
+        st.done = true;
+        st.pending_approval = Some(approval.clone());
+        st.error = None;
+        st.error_kind_override = None;
+        st.submitted = Some(true);
+        st.needs_verify = false;
+        st.activity.set_phase("waiting_approval");
+        notifies.push(Arc::clone(&st.notify));
+      }
     }
     crate::protocol_muse::MuseStudioOutcome::SessionNotFound(msg) => {
-      let mut st = state_arc.lock().await;
-      st.status = GroupReplyStatus::Error;
-      st.done = true;
-      st.error = Some(msg);
-      st.error_kind_override = Some("session_not_found");
-      st.submitted = Some(false);
-      st.needs_verify = false;
-      Arc::clone(&st.notify)
-    }
-    crate::protocol_muse::MuseStudioOutcome::NeedsAuth(msg) => {
-      let mut st = state_arc.lock().await;
-      st.status = GroupReplyStatus::NeedsAuth;
-      st.done = true;
-      st.error = Some(msg);
-      st.error_kind_override = Some("auth_expired");
-      // Preserve submitted=true if auth expired AFTER /chat/stream was already attempted
-      // (e.g. post-submit inline auto-approve 401), rather than falsely claiming never sent.
-      if st.submitted == Some(true) {
-        st.needs_verify = true;
-      } else {
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.status = GroupReplyStatus::Error;
+        st.done = true;
+        st.error = Some(msg.clone());
+        st.error_kind_override = Some("session_not_found");
         st.submitted = Some(false);
         st.needs_verify = false;
+        st.activity.set_phase("error");
+        notifies.push(Arc::clone(&st.notify));
       }
-      Arc::clone(&st.notify)
+    }
+    crate::protocol_muse::MuseStudioOutcome::NeedsAuth(msg) => {
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.status = GroupReplyStatus::NeedsAuth;
+        st.done = true;
+        st.error = Some(msg.clone());
+        st.error_kind_override = Some("auth_expired");
+        if st.submitted == Some(true) {
+          st.needs_verify = true;
+        } else {
+          st.submitted = Some(false);
+          st.needs_verify = false;
+        }
+        st.activity.set_phase("error");
+        notifies.push(Arc::clone(&st.notify));
+      }
     }
     crate::protocol_muse::MuseStudioOutcome::FailedBeforeSubmit(msg) => {
-      let mut st = state_arc.lock().await;
-      st.status = GroupReplyStatus::Error;
-      st.done = true;
-      st.error = Some(msg);
-      st.error_kind_override = None;
-      st.submitted = Some(false);
-      st.needs_verify = false;
-      Arc::clone(&st.notify)
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.status = GroupReplyStatus::Error;
+        st.done = true;
+        st.error = Some(msg.clone());
+        st.error_kind_override = None;
+        st.submitted = Some(false);
+        st.needs_verify = false;
+        st.activity.set_phase("error");
+        notifies.push(Arc::clone(&st.notify));
+      }
     }
     crate::protocol_muse::MuseStudioOutcome::NeedsVerify {
       session_id,
       request_node_id,
       reason,
     } => {
-      let mut st = state_arc.lock().await;
-      st.session_id = Some(session_id);
-      st.request_node_id = request_node_id;
-      st.status = GroupReplyStatus::Error;
-      st.done = true;
-      st.error = Some(reason);
-      st.error_kind_override = None;
-      st.submitted = None;
-      st.needs_verify = true;
-      Arc::clone(&st.notify)
+      for target in std::iter::once(state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        st.session_id = Some(session_id.clone());
+        st.request_node_id = request_node_id.clone();
+        st.status = GroupReplyStatus::Error;
+        st.done = true;
+        st.error = Some(reason.clone());
+        st.error_kind_override = None;
+        st.submitted = None;
+        st.needs_verify = true;
+        st.activity.set_phase("error");
+        notifies.push(Arc::clone(&st.notify));
+      }
     }
   };
-  notify.notify_waiters();
+  for notify in notifies {
+    notify.notify_waiters();
+  }
 }
 
 fn spawn_isolated_progress_forwarder(
   state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
+  mirrored_states: Vec<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>,
   mut prog_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> tauri::async_runtime::JoinHandle<()> {
   tauri::async_runtime::spawn(async move {
@@ -839,47 +958,80 @@ fn spawn_isolated_progress_forwarder(
       if last_emit.elapsed() >= Duration::from_millis(120) {
         if let Some(txt) = latest_text.take() {
           last_emit = std::time::Instant::now();
-          let mut st = state_arc.lock().await;
-          if !st.done {
-            st.status = GroupReplyStatus::Streaming;
-            st.content = txt;
+          for target in std::iter::once(&state_arc).chain(mirrored_states.iter()) {
+            let mut st = target.lock().await;
+            if !st.done {
+              st.status = GroupReplyStatus::Streaming;
+              st.content = txt.clone();
+            }
           }
         }
       }
     }
     if let Some(txt) = latest_text {
-      let mut st = state_arc.lock().await;
-      if !st.done {
-        st.status = GroupReplyStatus::Streaming;
-        st.content = txt;
+      for target in std::iter::once(&state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
+        if !st.done {
+          st.status = GroupReplyStatus::Streaming;
+          st.content = txt.clone();
+        }
       }
     }
   })
 }
 
+async fn await_explicit_cancel_only(cancel_rx: oneshot::Receiver<()>) {
+  // Only an explicit `Ok(())` from `diehao_cancel_task` triggers cancellation.
+  // If `cancel_tx` is dropped due to LocalMcpTaskMap hard-cap eviction, NEVER abort an in-flight task.
+  if cancel_rx.await.is_err() {
+    std::future::pending::<()>().await;
+  }
+}
+
 fn spawn_isolated_muse_session_task(
   app: AppHandle,
   mgr: Arc<SessionManager>,
+  tasks: LocalMcpTaskMap,
+  task_id: String,
   params: crate::protocol_muse::MuseStudioSendParams,
   state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
-  mut cancel_rx: oneshot::Receiver<()>,
+  cancel_rx: oneshot::Receiver<()>,
 ) {
   let account_uuid = params.account_uuid.clone();
   let sent_cookie = params.cookie_header.clone();
   let sent_proxy = params.proxy_url.clone();
   tauri::async_runtime::spawn(async move {
     let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let fwd_handle = spawn_isolated_progress_forwarder(Arc::clone(&state_arc), prog_rx);
+    let fwd_handle =
+      spawn_isolated_progress_forwarder(Arc::clone(&state_arc), Vec::new(), prog_rx);
     let st_before = Arc::clone(&state_arc);
+    let tasks_before = Arc::clone(&tasks);
+    let tid_before = task_id.clone();
     let on_before_send = move |resolved_sid: String, resolved_nid: String| async move {
-      let mut st = st_before.lock().await;
-      st.session_id = Some(resolved_sid);
-      st.request_node_id = resolved_nid;
-      st.submitted = Some(true);
+      let notify_opt = {
+        let mut st = st_before.lock().await;
+        let newly_resolved_sid = st.session_id.is_none();
+        st.session_id = Some(resolved_sid.clone());
+        st.request_node_id = resolved_nid.clone();
+        st.submitted = Some(true);
+        newly_resolved_sid.then(|| Arc::clone(&st.notify))
+      };
+      {
+        let mut guard = tasks_before.lock().await;
+        if let Some(rec) = guard.get_mut(&tid_before) {
+          rec.session_id = Some(resolved_sid);
+          rec.request_node_id = Some(resolved_nid);
+        }
+      }
+      if let Some(notify) = notify_opt {
+        notify.notify_waiters();
+      }
       Ok(())
     };
+    let cancel_fut = await_explicit_cancel_only(cancel_rx);
+    tokio::pin!(cancel_fut);
     let outcome_opt = tokio::select! {
-      _ = &mut cancel_rx => None,
+      _ = &mut cancel_fut => None,
       res = crate::protocol_muse::send_studio_muse_request(
         params,
         Some(prog_tx.clone()),
@@ -910,6 +1062,7 @@ fn spawn_isolated_muse_session_task(
           st.done = true;
           st.error = Some("已手动停止".to_string());
           st.error_kind_override = Some("cancelled");
+          st.activity.set_phase("error");
         }
         Arc::clone(&st.notify)
       };
@@ -917,7 +1070,8 @@ fn spawn_isolated_muse_session_task(
       return;
     };
     let _ = fwd_handle.await;
-    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, outcome).await;
+    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, &[], outcome)
+      .await;
   });
 }
 
@@ -934,16 +1088,27 @@ fn spawn_isolated_muse_approval_resume_task(
   decision: String,
   message_revision: Option<i64>,
   allow_always_scope: Option<String>,
+  hard_timeout_secs: u64,
   allow_thumbnail_fallback: bool,
+  auto_approve_policy: crate::protocol_muse::MuseAutoApprovePolicy,
   state_arc: Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>,
-  mut cancel_rx: oneshot::Receiver<()>,
+  mirrored_states: Vec<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>>,
+  cancel_rx: oneshot::Receiver<()>,
 ) {
   tauri::async_runtime::spawn(async move {
+    let activity_sink = Arc::clone(&state_arc.lock().await.activity);
     let (prog_tx, prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let fwd_handle = spawn_isolated_progress_forwarder(Arc::clone(&state_arc), prog_rx);
+    let fwd_handle = spawn_isolated_progress_forwarder(
+      Arc::clone(&state_arc),
+      mirrored_states.clone(),
+      prog_rx,
+    );
+    let cancel_fut = await_explicit_cancel_only(cancel_rx);
+    tokio::pin!(cancel_fut);
     let outcome_opt = tokio::select! {
-      _ = &mut cancel_rx => None,
+      _ = &mut cancel_fut => None,
       res = crate::protocol_muse::resolve_studio_muse_approval_and_resume(
+        &account_uuid,
         proxy_url.as_ref(),
         &cookie_header,
         &session_id,
@@ -952,11 +1117,13 @@ fn spawn_isolated_muse_approval_resume_task(
         &decision,
         message_revision,
         allow_always_scope.as_deref(),
-        480,
+        hard_timeout_secs,
         allow_thumbnail_fallback,
         200 * 1024 * 1024,
         None,
+        auto_approve_policy,
         Some(prog_tx.clone()),
+        Some(activity_sink),
       ) => Some(res),
     };
     if matches!(
@@ -976,21 +1143,33 @@ fn spawn_isolated_muse_approval_resume_task(
     drop(prog_tx);
     let Some(outcome) = outcome_opt else {
       fwd_handle.abort();
-      let notify = {
-        let mut st = state_arc.lock().await;
+      let mut notifies = Vec::with_capacity(1 + mirrored_states.len());
+      for target in std::iter::once(&state_arc).chain(mirrored_states.iter()) {
+        let mut st = target.lock().await;
         if !st.done {
           st.status = GroupReplyStatus::Error;
           st.done = true;
           st.error = Some("已手动停止".to_string());
           st.error_kind_override = Some("cancelled");
+          st.activity.set_phase("error");
         }
-        Arc::clone(&st.notify)
-      };
-      notify.notify_waiters();
+        notifies.push(Arc::clone(&st.notify));
+      }
+      for n in notifies {
+        n.notify_waiters();
+      }
       return;
     };
     let _ = fwd_handle.await;
-    apply_studio_outcome_to_isolated_state(&app, &mgr, &account_uuid, &state_arc, outcome).await;
+    apply_studio_outcome_to_isolated_state(
+      &app,
+      &mgr,
+      &account_uuid,
+      &state_arc,
+      &mirrored_states,
+      outcome,
+    )
+    .await;
   });
 }
 
@@ -1009,6 +1188,7 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     error,
     error_kind,
     video_quota_cooldown_until_ms,
+    activity,
   ) = {
     let st = st_arc.lock().await;
     let attachments: Vec<crate::storage::GroupMediaAttachment> =
@@ -1035,6 +1215,7 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
       st.error.clone(),
       error_kind,
       st.video_quota_cooldown_until_ms,
+      st.activity.snapshot(),
     )
   };
   // Lock is released BEFORE any std::fs::metadata calls inside cached_media_items_to_mcp_json.
@@ -1048,6 +1229,13 @@ pub(super) async fn snapshot_session_task(app: &AppHandle, rec: &LocalMcpTaskRec
     "request_node_id": request_node_id,
     "submitted": submitted,
     "needs_verify": needs_verify,
+    "activity": {
+      "phase": activity.phase,
+      "activity_code": activity.activity_code,
+      "active_subagents": activity.active_subagents,
+      "active_tool": activity.active_tool,
+      "last_event_at_ms": activity.last_event_at_ms,
+    },
     "account": {
       "provider_id": rec.provider_id,
       "account_uuid": rec.account_uuid,
@@ -1137,6 +1325,7 @@ async fn wait_for_isolated_session_task(
 #[allow(clippy::too_many_arguments)]
 async fn resolve_account_fast_or_filtered(
   mgr: &SessionManager,
+  tasks: Option<&LocalMcpTaskMap>,
   uid_arg: Option<&str>,
   alias_arg: Option<&str>,
   pid_arg: Option<&str>,
@@ -1153,7 +1342,13 @@ async fn resolve_account_fast_or_filtered(
   }
   let (accounts, _providers, proxy_pools, _external_agents) =
     mgr.get_accounts_and_pools_for_mcp().await;
-  let acc = resolve_target_account(
+  let active_counts = match tasks {
+    Some(t) if alias_arg.map(str::trim).is_none_or(str::is_empty) => {
+      Some(count_active_mcp_tasks_by_account(t).await)
+    }
+    _ => None,
+  };
+  let acc = resolve_target_account_with_load(
     &accounts,
     &proxy_pools,
     uid_arg,
@@ -1164,6 +1359,7 @@ async fn resolve_account_fast_or_filtered(
     group_name_arg,
     exclude_video_cooldown,
     now_epoch_ms(),
+    active_counts.as_ref(),
   )?;
   Ok(acc.clone())
 }
@@ -1178,7 +1374,10 @@ pub(super) async fn try_execute_headless_tool(
 ) -> Option<Result<Value, String>> {
   match tool_name {
     "diehao_list_proxy_pools" => Some(exec_list_proxy_pools(mgr, args).await),
-    "diehao_create_session" => Some(exec_create_session(app, mgr, args, exclude_key).await),
+    "diehao_create_session" => Some(exec_create_session(app, mgr, tasks, args, exclude_key).await),
+    "diehao_list_sessions" => Some(exec_list_sessions(app, mgr, args).await),
+    "diehao_delete_session" => Some(exec_delete_session(app, mgr, args).await),
+    "diehao_read_workspace_file" => Some(exec_read_workspace_file(app, mgr, args).await),
     "diehao_get_session_turn" => Some(exec_get_session_turn(app, mgr, args).await),
     "diehao_resolve_session_approval" => {
       Some(exec_resolve_session_approval(app, mgr, tasks, args).await)
@@ -1186,6 +1385,72 @@ pub(super) async fn try_execute_headless_tool(
     "diehao_get_tasks" => Some(exec_get_tasks(app, mgr, tasks, args).await),
     "diehao_cancel_task" => Some(exec_cancel_task(app, mgr, tasks, args).await),
     _ => None,
+  }
+}
+
+pub(super) async fn exec_get_task(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  tasks: &LocalMcpTaskMap,
+  args: &Value,
+) -> Result<Value, String> {
+  let task_id = args
+    .get("task_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
+  let wait_ms = args
+    .get("wait_ms")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(0)
+    .min(25_000);
+  let rec = tasks
+    .lock()
+    .await
+    .get(task_id)
+    .cloned()
+    .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
+  if wait_ms == 0 {
+    return Ok(snapshot_task_result(app, mgr, &rec).await);
+  }
+  let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+  if let Some(ref st_arc) = rec.isolated_state {
+    let (initial_sid_missing, notify) = {
+      let st = st_arc.lock().await;
+      (st.session_id.is_none(), Arc::clone(&st.notify))
+    };
+    loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      let cur = snapshot_task_result(app, mgr, &rec).await;
+      let is_done = cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+      let sid_now_present = initial_sid_missing
+        && cur
+          .get("session_id")
+          .and_then(|v| v.as_str())
+          .is_some_and(|s| !s.is_empty());
+      if is_done || sid_now_present || tokio::time::Instant::now() >= deadline {
+        return Ok(cur);
+      }
+      tokio::select! {
+        _ = &mut notified => {}
+        _ = tokio::time::sleep_until(deadline) => {
+          return Ok(snapshot_task_result(app, mgr, &rec).await);
+        }
+      }
+    }
+  }
+  loop {
+    let cur = snapshot_task_result(app, mgr, &rec).await;
+    if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+      || tokio::time::Instant::now() >= deadline
+    {
+      return Ok(cur);
+    }
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    tokio::time::sleep(rem.min(Duration::from_millis(250))).await;
   }
 }
 
@@ -1207,6 +1472,7 @@ async fn exec_list_proxy_pools(mgr: &Arc<SessionManager>, args: &Value) -> Resul
 async fn exec_create_session(
   app: &AppHandle,
   mgr: &Arc<SessionManager>,
+  tasks: &LocalMcpTaskMap,
   args: &Value,
   exclude_key: Option<&crate::storage::AccountKey>,
 ) -> Result<Value, String> {
@@ -1232,6 +1498,7 @@ async fn exec_create_session(
     .unwrap_or("");
   let acc = resolve_account_fast_or_filtered(
     mgr,
+    Some(tasks),
     uid_arg,
     alias_arg,
     pid_arg,
@@ -1257,6 +1524,7 @@ async fn exec_create_session(
     return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
   }
   let sid = match crate::protocol_muse::create_isolated_muse_session(
+    &ctx.account.uuid,
     ctx.proxy_url.as_ref(),
     &ctx.cookie_header,
     title,
@@ -1292,6 +1560,270 @@ async fn exec_create_session(
     "provider_id": "muse",
     "account_uuid": ctx.account.uuid,
     "alias": ctx.account.alias,
+    "account": {
+      "provider_id": "muse",
+      "account_uuid": ctx.account.uuid,
+      "alias": ctx.account.alias,
+    }
+  }))
+}
+
+async fn exec_list_sessions(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  args: &Value,
+) -> Result<Value, String> {
+  let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+  let alias_arg = args.get("alias").and_then(|v| v.as_str());
+  let pid_arg = args
+    .get("provider_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or(Some("muse"));
+  let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+    || alias_arg.is_some_and(|s| !s.trim().is_empty());
+  if !explicit_account {
+    return Err("diehao_list_sessions 必须显式指定 account_uuid 或 alias".to_string());
+  }
+  let limit = args
+    .get("limit")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(50)
+    .clamp(1, 200) as usize;
+  let include_deleted = args
+    .get("include_deleted")
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  let acc = resolve_account_fast_or_filtered(
+    mgr, None, uid_arg, alias_arg, pid_arg, None, None, None, false,
+  )
+  .await?;
+  if !acc.provider_id.is_muse() {
+    return Err(format!(
+      "平台「{}」暂不支持 diehao_list_sessions（当前支持 muse）",
+      acc.provider_id.as_str()
+    ));
+  }
+  let ctx = mgr.resolve_muse_protocol_context_for_mcp(app, &acc.uuid).await?;
+  if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+    return Err("目标 Muse 账号未登录或缺少登录 Cookie".to_string());
+  }
+  let mut data = match crate::protocol_muse::list_isolated_muse_sessions(
+    &ctx.account.uuid,
+    ctx.proxy_url.as_ref(),
+    &ctx.cookie_header,
+    limit,
+    include_deleted,
+  )
+  .await
+  {
+    Ok(v) => v,
+    Err(err) => {
+      if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
+        == Some("auth_expired")
+      {
+        mgr.on_headless_muse_needs_auth(
+          app,
+          &ctx.account.uuid,
+          &ctx.cookie_header,
+          ctx.proxy_url.as_ref(),
+        );
+      }
+      return Err(err);
+    }
+  };
+  let muse_key = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: ctx.account.uuid.clone(),
+  };
+  let _ = mgr
+    .persist_rotated_muse_cookie_if_any(app, &muse_key, &ctx.cookie_header, ctx.proxy_url.as_ref())
+    .await;
+  if let Some(obj) = data.as_object_mut() {
+    obj.insert(
+      "account".to_string(),
+      json!({
+        "provider_id": "muse",
+        "account_uuid": ctx.account.uuid,
+        "alias": ctx.account.alias,
+      }),
+    );
+  }
+  Ok(data)
+}
+
+async fn exec_delete_session(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  args: &Value,
+) -> Result<Value, String> {
+  let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+  let alias_arg = args.get("alias").and_then(|v| v.as_str());
+  let pid_arg = args
+    .get("provider_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or(Some("muse"));
+  let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+    || alias_arg.is_some_and(|s| !s.trim().is_empty());
+  if !explicit_account {
+    return Err("diehao_delete_session 必须显式指定 account_uuid 或 alias".to_string());
+  }
+  let session_id = args
+    .get("session_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "缺少必填参数 session_id".to_string())?;
+  let acc = resolve_account_fast_or_filtered(
+    mgr, None, uid_arg, alias_arg, pid_arg, None, None, None, false,
+  )
+  .await?;
+  if !acc.provider_id.is_muse() {
+    return Err(format!(
+      "平台「{}」暂不支持 diehao_delete_session（当前支持 muse）",
+      acc.provider_id.as_str()
+    ));
+  }
+  let ctx = mgr.resolve_muse_protocol_context_for_mcp(app, &acc.uuid).await?;
+  if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+    return Err("目标 Muse 账号未登录或缺少登录 Cookie".to_string());
+  }
+  let mut data = match crate::protocol_muse::delete_isolated_muse_session(
+    &ctx.account.uuid,
+    ctx.proxy_url.as_ref(),
+    &ctx.cookie_header,
+    session_id,
+  )
+  .await
+  {
+    Ok(v) => v,
+    Err(err) => {
+      if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
+        == Some("auth_expired")
+      {
+        mgr.on_headless_muse_needs_auth(
+          app,
+          &ctx.account.uuid,
+          &ctx.cookie_header,
+          ctx.proxy_url.as_ref(),
+        );
+      }
+      return Err(err);
+    }
+  };
+  let muse_key = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: ctx.account.uuid.clone(),
+  };
+  let _ = mgr
+    .persist_rotated_muse_cookie_if_any(app, &muse_key, &ctx.cookie_header, ctx.proxy_url.as_ref())
+    .await;
+  if let Some(obj) = data.as_object_mut() {
+    obj.insert(
+      "account".to_string(),
+      json!({
+        "provider_id": "muse",
+        "account_uuid": ctx.account.uuid,
+        "alias": ctx.account.alias,
+      }),
+    );
+  }
+  Ok(data)
+}
+
+async fn exec_read_workspace_file(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  args: &Value,
+) -> Result<Value, String> {
+  let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
+  let alias_arg = args.get("alias").and_then(|v| v.as_str());
+  let pid_arg = args
+    .get("provider_id")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or(Some("muse"));
+  let explicit_account = uid_arg.is_some_and(|s| !s.trim().is_empty())
+    || alias_arg.is_some_and(|s| !s.trim().is_empty());
+  if !explicit_account {
+    return Err("diehao_read_workspace_file 必须显式指定 account_uuid 或 alias".to_string());
+  }
+  let remote_path = args
+    .get("remote_path")
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "缺少必填参数 remote_path".to_string())?;
+  let max_bytes = args
+    .get("max_bytes")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(50 * 1024 * 1024)
+    .clamp(1024, 200 * 1024 * 1024) as usize;
+  let acc = resolve_account_fast_or_filtered(
+    mgr, None, uid_arg, alias_arg, pid_arg, None, None, None, false,
+  )
+  .await?;
+  if !acc.provider_id.is_muse() {
+    return Err(format!(
+      "平台「{}」暂不支持 diehao_read_workspace_file（当前支持 muse）",
+      acc.provider_id.as_str()
+    ));
+  }
+  let ctx = mgr.resolve_muse_protocol_context_for_mcp(app, &acc.uuid).await?;
+  if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
+    return Err("目标 Muse 账号未登录或缺少登录 Cookie".to_string());
+  }
+  let file = match crate::protocol_muse::read_isolated_muse_workspace_file(
+    &ctx.account.uuid,
+    ctx.proxy_url.as_ref(),
+    &ctx.cookie_header,
+    remote_path,
+    max_bytes,
+  )
+  .await
+  {
+    Ok(f) => f,
+    Err(err) => {
+      if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
+        == Some("auth_expired")
+      {
+        mgr.on_headless_muse_needs_auth(
+          app,
+          &ctx.account.uuid,
+          &ctx.cookie_header,
+          ctx.proxy_url.as_ref(),
+        );
+      }
+      return Err(err);
+    }
+  };
+  let muse_key = AccountKey {
+    provider_id: ProviderId::muse(),
+    uuid: ctx.account.uuid.clone(),
+  };
+  let _ = mgr
+    .persist_rotated_muse_cookie_if_any(app, &muse_key, &ctx.cookie_header, ctx.proxy_url.as_ref())
+    .await;
+  let (local_path, resolved_mime, size_bytes, text_preview) = mgr
+    .cache_single_workspace_file_for_mcp(
+      file.remote_path.clone(),
+      file.name.clone(),
+      file.mime_type.clone(),
+      file.bytes,
+    )
+    .await?;
+  Ok(json!({
+    "ok": true,
+    "remote_path": file.remote_path,
+    "name": file.name,
+    "mime_type": resolved_mime,
+    "size_bytes": size_bytes,
+    "local_path": local_path,
+    "text_preview": text_preview,
     "account": {
       "provider_id": "muse",
       "account_uuid": ctx.account.uuid,
@@ -1339,6 +1871,7 @@ async fn exec_get_session_turn(
     .unwrap_or(true);
   let acc = resolve_account_fast_or_filtered(
     mgr,
+    None,
     uid_arg,
     alias_arg,
     pid_arg,
@@ -1382,6 +1915,7 @@ async fn exec_get_session_turn(
     }));
   }
   let inspect_res = crate::protocol_muse::inspect_isolated_muse_session_turn(
+    &ctx.account.uuid,
     ctx.proxy_url.as_ref(),
     &ctx.cookie_header,
     session_id,
@@ -1613,8 +2147,19 @@ async fn exec_resolve_session_approval(
     .get("allow_thumbnail_fallback")
     .and_then(|v| v.as_bool())
     .unwrap_or(true);
+  let hard_timeout_secs = args
+    .get("hard_timeout_secs")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(480)
+    .clamp(60, 1800);
+  let auto_approve_policy = crate::protocol_muse::MuseAutoApprovePolicy::from_opt_str_and_bool(
+    args.get("auto_approve_policy").and_then(|v| v.as_str()),
+    args.get("auto_approve").and_then(|v| v.as_bool()),
+    false,
+  )?;
   let acc = resolve_account_fast_or_filtered(
     mgr,
+    None,
     uid_arg,
     alias_arg,
     pid_arg,
@@ -1641,13 +2186,20 @@ async fn exec_resolve_session_approval(
     crate::storage::normalize_local_mcp_max_tasks(locked.store.settings.local_mcp.max_tasks)
       as usize
   };
+  let wait_secs = args
+    .get("wait_timeout_secs")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(90)
+    .min(600);
   let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
   let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState::new(
     Some(session_id.clone()),
     request_node_id.clone(),
     Some(true),
   )));
+  let shared_activity = Arc::clone(&state_arc.lock().await.activity);
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+  let shared_cancel_tx = Arc::new(StdMutex::new(Some(cancel_tx)));
   let rec = LocalMcpTaskRecord {
     task_id: task_id.clone(),
     kind: "session".to_string(),
@@ -1660,10 +2212,83 @@ async fn exec_resolve_session_approval(
     session_id: Some(session_id.clone()),
     request_node_id: Some(request_node_id.clone()),
     isolated_state: Some(Arc::clone(&state_arc)),
-    cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
+    cancel_tx: Some(Arc::clone(&shared_cancel_tx)),
     created_at_ms: now_epoch_ms(),
   };
-  store_mcp_task(tasks, rec.clone(), max_tasks).await;
+
+  // Atomic dedup + mirror binding under tasks lock:
+  // - If a resume for this exact (account, session, node) is already in-flight, deduplicate onto it.
+  // - Otherwise bind shared_cancel_tx & shared_activity onto any mirrored WaitingApproval records
+  //   so cancelling EITHER the original task_id OR the resume task_id aborts the live task.
+  let mut active_mirrors: Vec<Arc<tokio::sync::Mutex<IsolatedSessionTaskState>>> = Vec::new();
+  let dedup_existing: Option<LocalMcpTaskRecord> = {
+    let mut guard = tasks.lock().await;
+    let mut found_inflight: Option<LocalMcpTaskRecord> = None;
+    for existing in guard.values() {
+      if existing.kind == "session"
+        && existing.account_uuid == ctx.account.uuid
+        && existing.session_id.as_deref() == Some(session_id.as_str())
+        && existing.request_node_id.as_deref() == Some(request_node_id.as_str())
+      {
+        if let Some(ref st_arc) = existing.isolated_state {
+          let st = st_arc.lock().await;
+          if !st.done {
+            found_inflight = Some(existing.clone());
+            break;
+          }
+        }
+      }
+    }
+    if found_inflight.is_none() {
+      for existing in guard.values_mut() {
+        if existing.kind == "session"
+          && existing.account_uuid == ctx.account.uuid
+          && existing.session_id.as_deref() == Some(session_id.as_str())
+          && existing.request_node_id.as_deref() == Some(request_node_id.as_str())
+        {
+          if let Some(ref st_arc) = existing.isolated_state {
+            let mut st = st_arc.lock().await;
+            if st.status == GroupReplyStatus::WaitingApproval {
+              st.status = GroupReplyStatus::Sending;
+              st.done = false;
+              st.pending_approval = None;
+              st.error = None;
+              st.error_kind_override = None;
+              st.activity = Arc::clone(&shared_activity);
+              st.activity.set_phase("connecting");
+              drop(st);
+              existing.cancel_tx = Some(Arc::clone(&shared_cancel_tx));
+              active_mirrors.push(Arc::clone(st_arc));
+            }
+          }
+        }
+      }
+      insert_and_evict_mcp_task_locked(&mut guard, rec.clone(), max_tasks);
+    }
+    found_inflight
+  };
+  if let Some(existing_rec) = dedup_existing {
+    if wait_secs == 0 {
+      return Ok(json!({
+        "task_id": existing_rec.task_id,
+        "kind": "session",
+        "status": "deduplicated",
+        "deduplicated": true,
+        "session_id": session_id,
+        "request_node_id": request_node_id,
+        "account": {
+          "provider_id": "muse",
+          "account_uuid": existing_rec.account_uuid,
+          "alias": existing_rec.account_alias,
+        }
+      }));
+    }
+    let mut cur = wait_for_isolated_session_task(app, mgr, &existing_rec, wait_secs).await;
+    if let Some(obj) = cur.as_object_mut() {
+      obj.insert("deduplicated".to_string(), Value::Bool(true));
+    }
+    return Ok(cur);
+  }
   spawn_isolated_muse_approval_resume_task(
     app.clone(),
     Arc::clone(mgr),
@@ -1676,15 +2301,13 @@ async fn exec_resolve_session_approval(
     decision,
     message_revision,
     allow_always_scope,
+    hard_timeout_secs,
     allow_thumbnail_fallback,
+    auto_approve_policy,
     state_arc,
+    active_mirrors,
     cancel_rx,
   );
-  let wait_secs = args
-    .get("wait_timeout_secs")
-    .and_then(|v| v.as_u64())
-    .unwrap_or(90)
-    .min(600);
   if wait_secs == 0 {
     return Ok(json!({
       "task_id": task_id,
@@ -1724,71 +2347,29 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   if ctx.account.auth_state == AuthState::LoggedOut || ctx.cookie_header.trim().is_empty() {
     return Err("目标 Muse 账号未登录或缺少登录 Cookie，请先完成登录授权".to_string());
   }
-  let mut effective_cookie_header = ctx.cookie_header;
-  let effective_session_id = match session_id_arg {
-    Some(existing) => existing,
-    None => {
-      let sid = match crate::protocol_muse::create_isolated_muse_session(
-        ctx.proxy_url.as_ref(),
-        &effective_cookie_header,
-        "",
-      )
-      .await
-      {
-        Ok(sid) => sid,
-        Err(err) => {
-          if classify_mcp_error_kind("muse", GroupReplyStatus::Error, Some(&err), "", &[])
-            == Some("auth_expired")
-          {
-            mgr.on_headless_muse_needs_auth(
-              app,
-              &ctx.account.uuid,
-              &effective_cookie_header,
-              ctx.proxy_url.as_ref(),
-            );
-          }
-          return Err(err);
-        }
-      };
-      let muse_key = AccountKey {
-        provider_id: ProviderId::muse(),
-        uuid: ctx.account.uuid.clone(),
-      };
-      if mgr
-        .persist_rotated_muse_cookie_if_any(
-          app,
-          &muse_key,
-          &effective_cookie_header,
-          ctx.proxy_url.as_ref(),
-        )
-        .await
-      {
-        if let Ok(fresh) = mgr.read_protocol_cookie_header_for_key(app, &muse_key).await {
-          if !fresh.trim().is_empty() {
-            effective_cookie_header = fresh;
-          }
-        }
-      }
-      sid
-    }
-  };
   let effective_node_id =
     request_node_id_arg.unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
-
-  let auto_approve = args
-    .get("auto_approve")
-    .and_then(|v| v.as_bool())
-    .unwrap_or(ctx.default_auto_approve);
+  let auto_approve_policy = crate::protocol_muse::MuseAutoApprovePolicy::from_opt_str_and_bool(
+    args.get("auto_approve_policy").and_then(|v| v.as_str()),
+    args.get("auto_approve").and_then(|v| v.as_bool()),
+    ctx.default_auto_approve,
+  )?;
+  let hard_timeout_secs = args
+    .get("hard_timeout_secs")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(480)
+    .clamp(60, 1800);
   let allow_thumbnail_fallback = args
     .get("allow_thumbnail_fallback")
     .and_then(|v| v.as_bool())
     .unwrap_or(true);
   let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
   let state_arc = Arc::new(tokio::sync::Mutex::new(IsolatedSessionTaskState::new(
-    Some(effective_session_id.clone()),
+    session_id_arg.clone(),
     effective_node_id.clone(),
     None,
   )));
+  let activity_sink = Arc::clone(&state_arc.lock().await.activity);
   let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
   let rec = LocalMcpTaskRecord {
     task_id: task_id.clone(),
@@ -1799,7 +2380,7 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
     group_id: String::new(),
     user_msg_id: String::new(),
     assistant_msg_id: String::new(),
-    session_id: Some(effective_session_id.clone()),
+    session_id: session_id_arg.clone(),
     request_node_id: Some(effective_node_id.clone()),
     isolated_state: Some(Arc::clone(&state_arc)),
     cancel_tx: Some(Arc::new(StdMutex::new(Some(cancel_tx)))),
@@ -1807,13 +2388,17 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   };
   if let Err(existing_rec) = try_reserve_isolated_session_task(tasks, rec.clone(), max_tasks).await
   {
+    let existing_sid = match existing_rec.isolated_state {
+      Some(ref st) => st.lock().await.session_id.clone(),
+      None => existing_rec.session_id.clone(),
+    };
     if tool_name == "diehao_start_task" {
       return Ok(json!({
         "task_id": existing_rec.task_id,
         "kind": "session",
         "status": "deduplicated",
         "deduplicated": true,
-        "session_id": effective_session_id,
+        "session_id": existing_sid,
         "request_node_id": effective_node_id,
         "account": {
           "provider_id": existing_rec.provider_id,
@@ -1836,19 +2421,28 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
   let params = crate::protocol_muse::MuseStudioSendParams {
     account_uuid: target_uuid,
     proxy_url: ctx.proxy_url,
-    cookie_header: effective_cookie_header,
-    session_id: Some(effective_session_id.clone()),
+    cookie_header: ctx.cookie_header,
+    session_id: session_id_arg.clone(),
     session_title: String::new(),
     request_node_id: effective_node_id.clone(),
     prompt: prompt.to_string(),
     attachments: attachments.unwrap_or_default(),
-    hard_timeout_secs: 480,
+    hard_timeout_secs,
     allow_thumbnail_fallback,
     max_media_bytes: 200 * 1024 * 1024,
-    auto_approve,
+    auto_approve_policy,
     expected_media_kind: None,
+    activity_sink: Some(activity_sink),
   };
-  spawn_isolated_muse_session_task(app.clone(), Arc::clone(mgr), params, state_arc, cancel_rx);
+  spawn_isolated_muse_session_task(
+    app.clone(),
+    Arc::clone(mgr),
+    Arc::clone(tasks),
+    task_id.clone(),
+    params,
+    state_arc,
+    cancel_rx,
+  );
 
   if tool_name == "diehao_start_task" {
     return Ok(json!({
@@ -1856,7 +2450,7 @@ pub(super) async fn execute_isolated_muse_ask_or_start(
       "kind": "session",
       "status": "submitted",
       "deduplicated": false,
-      "session_id": effective_session_id,
+      "session_id": session_id_arg,
       "request_node_id": effective_node_id,
       "account": {
         "provider_id": rec.provider_id,
@@ -1889,6 +2483,11 @@ async fn exec_get_tasks(
   if raw_ids.len() > 100 {
     return Err("单次最多批量查询 100 个任务".to_string());
   }
+  let wait_ms = args
+    .get("wait_ms")
+    .and_then(|v| v.as_u64())
+    .unwrap_or(0)
+    .min(25_000);
   let mut clean_ids: Vec<String> = Vec::with_capacity(raw_ids.len());
   for item in raw_ids {
     let tid = item
@@ -1908,33 +2507,108 @@ async fn exec_get_tasks(
       })
       .collect()
   };
-  let mut results: Vec<Value> = Vec::with_capacity(recs.len());
-  let mut done_count = 0usize;
-  for (tid, rec_opt) in recs {
-    if let Some(rec) = rec_opt {
-      let item = snapshot_task_result(app, mgr, &rec).await;
-      if item.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-        done_count += 1;
+
+  let mut missing_sid_indices: HashSet<usize> = HashSet::new();
+  if wait_ms > 0 {
+    for (idx, (_, rec_opt)) in recs.iter().enumerate() {
+      if let Some(rec) = rec_opt {
+        if let Some(ref st_arc) = rec.isolated_state {
+          if st_arc.lock().await.session_id.is_none() {
+            missing_sid_indices.insert(idx);
+          }
+        }
       }
-      results.push(item);
-    } else {
-      done_count += 1;
-      results.push(json!({
-        "task_id": tid,
-        "found": false,
-        "done": true,
-        "status": "not_found",
-        "error": format!("未找到任务「{tid}」"),
-      }));
     }
   }
-  let total = results.len();
-  Ok(json!({
-    "count": total,
-    "done_count": done_count,
-    "pending_count": total.saturating_sub(done_count),
-    "tasks": results,
-  }))
+
+  let deadline = (wait_ms > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+  loop {
+    let mut notifies: Vec<Arc<Notify>> = Vec::new();
+    let mut has_non_isolated_pending = false;
+    if deadline.is_some() {
+      for (_, rec_opt) in &recs {
+        if let Some(rec) = rec_opt {
+          if let Some(ref st_arc) = rec.isolated_state {
+            notifies.push(Arc::clone(&st_arc.lock().await.notify));
+          } else {
+            has_non_isolated_pending = true;
+          }
+        }
+      }
+    }
+    let mut futs: Vec<_> = notifies
+      .iter()
+      .map(|n| {
+        let mut fut = Box::pin(n.notified());
+        fut.as_mut().enable();
+        fut
+      })
+      .collect();
+
+    let mut results: Vec<Value> = Vec::with_capacity(recs.len());
+    let mut done_count = 0usize;
+    let mut sid_newly_resolved = false;
+    for (idx, (tid, rec_opt)) in recs.iter().enumerate() {
+      if let Some(rec) = rec_opt {
+        let item = snapshot_task_result(app, mgr, rec).await;
+        if item.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+          done_count += 1;
+        }
+        if missing_sid_indices.contains(&idx)
+          && item
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+          sid_newly_resolved = true;
+        }
+        results.push(item);
+      } else {
+        done_count += 1;
+        results.push(json!({
+          "task_id": tid,
+          "found": false,
+          "done": true,
+          "status": "not_found",
+          "error": format!("未找到任务「{tid}」"),
+        }));
+      }
+    }
+
+    let Some(dl) = deadline else {
+      let total = results.len();
+      return Ok(json!({
+        "count": total,
+        "done_count": done_count,
+        "pending_count": total.saturating_sub(done_count),
+        "tasks": results,
+      }));
+    };
+    if done_count > 0 || sid_newly_resolved || tokio::time::Instant::now() >= dl {
+      let total = results.len();
+      return Ok(json!({
+        "count": total,
+        "done_count": done_count,
+        "pending_count": total.saturating_sub(done_count),
+        "tasks": results,
+      }));
+    }
+    if futs.is_empty() {
+      let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+      tokio::time::sleep(rem.min(Duration::from_millis(250))).await;
+    } else {
+      let wake_cap = if has_non_isolated_pending {
+        dl.min(tokio::time::Instant::now() + Duration::from_millis(250))
+      } else {
+        dl
+      };
+      let wait_any = futures_util::future::select_all(std::mem::take(&mut futs));
+      tokio::select! {
+        _ = wait_any => {}
+        _ = tokio::time::sleep_until(wake_cap) => {}
+      }
+    }
+  }
 }
 
 async fn exec_cancel_task(
@@ -2624,6 +3298,10 @@ mod tests {
     );
     assert_eq!(
       validate_isolated_session_args("muse", false, None, None, Some(true), true),
+      Ok(true)
+    );
+    assert_eq!(
+      validate_isolated_session_args("hark", false, None, None, Some(true), true),
       Ok(false)
     );
     assert_eq!(
@@ -2821,6 +3499,11 @@ mod tests {
       conversation_id: Some("sid-1".to_string()),
       dispatch_id: None,
       display_hint: Some("允许执行命令".to_string()),
+      approval_type: Some("egress".to_string()),
+      tool_name: Some("bash".to_string()),
+      target_host: Some("httpbin.org".to_string()),
+      observed_command: Some("curl https://httpbin.org/post".to_string()),
+      connector_slug: None,
       message_revision: Some(3),
       allow_always_scope: Some("session".to_string()),
       input_mode: None,
@@ -2833,7 +3516,160 @@ mod tests {
       }],
     });
     assert_eq!(ap_json["approval_id"], "ap-1");
+    assert_eq!(ap_json["approval_type"], "egress");
+    assert_eq!(ap_json["target_host"], "httpbin.org");
     assert_eq!(ap_json["options"][0]["decision"], "allow_once");
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Error,
+        Some("Muse VM 暂未分配 (vm_unallocated)，回退 WebView"),
+        "",
+        &empty_media
+      ),
+      Some("vm_unallocated")
+    );
+    assert_eq!(
+      classify_mcp_error_kind(
+        "muse",
+        GroupReplyStatus::Error,
+        Some("Muse lease-vm 触发站点风控或地区限制 (HTTP 403)"),
+        "",
+        &empty_media
+      ),
+      Some("proxy_error")
+    );
+  }
+
+  #[tokio::test]
+  async fn dropping_cancel_tx_never_cancels_inflight_task_and_waiting_approval_is_eviction_protected() {
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    // Dropping cancel_tx (simulating LocalMcpTaskMap hard-cap eviction) MUST NOT resolve cancel_fut.
+    let res = tokio::time::timeout(Duration::from_millis(40), await_explicit_cancel_only(rx)).await;
+    assert!(res.is_err(), "dropped cancel_tx must stay pending forever");
+
+    let (tx2, rx2) = oneshot::channel::<()>();
+    let _ = tx2.send(());
+    let res2 =
+      tokio::time::timeout(Duration::from_millis(200), await_explicit_cancel_only(rx2)).await;
+    assert!(res2.is_ok(), "explicit cancel send must trigger immediately");
+
+    // WaitingApproval must survive map eviction ahead of completed Done tasks.
+    let tasks: LocalMcpTaskMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut wait_st = IsolatedSessionTaskState::new(
+      Some("sid-wait".to_string()),
+      "nid-wait".to_string(),
+      Some(true),
+    );
+    wait_st.done = true;
+    wait_st.status = GroupReplyStatus::WaitingApproval;
+    store_mcp_task(
+      &tasks,
+      LocalMcpTaskRecord {
+        task_id: "mcp_waiting_old".to_string(),
+        kind: "session".to_string(),
+        provider_id: "muse".to_string(),
+        account_uuid: "u-1".to_string(),
+        account_alias: "a1".to_string(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id: String::new(),
+        session_id: Some("sid-wait".to_string()),
+        request_node_id: Some("nid-wait".to_string()),
+        isolated_state: Some(Arc::new(tokio::sync::Mutex::new(wait_st))),
+        cancel_tx: None,
+        created_at_ms: 1,
+      },
+      100,
+    )
+    .await;
+    for idx in 2..=120u64 {
+      let mut st = IsolatedSessionTaskState::new(
+        Some("sid-done".to_string()),
+        format!("nid-done-{idx}"),
+        Some(true),
+      );
+      st.done = true;
+      st.status = GroupReplyStatus::Done;
+      store_mcp_task(
+        &tasks,
+        LocalMcpTaskRecord {
+          task_id: format!("mcp_done_w_{idx:04}"),
+          kind: "session".to_string(),
+          provider_id: "muse".to_string(),
+          account_uuid: "u-1".to_string(),
+          account_alias: "a1".to_string(),
+          group_id: String::new(),
+          user_msg_id: String::new(),
+          assistant_msg_id: String::new(),
+          session_id: Some("sid-done".to_string()),
+          request_node_id: Some(format!("nid-done-{idx}")),
+          isolated_state: Some(Arc::new(tokio::sync::Mutex::new(st))),
+          cancel_tx: None,
+          created_at_ms: idx,
+        },
+        100,
+      )
+      .await;
+    }
+    assert!(
+      tasks.lock().await.contains_key("mcp_waiting_old"),
+      "WaitingApproval task must be protected from eviction when completed Done tasks exist"
+    );
+  }
+
+  #[test]
+  fn resolve_target_account_with_load_spreads_across_active_mcp_tasks() {
+    let mk = |uuid: &str, quota: u8, created: u64| AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: uuid.to_string(),
+      alias: uuid.to_string(),
+      account_email: None,
+      group_name: None,
+      created_at_ms: created,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_relay_url: None,
+      proxy_skip_system_proxy: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: Some(quota),
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 0,
+      credential_updated_at_ms: None,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: true,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+      video_quota_cooldown_until_ms: None,
+      video_quota_cooldown_cleared_at_ms: None,
+    };
+    let accs = vec![mk("u-busy", 100, 1), mk("u-idle", 80, 2)];
+    let mut load = HashMap::new();
+    load.insert("u-busy".to_string(), 3u32);
+    let picked = resolve_target_account_with_load(
+      &accs,
+      &[],
+      None,
+      None,
+      Some("muse"),
+      None,
+      None,
+      None,
+      false,
+      1000,
+      Some(&load),
+    )
+    .expect("should pick idle account");
+    assert_eq!(picked.uuid, "u-idle");
   }
 
   #[test]

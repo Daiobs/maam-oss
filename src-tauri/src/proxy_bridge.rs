@@ -34,8 +34,8 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
   ) || matches!(err.raw_os_error(), Some(24 | 23 | 55 | 105 | 12))
 }
 
-const MAX_WEBVIEW_BRIDGE_ENTRIES: usize = 48;
-const MAX_MEDIA_BRIDGE_ENTRIES: usize = 32;
+const MAX_WEBVIEW_BRIDGE_ENTRIES: usize = 256;
+const MAX_MEDIA_BRIDGE_ENTRIES: usize = 128;
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<(String, bool, bool), BridgeEntry>>> = OnceLock::new();
 static BRIDGE_LAST_ERRORS: OnceLock<Mutex<HashMap<u16, (Instant, String)>>> = OnceLock::new();

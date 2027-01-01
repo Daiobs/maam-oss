@@ -2541,6 +2541,11 @@ impl SessionManager {
               allow_always_scope: None,
               input_mode,
               input_placeholder,
+              approval_type: None,
+              tool_name: None,
+              target_host: None,
+              observed_command: None,
+              connector_slug: None,
               summary,
               options,
             };

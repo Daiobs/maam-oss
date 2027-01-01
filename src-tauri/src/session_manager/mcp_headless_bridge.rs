@@ -11,6 +11,7 @@ pub(crate) struct MuseProtocolContext {
 #[derive(Debug, Clone)]
 pub(crate) struct CachedMcpMediaItem {
   pub attachment: GroupMediaAttachment,
+  pub remote_path: Option<String>,
   pub source_variant: Option<String>,
   pub download_error: Option<String>,
 }
@@ -212,69 +213,77 @@ impl SessionManager {
       locked.app_data_dir.clone()
     };
     let cache_dir = app_data_dir.join("media_cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let mut out = Vec::with_capacity(items.len().min(12));
-    let mut wrote_file = false;
-    for item in items.into_iter().take(12) {
-      let url_or_path = item
-        .remote_url
-        .as_deref()
-        .or(item.remote_path.as_deref())
-        .unwrap_or("");
-      let mut mime = item.mime_type.clone();
-      let name = item.name.clone();
-      let source_variant = item.source_variant.clone();
-      let mut download_error = item.download_error.clone();
-      let mut local_path: Option<String> = None;
-      let mut size_bytes: Option<u64> = None;
-      let mut text_preview: Option<String> = None;
-      if let Some(bytes) = item.bytes.filter(|b| !b.is_empty()) {
-        let (resolved_mime, ext) =
-          resolve_cache_mime_and_ext(&bytes, mime, name.as_deref(), url_or_path);
-        mime = resolved_mime;
-        let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
-        let cache_path = cache_dir.join(&cache_name);
-        match Self::write_media_bytes_atomic(&cache_dir, &cache_path, &bytes) {
-          Ok(()) => {
-            wrote_file = true;
-            size_bytes = Some(bytes.len() as u64);
-            text_preview = Self::extract_utf8_text_preview(
-              &bytes,
-              mime.as_deref(),
-              name.as_deref(),
-              url_or_path,
-            );
-            local_path = Some(cache_name);
-          }
-          Err(err) => {
-            if download_error.is_none() {
-              download_error = Some(format!("写入本地媒体缓存失败: {err}"));
+    let cache_dir_for_write = cache_dir.clone();
+    let (out, wrote_file) = tokio::task::spawn_blocking(move || {
+      let _ = std::fs::create_dir_all(&cache_dir_for_write);
+      let mut out = Vec::with_capacity(items.len().min(12));
+      let mut wrote_file = false;
+      for item in items.into_iter().take(12) {
+        let remote_path = item.remote_path.clone();
+        let url_or_path = item
+          .remote_url
+          .as_deref()
+          .or(item.remote_path.as_deref())
+          .unwrap_or("");
+        let mut mime = item.mime_type.clone();
+        let name = item.name.clone();
+        let source_variant = item.source_variant.clone();
+        let mut download_error = item.download_error.clone();
+        let mut local_path: Option<String> = None;
+        let mut size_bytes: Option<u64> = None;
+        let mut text_preview: Option<String> = None;
+        if let Some(bytes) = item.bytes.filter(|b| !b.is_empty()) {
+          let (resolved_mime, ext) =
+            resolve_cache_mime_and_ext(&bytes, mime, name.as_deref(), url_or_path);
+          mime = resolved_mime;
+          let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+          let cache_path = cache_dir_for_write.join(&cache_name);
+          match Self::write_media_bytes_atomic(&cache_dir_for_write, &cache_path, &bytes) {
+            Ok(()) => {
+              wrote_file = true;
+              size_bytes = Some(bytes.len() as u64);
+              text_preview = Self::extract_utf8_text_preview(
+                &bytes,
+                mime.as_deref(),
+                name.as_deref(),
+                url_or_path,
+              );
+              local_path = Some(cache_name);
+            }
+            Err(err) => {
+              if download_error.is_none() {
+                download_error = Some(format!("写入本地媒体缓存失败: {err}"));
+              }
             }
           }
         }
+        let refined_kind =
+          crate::protocol_client::classify_media_kind(url_or_path, mime.as_deref(), name.as_deref());
+        let kind = if item.kind == "file" || refined_kind != "file" {
+          refined_kind.to_string()
+        } else {
+          item.kind
+        };
+        out.push(CachedMcpMediaItem {
+          attachment: GroupMediaAttachment {
+            kind,
+            url: item.remote_url.unwrap_or_default(),
+            mime_type: mime,
+            name,
+            local_path,
+            text_preview,
+            size_bytes,
+            sync_blob_sha256: None,
+          },
+          remote_path,
+          source_variant,
+          download_error,
+        });
       }
-      let refined_kind =
-        crate::protocol_client::classify_media_kind(url_or_path, mime.as_deref(), name.as_deref());
-      let kind = if item.kind == "file" || refined_kind != "file" {
-        refined_kind.to_string()
-      } else {
-        item.kind
-      };
-      out.push(CachedMcpMediaItem {
-        attachment: GroupMediaAttachment {
-          kind,
-          url: item.remote_url.unwrap_or_default(),
-          mime_type: mime,
-          name,
-          local_path,
-          text_preview,
-          size_bytes,
-          sync_blob_sha256: None,
-        },
-        source_variant,
-        download_error,
-      });
-    }
+      (out, wrote_file)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), false));
     if wrote_file {
       let now = now_ms();
       let prev = LAST_MCP_MEDIA_PRUNE_MS.load(Ordering::Relaxed);
@@ -290,6 +299,60 @@ impl SessionManager {
       }
     }
     out
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn cache_single_workspace_file_for_mcp(
+    &self,
+    remote_path: String,
+    name: String,
+    mime_type: Option<String>,
+    bytes: Vec<u8>,
+  ) -> Result<(String, Option<String>, u64, Option<String>), String> {
+    let app_data_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let cache_dir = app_data_dir.join("media_cache");
+    let cache_dir_for_write = cache_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+      std::fs::create_dir_all(&cache_dir_for_write)
+        .map_err(|e| format!("创建媒体缓存目录失败: {e}"))?;
+      let (resolved_mime, ext) =
+        resolve_cache_mime_and_ext(&bytes, mime_type, Some(&name), &remote_path);
+      let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
+      let cache_path = cache_dir_for_write.join(&cache_name);
+      Self::write_media_bytes_atomic(&cache_dir_for_write, &cache_path, &bytes)
+        .map_err(|e| format!("写入本地缓存失败: {e}"))?;
+      let size_bytes = bytes.len() as u64;
+      let text_preview = Self::extract_utf8_text_preview(
+        &bytes,
+        resolved_mime.as_deref(),
+        Some(&name),
+        &remote_path,
+      );
+      Ok::<(String, Option<String>, u64, Option<String>), String>((
+        cache_path.to_string_lossy().into_owned(),
+        resolved_mime,
+        size_bytes,
+        text_preview,
+      ))
+    })
+    .await
+    .map_err(|e| format!("写入本地缓存任务异常: {e}"))??;
+    let now = now_ms();
+    let prev = LAST_MCP_MEDIA_PRUNE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= MCP_MEDIA_PRUNE_INTERVAL_MS
+      && LAST_MCP_MEDIA_PRUNE_MS
+        .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+      let dir_clone = cache_dir.clone();
+      let _ = tokio::task::spawn_blocking(move || {
+        SessionManager::prune_media_cache_dir(&dir_clone);
+      });
+    }
+    Ok(res)
   }
 }
 

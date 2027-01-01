@@ -1874,6 +1874,11 @@
       conversation_id: None,
       dispatch_id: None,
       display_hint: hint.map(ToString::to_string),
+      approval_type: None,
+      tool_name: None,
+      target_host: None,
+      observed_command: None,
+      connector_slug: None,
       message_revision: Some(1),
       allow_always_scope: None,
       input_mode: None,
@@ -2528,6 +2533,11 @@
       conversation_id: None,
       dispatch_id: None,
       display_hint: None,
+      approval_type: None,
+      tool_name: None,
+      target_host: None,
+      observed_command: None,
+      connector_slug: None,
       message_revision: None,
       allow_always_scope: None,
       input_mode: None,
@@ -2554,6 +2564,68 @@
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::hark(), &req_neg).as_deref(),
       Some("允许")
+    );
+  }
+
+  #[test]
+  fn protocol_auto_approve_once_only_refuses_permanent_allow_always_and_blocks_observed_command_danger() {
+    let req_both = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-once".to_string(),
+      conversation_id: Some("sid-1".to_string()),
+      dispatch_id: None,
+      display_hint: Some("egress".to_string()),
+      approval_type: Some("egress".to_string()),
+      tool_name: Some("bash".to_string()),
+      target_host: Some("httpbin.org".to_string()),
+      observed_command: Some("curl -s https://httpbin.org/get".to_string()),
+      connector_slug: None,
+      message_revision: Some(1),
+      allow_always_scope: Some("destination_domain".to_string()),
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Allow egress to httpbin.org".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "始终允许".to_string(),
+          decision: "allow_always".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "允许一次".to_string(),
+          decision: "allow_once".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "拒绝".to_string(),
+          decision: "deny".to_string(),
+          destructive: true,
+        },
+      ],
+    };
+    assert_eq!(
+      pick_protocol_auto_approve_decision_once_only(&ProviderId::muse(), &req_both).as_deref(),
+      Some("allow_once")
+    );
+
+    // When only allow_always is offered, once-only policy MUST fail-closed (None).
+    let mut req_always_only = req_both.clone();
+    req_always_only.options.retain(|o| o.decision != "allow_once");
+    assert_eq!(
+      pick_protocol_auto_approve_decision_once_only(&ProviderId::muse(), &req_always_only),
+      None
+    );
+
+    // Dangerous shell command in structured observed_command must be blocked even if summary looks benign.
+    let mut req_dangerous_cmd = req_both;
+    req_dangerous_cmd.observed_command = Some("git push --force origin main".to_string());
+    assert_eq!(
+      pick_protocol_auto_approve_decision_once_only(&ProviderId::muse(), &req_dangerous_cmd),
+      None
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &req_dangerous_cmd),
+      None
     );
   }
 

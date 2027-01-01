@@ -1415,6 +1415,11 @@ impl SessionManager {
           allow_always_scope: None,
           input_mode: None,
           input_placeholder: None,
+          approval_type: None,
+          tool_name: None,
+          target_host: None,
+          observed_command: None,
+          connector_slug: None,
           summary: if max_steps == 0 {
             format!("步骤 {step}（{target_name}）：{summary}")
           } else {

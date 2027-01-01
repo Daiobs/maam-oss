@@ -1253,6 +1253,35 @@ fn resolve_target_account<'a>(
   exclude_video_cooldown: bool,
   now_ms: u64,
 ) -> Result<&'a AccountRecord, String> {
+  resolve_target_account_with_load(
+    accounts,
+    proxy_pools,
+    account_uuid,
+    alias,
+    provider_id,
+    proxy_pool_id,
+    proxy_pool_name,
+    group_name,
+    exclude_video_cooldown,
+    now_ms,
+    None,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_target_account_with_load<'a>(
+  accounts: &'a [AccountRecord],
+  proxy_pools: &[ProxyPool],
+  account_uuid: Option<&str>,
+  alias: Option<&str>,
+  provider_id: Option<&str>,
+  proxy_pool_id: Option<&str>,
+  proxy_pool_name: Option<&str>,
+  group_name: Option<&str>,
+  exclude_video_cooldown: bool,
+  now_ms: u64,
+  active_mcp_counts: Option<&HashMap<String, u32>>,
+) -> Result<&'a AccountRecord, String> {
   if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
     return accounts
       .iter()
@@ -1334,10 +1363,26 @@ fn resolve_target_account<'a>(
     } else {
       0u8
     };
+    let failover_rank = if a
+      .proxy_pool_id
+      .as_deref()
+      .and_then(|pid| crate::proxy_failover::get_account_runtime_state(pid, &a.uuid))
+      .is_some_and(|rt| rt.failover_active)
+    {
+      1u8
+    } else {
+      0u8
+    };
+    let active_tasks = active_mcp_counts
+      .and_then(|m| m.get(&a.uuid))
+      .copied()
+      .unwrap_or(0);
     let remaining_pct = a.quota_percent.unwrap_or(50);
     (
       online_rank,
       cooled_rank,
+      failover_rank,
+      active_tasks,
       std::cmp::Reverse(remaining_pct),
       a.created_at_ms,
     )
@@ -1355,8 +1400,9 @@ fn load_local_attachments_for_mcp(
   if arr.is_empty() {
     return Ok(None);
   }
-  if arr.len() > 6 {
-    return Err("单次最多附加 6 个文件".to_string());
+  let max_count = if prefer_local_stream { 12 } else { 6 };
+  if arr.len() > max_count {
+    return Err(format!("单次最多附加 {max_count} 个文件"));
   }
   let max_bytes: u64 = if prefer_local_stream {
     200 * 1024 * 1024
@@ -1475,11 +1521,16 @@ fn insert_and_evict_mcp_task_locked(
     let mut completed: Vec<(String, u64)> = Vec::new();
     let mut inflight: Vec<(String, u64)> = Vec::new();
     for (k, v) in guard.iter() {
-      let is_inflight = v
+      let is_protected = v
         .isolated_state
         .as_ref()
-        .is_some_and(|st_arc| st_arc.try_lock().map(|st| !st.done).unwrap_or(true));
-      if is_inflight {
+        .is_some_and(|st_arc| {
+          st_arc
+            .try_lock()
+            .map(|st| !st.done || st.status == GroupReplyStatus::WaitingApproval)
+            .unwrap_or(true)
+        });
+      if is_protected {
         inflight.push((k.clone(), v.created_at_ms));
       } else {
         completed.push((k.clone(), v.created_at_ms));
@@ -1812,6 +1863,13 @@ async fn execute_diehao_mcp_tool_with_exclude(
       } else {
         let (accounts, _providers, proxy_pools, external_agents) =
           mgr.get_accounts_and_pools_for_mcp().await;
+        let active_counts = if uid_arg.map(str::trim).is_none_or(str::is_empty)
+          && alias_arg.map(str::trim).is_none_or(str::is_empty)
+        {
+          Some(headless::count_active_mcp_tasks_by_account(tasks).await)
+        } else {
+          None
+        };
         if !has_pool_or_group_scope {
           if let Some(ext) =
             resolve_external_target_account(&external_agents, uid_arg, alias_arg, pid_arg)
@@ -1819,7 +1877,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             let ek = ext.account_key();
             (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
           } else {
-            let acc = resolve_target_account(
+            let acc = resolve_target_account_with_load(
               &accounts,
               &proxy_pools,
               uid_arg,
@@ -1830,6 +1888,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
               group_name_arg,
               exclude_video_cooldown,
               now_epoch_ms(),
+              active_counts.as_ref(),
             )?;
             let ak = crate::storage::AccountKey {
               provider_id: acc.provider_id.clone(),
@@ -1841,7 +1900,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
           }
         } else {
-          let acc = resolve_target_account(
+          let acc = resolve_target_account_with_load(
             &accounts,
             &proxy_pools,
             uid_arg,
@@ -1852,6 +1911,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             group_name_arg,
             exclude_video_cooldown,
             now_epoch_ms(),
+            active_counts.as_ref(),
           )?;
           let ak = crate::storage::AccountKey {
             provider_id: acc.provider_id.clone(),
@@ -1887,6 +1947,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let request_node_id_arg = headless::normalize_mcp_request_node_id(
         args.get("request_node_id").and_then(|v| v.as_str()),
       )?;
+      let raw_prompt_arg = args.get("raw_prompt").and_then(|v| v.as_bool());
       let use_isolated_muse_lane = headless::validate_isolated_session_args(
         &pid,
         explicit_account,
@@ -1894,7 +1955,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
         request_node_id_arg.as_deref(),
         explicit_new_session,
         new_session,
-      )?;
+      )? && !(raw_prompt_arg == Some(false)
+        && session_id_arg.is_none()
+        && request_node_id_arg.is_none());
       let attachments = load_local_attachments_for_mcp(args, use_isolated_muse_lane)?;
       if use_isolated_muse_lane {
         return headless::execute_isolated_muse_ask_or_start(
@@ -2006,21 +2069,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         tokio::time::sleep(Duration::from_millis(500)).await;
       }
     }
-    "diehao_get_task" => {
-      let task_id = args
-        .get("task_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
-      let rec = tasks
-        .lock()
-        .await
-        .get(task_id)
-        .cloned()
-        .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
-      Ok(snapshot_task_result(app, mgr, &rec).await)
-    }
+    "diehao_get_task" => headless::exec_get_task(app, mgr, tasks, args).await,
     "diehao_list_groups" => {
       let snap = mgr.get_snapshot().await;
       let groups: Vec<Value> = snap
@@ -2645,7 +2694,13 @@ impl LocalMcpServerRuntime {
                 if let Ok(mut err_g) = rt.last_error.lock() {
                   *err_g = Some(format!("MCP 服务接收连接失败: {err}"));
                 }
-                break;
+                crate::observability::log_event(
+                  "WARN",
+                  "mcp",
+                  &format!("accept error (backing off 100ms): {err}"),
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
               }
             }
           }
@@ -2931,7 +2986,17 @@ async fn handle_local_mcp_http(
       }),
       "tools/list" => {
         let mut all_tools = diehao_tools_to_mcp_list();
-        all_tools.extend(desktop_tools_to_mcp_list());
+        #[cfg(not(has_local_extensions))]
+        {
+          all_tools.retain(|t| {
+            !t.get("name")
+              .and_then(|v| v.as_str())
+              .is_some_and(|n| n.starts_with("diehao_studio_"))
+          });
+        }
+        if mgr.get_computer_use_settings().await.enabled {
+          all_tools.extend(desktop_tools_to_mcp_list());
+        }
         json!({
           "jsonrpc": "2.0",
           "id": id,
@@ -3142,7 +3207,7 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 21);
     for expected in [
       "diehao_list_accounts",
       "diehao_list_proxy_pools",
@@ -3152,6 +3217,9 @@ mod tests {
       "diehao_get_tasks",
       "diehao_cancel_task",
       "diehao_create_session",
+      "diehao_list_sessions",
+      "diehao_delete_session",
+      "diehao_read_workspace_file",
       "diehao_get_session_turn",
       "diehao_resolve_session_approval",
       "diehao_list_groups",

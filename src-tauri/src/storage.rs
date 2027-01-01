@@ -1612,6 +1612,16 @@ pub struct DirectApprovalRequest {
   pub input_mode: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub input_placeholder: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub approval_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub tool_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub target_host: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub observed_command: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub connector_slug: Option<String>,
   pub summary: String,
   #[serde(default)]
   pub options: Vec<DirectApprovalOption>,

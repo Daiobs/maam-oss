@@ -7,7 +7,10 @@ use std::time::Duration;
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> = OnceLock::new();
+const MAX_PROTOCOL_CLIENT_CACHE_ENTRIES: usize = 256;
+
+static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), (reqwest::Client, u64)>>> =
+  OnceLock::new();
 
 pub type SubmissionCheckpoint<'a, Receipt> =
   &'a (dyn Fn(Receipt) -> futures_util::future::BoxFuture<'a, Result<(), String>> + Send + Sync);
@@ -287,19 +290,28 @@ pub fn build_protocol_http_client(
   }
   let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
   let cache_key = (effective.as_str().to_string(), timeout_secs);
+  let now = crate::storage::now_ms();
   let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-  if let Ok(guard) = cache.lock() {
-    if let Some(existing) = guard.get(&cache_key) {
+  if let Ok(mut guard) = cache.lock() {
+    if let Some((existing, last_used)) = guard.get_mut(&cache_key) {
+      *last_used = now;
       return Ok(existing.clone());
     }
   }
 
   let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
   if let Ok(mut guard) = cache.lock() {
-    if guard.len() > 32 {
-      guard.clear();
+    while guard.len() >= MAX_PROTOCOL_CLIENT_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
+      let Some(oldest_key) = guard
+        .iter()
+        .min_by_key(|(_, (_, ts))| *ts)
+        .map(|(k, _)| k.clone())
+      else {
+        break;
+      };
+      guard.remove(&oldest_key);
     }
-    guard.insert(cache_key, built.clone());
+    guard.insert(cache_key, (built.clone(), now));
   }
   Ok(built)
 }

@@ -1098,6 +1098,11 @@ where
           allow_always_scope: None,
           input_mode: None,
           input_placeholder: None,
+          approval_type: None,
+          tool_name: None,
+          target_host: None,
+          observed_command: None,
+          connector_slug: None,
           summary: format!("{step_lbl}：{summary}"),
           options: vec![
             DirectApprovalOption {
@@ -1307,6 +1312,11 @@ where
         allow_always_scope: None,
         input_mode: None,
         input_placeholder: None,
+        approval_type: None,
+        tool_name: None,
+        target_host: None,
+        observed_command: None,
+        connector_slug: None,
         summary: format!("已执行 {step} 步，任务尚未完成，是否继续？"),
         options: vec![
           DirectApprovalOption {

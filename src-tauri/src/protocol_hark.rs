@@ -600,6 +600,11 @@ fn extract_hark_pending_approval_inner(
               allow_always_scope: None,
               input_mode: None,
               input_placeholder: None,
+              approval_type: None,
+              tool_name: None,
+              target_host: None,
+              observed_command: None,
+              connector_slug: None,
               summary,
               options,
             });

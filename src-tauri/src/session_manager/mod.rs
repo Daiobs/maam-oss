@@ -760,7 +760,9 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     return true;
   }
   let hint = approval.display_hint.as_deref().unwrap_or("");
-  let combined = format!("{} {}", approval.summary, hint);
+  let cmd = approval.observed_command.as_deref().unwrap_or("");
+  let tool = approval.tool_name.as_deref().unwrap_or("");
+  let combined = format!("{} {} {} {}", approval.summary, hint, cmd, tool);
   let cjk_terms = [
     "删除",
     "移除",
@@ -815,6 +817,15 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "account_delete",
     "rm -rf",
     "format_disk",
+    "git push --force",
+    "git push -f",
+    "drop table",
+    "drop database",
+    "truncate table",
+    "mkfs",
+    "shred",
+    "chmod -r",
+    "chown -r",
   ];
   ascii_terms
     .iter()
@@ -1006,6 +1017,97 @@ pub(crate) fn is_positive_approval_decision(raw: &str) -> bool {
     || stripped.contains("提交")
 }
 
+pub(crate) fn pick_protocol_auto_approve_decision_once_only(
+  provider_id: &ProviderId,
+  approval: &DirectApprovalRequest,
+) -> Option<String> {
+  if is_dangerous_protocol_approval(approval) {
+    return None;
+  }
+  if !(provider_id.is_muse() || provider_id.is_hark()) {
+    return None;
+  }
+  let is_permanent_label = |label: &str| -> bool {
+    let lbl_low = label.trim().to_ascii_lowercase();
+    label.contains("永久")
+      || label.contains("始终")
+      || label.contains("总是")
+      || lbl_low.contains("always")
+      || lbl_low.contains("forever")
+      || lbl_low.contains("permanent")
+  };
+  for target in [
+    "allow_once",
+    "approve_once",
+    "allow_this_time",
+    "allow_session",
+    "approve_session",
+    "allow_conversation",
+    "allow",
+    "approve",
+    "grant",
+    "accept",
+    "confirm",
+  ] {
+    if let Some(opt) = approval.options.iter().find(|o| {
+      !o.destructive
+        && !is_negative_approval_decision(&o.label)
+        && !is_permanent_label(&o.label)
+        && o.decision.trim().eq_ignore_ascii_case(target)
+    }) {
+      return Some(opt.decision.clone());
+    }
+  }
+  if let Some(opt) = approval.options.iter().find(|o| {
+    if o.destructive
+      || is_negative_approval_decision(&o.label)
+      || is_negative_approval_decision(&o.decision)
+      || is_permanent_label(&o.label)
+    {
+      return false;
+    }
+    let dec_low = o.decision.trim().to_ascii_lowercase();
+    let lbl_low = o.label.trim().to_ascii_lowercase();
+    let is_permanent_or_scoped = dec_low.contains("always")
+      || dec_low.contains("forever")
+      || dec_low.contains("permanent")
+      || dec_low.contains("domain")
+      || dec_low.contains("host")
+      || dec_low.contains("project")
+      || dec_low.contains("entity");
+    if is_permanent_or_scoped {
+      return false;
+    }
+    matches!(
+      dec_low.as_str(),
+      "allow"
+        | "allow_once"
+        | "allow_session"
+        | "approve"
+        | "approve_once"
+        | "approve_session"
+        | "yes"
+        | "ok"
+        | "continue"
+        | "confirm"
+        | "accept"
+    ) || o.label.contains("允许")
+      || o.label.contains("同意")
+      || o.label.contains("确认")
+      || o.label.contains("继续")
+      || o.label.contains("批准")
+      || lbl_low == "yes"
+      || lbl_low == "ok"
+      || lbl_low == "continue"
+  }) {
+    return Some(opt.decision.clone());
+  }
+  if approval.options.is_empty() && provider_id.is_muse() {
+    return Some("allow_once".to_string());
+  }
+  None
+}
+
 pub(crate) fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
@@ -1090,7 +1192,7 @@ pub(crate) fn pick_protocol_auto_approve_decision(
     }
     let dec_low = o.decision.trim().to_ascii_lowercase();
     let lbl_low = o.label.trim().to_ascii_lowercase();
-    (dec_low == "allow"
+    dec_low == "allow"
       || dec_low.starts_with("allow_")
       || dec_low == "approve"
       || dec_low.starts_with("approve_")
@@ -1102,7 +1204,7 @@ pub(crate) fn pick_protocol_auto_approve_decision(
       || o.label.contains("批准")
       || lbl_low == "yes"
       || lbl_low == "ok"
-      || lbl_low == "continue")
+      || lbl_low == "continue"
   }) {
     return Some(opt.decision.clone());
   }
@@ -2343,7 +2445,10 @@ impl SessionManager {
 
         let targets: Vec<(AccountKey, Option<Url>)> = targets
           .into_iter()
-          .filter(|(k, _)| !resolving_muse_accounts.contains(k))
+          .filter(|(k, _)| {
+            !resolving_muse_accounts.contains(k)
+              && !crate::protocol_muse::has_active_headless_manual_approval_for_account(&k.uuid)
+          })
           .collect();
         if targets.is_empty() {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -2373,7 +2478,8 @@ impl SessionManager {
             }
             match tokio::time::timeout(
               std::time::Duration::from_secs(timeout_secs),
-              crate::protocol_muse::poll_and_decide_pending_approvals(
+              crate::protocol_muse::poll_and_decide_pending_approvals_for_account(
+                Some(&key.uuid),
                 proxy_url.as_ref(),
                 &cookie_header,
                 pick_muse_auto_approve_decision,

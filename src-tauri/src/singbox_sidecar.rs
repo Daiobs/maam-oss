@@ -2288,7 +2288,7 @@ pub fn collect_active_pool_nodes_for_accounts<'a>(
   accounts: &[crate::storage::AccountRecord],
 ) -> Vec<&'a SubscriptionNode> {
   #[cfg(desktop)]
-  const MAX_ACTIVE_NODES_PER_POOL: usize = 64;
+  const MAX_ACTIVE_NODES_PER_POOL: usize = 160;
   #[cfg(not(desktop))]
   const MAX_ACTIVE_NODES_PER_POOL: usize = 24;
 
@@ -2322,7 +2322,7 @@ pub fn collect_active_pool_nodes_owned(
   accounts: &[crate::storage::AccountRecord],
 ) -> Vec<SubscriptionNode> {
   #[cfg(desktop)]
-  const MAX_ACTIVE_NODES_PER_POOL: usize = 64;
+  const MAX_ACTIVE_NODES_PER_POOL: usize = 160;
   #[cfg(not(desktop))]
   const MAX_ACTIVE_NODES_PER_POOL: usize = 24;
 

@@ -3,6 +3,677 @@ use std::sync::Weak;
 
 static MUSE_ISOLATED_SESSION_LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
   OnceLock::new();
+static HEADLESS_MANUAL_APPROVAL_ACCOUNTS: OnceLock<Mutex<HashMap<String, usize>>> =
+  OnceLock::new();
+static HEADLESS_MANUAL_ACTIVE_SESSIONS: OnceLock<Mutex<HashMap<String, usize>>> =
+  OnceLock::new();
+static HEADLESS_MANUAL_WAITING_SESSIONS: OnceLock<Mutex<HashMap<String, Instant>>> =
+  OnceLock::new();
+static HEADLESS_MANUAL_WAITING_APPROVALS: OnceLock<Mutex<HashMap<String, Instant>>> =
+  OnceLock::new();
+
+const HEADLESS_MANUAL_WAITING_TTL: Duration = Duration::from_secs(1800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuseAutoApprovePolicy {
+  Off,
+  SafeOnce,
+  SafeAlways,
+}
+
+impl MuseAutoApprovePolicy {
+  pub(crate) fn from_opt_str_and_bool(
+    policy_str: Option<&str>,
+    auto_approve_bool: Option<bool>,
+    default_auto_approve: bool,
+  ) -> Result<Self, String> {
+    if let Some(raw) = policy_str.map(str::trim).filter(|s| !s.is_empty()) {
+      return match raw.to_ascii_lowercase().as_str() {
+        "off" | "manual" | "none" | "false" => Ok(Self::Off),
+        "safe_once" | "once" => Ok(Self::SafeOnce),
+        "safe_always" | "always" => Ok(Self::SafeAlways),
+        other => Err(format!(
+          "不支持的 auto_approve_policy「{other}」（仅支持 off / safe_once / safe_always）"
+        )),
+      };
+    }
+    let enabled = auto_approve_bool.unwrap_or(default_auto_approve);
+    if enabled {
+      // Safe default: prevent automatic permanent VM-wide allow_always pollution unless explicitly requested.
+      Ok(Self::SafeOnce)
+    } else {
+      Ok(Self::Off)
+    }
+  }
+}
+
+fn epoch_now_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MuseActivitySnapshot {
+  pub phase: String,
+  pub activity_code: Option<String>,
+  pub active_subagents: u64,
+  pub active_tool: Option<String>,
+  pub last_event_at_ms: u64,
+}
+
+impl Default for MuseActivitySnapshot {
+  fn default() -> Self {
+    Self {
+      phase: "queued".to_string(),
+      activity_code: None,
+      active_subagents: 0,
+      active_tool: None,
+      last_event_at_ms: epoch_now_ms(),
+    }
+  }
+}
+
+#[derive(Debug)]
+pub(crate) struct MuseActivitySink {
+  inner: Mutex<MuseActivitySnapshot>,
+}
+
+impl MuseActivitySink {
+  pub(crate) fn new(initial_phase: &str) -> Self {
+    Self {
+      inner: Mutex::new(MuseActivitySnapshot {
+        phase: initial_phase.to_string(),
+        activity_code: None,
+        active_subagents: 0,
+        active_tool: None,
+        last_event_at_ms: epoch_now_ms(),
+      }),
+    }
+  }
+
+  pub(crate) fn snapshot(&self) -> MuseActivitySnapshot {
+    self
+      .inner
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .clone()
+  }
+
+  pub(crate) fn set_phase(&self, phase: &str) {
+    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.phase = phase.to_string();
+    if matches!(phase, "done" | "error" | "waiting_approval") {
+      g.active_tool = None;
+      g.active_subagents = 0;
+    }
+    g.last_event_at_ms = epoch_now_ms();
+  }
+
+  pub(crate) fn update_stream_activity(
+    &self,
+    phase: &str,
+    activity_code: Option<&str>,
+    active_subagents: Option<u64>,
+    active_tool: Option<Option<&str>>,
+  ) {
+    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    g.phase = phase.to_string();
+    if let Some(code) = activity_code {
+      let clean = code.trim();
+      g.activity_code = (!clean.is_empty()).then(|| clean.to_string());
+    }
+    if let Some(sub) = active_subagents {
+      g.active_subagents = sub;
+    }
+    if let Some(tool_opt) = active_tool {
+      g.active_tool = tool_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    }
+    g.last_event_at_ms = epoch_now_ms();
+  }
+}
+
+pub(super) struct HeadlessManualApprovalAccountGuard {
+  account_key: Option<String>,
+}
+
+impl HeadlessManualApprovalAccountGuard {
+  pub(super) fn acquire(account_uuid: &str, enabled: bool) -> Self {
+    let clean = account_uuid.trim().to_ascii_lowercase();
+    if !enabled || clean.is_empty() {
+      return Self { account_key: None };
+    }
+    let map = HEADLESS_MANUAL_APPROVAL_ACCOUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(clean.clone()).or_insert(0) += 1;
+    Self {
+      account_key: Some(clean),
+    }
+  }
+}
+
+impl Drop for HeadlessManualApprovalAccountGuard {
+  fn drop(&mut self) {
+    let Some(ref key) = self.account_key else {
+      return;
+    };
+    if let Some(map) = HEADLESS_MANUAL_APPROVAL_ACCOUNTS.get() {
+      let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+      if let Some(cnt) = g.get_mut(key) {
+        if *cnt <= 1 {
+          g.remove(key);
+        } else {
+          *cnt -= 1;
+        }
+      }
+    }
+  }
+}
+
+pub(super) struct HeadlessManualApprovalSessionGuard {
+  session_id: Option<String>,
+}
+
+impl HeadlessManualApprovalSessionGuard {
+  pub(super) fn acquire(session_id: &str, enabled: bool) -> Self {
+    let clean = session_id.trim().to_string();
+    if !enabled || clean.is_empty() {
+      return Self { session_id: None };
+    }
+    let map = HEADLESS_MANUAL_ACTIVE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(clean.clone()).or_insert(0) += 1;
+    Self {
+      session_id: Some(clean),
+    }
+  }
+}
+
+impl Drop for HeadlessManualApprovalSessionGuard {
+  fn drop(&mut self) {
+    let Some(ref sid) = self.session_id else {
+      return;
+    };
+    if let Some(map) = HEADLESS_MANUAL_ACTIVE_SESSIONS.get() {
+      let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+      if let Some(cnt) = g.get_mut(sid) {
+        if *cnt <= 1 {
+          g.remove(sid);
+        } else {
+          *cnt -= 1;
+        }
+      }
+    }
+  }
+}
+
+pub(crate) fn has_active_headless_manual_approval_for_account(account_uuid: &str) -> bool {
+  let clean = account_uuid.trim().to_ascii_lowercase();
+  if clean.is_empty() {
+    return false;
+  }
+  HEADLESS_MANUAL_APPROVAL_ACCOUNTS
+    .get()
+    .and_then(|map| map.lock().ok())
+    .and_then(|g| g.get(&clean).copied())
+    .is_some_and(|cnt| cnt > 0)
+}
+
+fn insert_bounded_waiting_map(map: &Mutex<HashMap<String, Instant>>, key: String, now: Instant) {
+  let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+  g.retain(|_, ts| ts.elapsed() < HEADLESS_MANUAL_WAITING_TTL);
+  while g.len() >= 512 && !g.contains_key(&key) {
+    if let Some(oldest) = g.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+      g.remove(&oldest);
+    } else {
+      break;
+    }
+  }
+  g.insert(key, now);
+}
+
+pub(crate) fn mark_headless_manual_waiting_approval(
+  session_id: Option<&str>,
+  approval_id: Option<&str>,
+) {
+  let now = Instant::now();
+  if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let map = HEADLESS_MANUAL_WAITING_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    insert_bounded_waiting_map(map, sid.to_string(), now);
+  }
+  if let Some(aid) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let map = HEADLESS_MANUAL_WAITING_APPROVALS.get_or_init(|| Mutex::new(HashMap::new()));
+    insert_bounded_waiting_map(map, aid.to_string(), now);
+  }
+}
+
+pub(crate) fn clear_headless_manual_waiting_approval(
+  session_id: Option<&str>,
+  approval_id: Option<&str>,
+) {
+  if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(map) = HEADLESS_MANUAL_WAITING_SESSIONS.get() {
+      if let Ok(mut g) = map.lock() {
+        g.remove(sid);
+      }
+    }
+  }
+  if let Some(aid) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(map) = HEADLESS_MANUAL_WAITING_APPROVALS.get() {
+      if let Ok(mut g) = map.lock() {
+        g.remove(aid);
+      }
+    }
+  }
+}
+
+fn is_session_manual_approval_protected(sid: &str) -> bool {
+  if sid.is_empty() {
+    return false;
+  }
+  if let Some(map) = HEADLESS_MANUAL_ACTIVE_SESSIONS.get() {
+    if let Ok(g) = map.lock() {
+      if g.get(sid).copied().unwrap_or(0) > 0 {
+        return true;
+      }
+    }
+  }
+  if let Some(map) = HEADLESS_MANUAL_WAITING_SESSIONS.get() {
+    if let Ok(mut g) = map.lock() {
+      g.retain(|_, ts| ts.elapsed() < HEADLESS_MANUAL_WAITING_TTL);
+      if g.contains_key(sid) {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+pub(super) fn is_headless_manual_approval_protected_for_sessions(
+  approval_id: &str,
+  session_ids: &[String],
+  fallback_session_id: Option<&str>,
+) -> bool {
+  let aid = approval_id.trim();
+  if !aid.is_empty() {
+    if let Some(map) = HEADLESS_MANUAL_WAITING_APPROVALS.get() {
+      if let Ok(mut g) = map.lock() {
+        g.retain(|_, ts| ts.elapsed() < HEADLESS_MANUAL_WAITING_TTL);
+        if g.contains_key(aid) {
+          return true;
+        }
+      }
+    }
+  }
+  for sid in session_ids {
+    if is_session_manual_approval_protected(sid.trim()) {
+      return true;
+    }
+  }
+  if let Some(sid) = fallback_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if is_session_manual_approval_protected(sid) {
+      return true;
+    }
+  }
+  false
+}
+
+#[cfg(test)]
+pub(super) fn is_headless_manual_approval_protected(
+  approval_id: &str,
+  session_id: Option<&str>,
+) -> bool {
+  is_headless_manual_approval_protected_for_sessions(approval_id, &[], session_id)
+}
+
+pub(crate) fn sanitize_muse_workspace_rel_path(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return Err("缺少必填参数 remote_path".to_string());
+  }
+  if trimmed.len() > 512 {
+    return Err("remote_path 路径过长（上限 512 字符）".to_string());
+  }
+  if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    return Err("remote_path 包含非法控制字符".to_string());
+  }
+  let normalized = trimmed.replace('\\', "/");
+  let stripped = normalized
+    .strip_prefix("sandbox://")
+    .unwrap_or(&normalized)
+    .trim_start_matches('/');
+  let stripped = stripped
+    .strip_prefix("home/hatch/")
+    .unwrap_or(stripped)
+    .trim_start_matches('/');
+  if stripped.contains(':') || stripped.contains('%') || stripped.starts_with('~') {
+    return Err("remote_path 包含不允许的协议、盘符或编码转义字符".to_string());
+  }
+  let mut segs: Vec<&str> = Vec::new();
+  for seg in stripped.split('/') {
+    if seg.is_empty() {
+      continue;
+    }
+    if seg == "." || seg == ".." {
+      return Err("remote_path 禁止路径穿越（. / ..）".to_string());
+    }
+    segs.push(seg);
+  }
+  if segs.len() < 2 || segs[0] != "workspace" {
+    return Err("remote_path 必须位于 workspace/ 目录内（例如 workspace/report.json）".to_string());
+  }
+  Ok(segs.join("/"))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MuseWorkspaceFileResult {
+  pub remote_path: String,
+  pub name: String,
+  pub mime_type: Option<String>,
+  pub bytes: Vec<u8>,
+}
+
+pub(crate) async fn list_isolated_muse_sessions(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  limit: usize,
+  include_deleted: bool,
+) -> Result<Value, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let clamped = limit.clamp(1, 200);
+  let client = build_protocol_http_client(proxy_url, 25)?;
+  let mut conn =
+    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+  let (st, list_val) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/api/session/list", &[], Duration::from_secs(12))
+    .await?;
+  if st == 401 || st == 403 {
+    return Err("Muse 登录已过期".to_string());
+  }
+  if !(200..300).contains(&st) {
+    let detail = format_muse_fs_error_detail(&list_val);
+    return Err(if detail.is_empty() {
+      format!("拉取 Muse 会话列表失败 (HTTP {st})")
+    } else {
+      format!("拉取 Muse 会话列表失败 (HTTP {st}): {detail}")
+    });
+  }
+  let root = unwrap_muse_api_result(&list_val)
+    .map_err(|detail| format!("拉取 Muse 会话列表失败: {detail}"))?;
+  let rows = root
+    .get("sessions")
+    .or_else(|| root.get("data").and_then(|d| d.get("sessions")))
+    .and_then(|v| v.as_array())
+    .or_else(|| root.as_array())
+    .cloned()
+    .unwrap_or_default();
+  let mut sessions = Vec::new();
+  for row in rows {
+    let deleted = row.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+    if deleted && !include_deleted {
+      continue;
+    }
+    let Some(sid) = extract_muse_session_id(&row) else {
+      continue;
+    };
+    let title = row
+      .get("title")
+      .or_else(|| row.get("name"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    let created_at = row.get("created_at").or_else(|| row.get("createdAt")).cloned();
+    let updated_at = row.get("updated_at").or_else(|| row.get("updatedAt")).cloned();
+    let lifecycle = row.get("lifecycle").and_then(|v| v.as_str()).map(ToString::to_string);
+    let origin = row.get("origin").and_then(|v| v.as_str()).map(ToString::to_string);
+    let status = row.get("status").and_then(|v| v.as_str()).map(ToString::to_string);
+    sessions.push(serde_json::json!({
+      "session_id": sid,
+      "title": title,
+      "created_at": created_at,
+      "updated_at": updated_at,
+      "lifecycle": lifecycle,
+      "origin": origin,
+      "status": status,
+      "deleted": deleted,
+    }));
+    if sessions.len() >= clamped {
+      break;
+    }
+  }
+  let has_more = root
+    .get("has_more")
+    .or_else(|| root.get("hasMore"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+  Ok(serde_json::json!({
+    "count": sessions.len(),
+    "has_more": has_more,
+    "sessions": sessions,
+  }))
+}
+
+fn validate_muse_session_id_path_safe(raw: &str) -> Result<String, String> {
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return Err("缺少必填参数 session_id".to_string());
+  }
+  if clean.len() > 128
+    || clean == "."
+    || clean == ".."
+    || clean.contains('/')
+    || clean.contains('\\')
+    || clean.bytes().any(|b| b < 0x20 || b == 0x7f)
+  {
+    return Err("session_id 包含非法路径或控制字符".to_string());
+  }
+  Ok(clean.to_string())
+}
+
+pub(crate) async fn delete_isolated_muse_session(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: &str,
+) -> Result<Value, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let clean_sid_owned = validate_muse_session_id_path_safe(session_id)?;
+  let clean_sid = clean_sid_owned.as_str();
+  let client = build_protocol_http_client(proxy_url, 25)?;
+  let mut conn =
+    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+  let body_simple = serde_json::json!({ "session_id": clean_sid }).to_string();
+  let body_rpc = serde_json::json!({
+    "method": "/api/session/delete",
+    "params": { "session_id": clean_sid }
+  })
+  .to_string();
+  let encoded_sid = percent_encode_path_segment(clean_sid);
+  let delete_path = format!("/api/session/{encoded_sid}");
+  let attempts: [(&str, &str, &[u8]); 3] = [
+    ("POST", "/session/delete", body_simple.as_bytes()),
+    ("POST", "/api/session/delete", body_rpc.as_bytes()),
+    ("DELETE", delete_path.as_str(), &[]),
+  ];
+  let mut last_status = 0u64;
+  let mut last_detail = String::new();
+  for (verb, path, body) in attempts {
+    match conn
+      .unary_json(SERVICE_DAEMON, verb, path, body, Duration::from_secs(12))
+      .await
+    {
+      Ok((st, _)) if st == 401 || st == 403 => {
+        return Err("Muse 登录已过期".to_string());
+      }
+      Ok((st, val)) if (200..300).contains(&st) => {
+        if let Err(detail) = unwrap_muse_api_result(&val) {
+          if is_muse_session_not_found_error(&detail) {
+            return Err(format!("指定 Muse 会话不存在或已删除 (session_not_found): {detail}"));
+          }
+          last_status = st;
+          last_detail = detail;
+          continue;
+        }
+        return Ok(serde_json::json!({
+          "ok": true,
+          "deleted": true,
+          "session_id": clean_sid,
+          "endpoint": path,
+        }));
+      }
+      Ok((st, val)) => {
+        let detail = format_muse_fs_error_detail(&val);
+        if is_muse_session_not_found_error(&detail) {
+          return Err(format!("指定 Muse 会话不存在或已删除 (session_not_found): {detail}"));
+        }
+        last_status = st;
+        last_detail = detail;
+      }
+      Err(err) => {
+        return Err(format!("删除 Muse 会话连接失败: {err}"));
+      }
+    }
+  }
+  Err(if last_detail.is_empty() {
+    format!("Muse Daemon 暂不支持远端删除会话或返回 HTTP {last_status}")
+  } else {
+    format!("Muse Daemon 删除会话失败 (HTTP {last_status}): {last_detail}")
+  })
+}
+
+pub(crate) async fn read_isolated_muse_workspace_file(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  raw_remote_path: &str,
+  max_bytes: usize,
+) -> Result<MuseWorkspaceFileResult, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let rel = sanitize_muse_workspace_rel_path(raw_remote_path)?;
+  let clamped_max = max_bytes.clamp(1024, MUSE_MAX_LOCAL_STREAM_BYTES as usize);
+  let client = build_protocol_http_client(proxy_url, 25)?;
+  let mut conn =
+    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+  let encoded_rel = rel
+    .split('/')
+    .filter(|seg| !seg.is_empty())
+    .map(percent_encode_path_segment)
+    .collect::<Vec<_>>()
+    .join("/");
+  let raw_endpoint = format!("/fs/raw/{encoded_rel}");
+  let total_timeout = if clamped_max > 50 * 1024 * 1024 {
+    Duration::from_secs(240)
+  } else {
+    Duration::from_secs(120)
+  };
+  let mut last_err: String;
+  match conn
+    .unary_raw_with_idle_timeout(
+      SERVICE_DAEMON,
+      "GET",
+      &raw_endpoint,
+      &[],
+      Duration::from_secs(30),
+      total_timeout,
+    )
+    .await
+  {
+    Ok((st, _)) if st == 401 || st == 403 => return Err("Muse 登录已过期".to_string()),
+    Ok((st, bytes)) if (200..300).contains(&st) => {
+      if bytes.len() > clamped_max {
+        return Err(format!(
+          "远端文件体积 ({} bytes) 超过上限 ({clamped_max} bytes)",
+          bytes.len()
+        ));
+      }
+      if let Some((payload, magic_mime)) = extract_muse_raw_file_bytes(bytes, clamped_max) {
+        let name = rel.rsplit('/').next().unwrap_or("file").to_string();
+        let mime_type = magic_mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
+        return Ok(MuseWorkspaceFileResult {
+          remote_path: rel,
+          name,
+          mime_type,
+          bytes: payload,
+        });
+      }
+      last_err = format!("远端文件为空: {rel}");
+    }
+    Ok((404, _)) => return Err(format!("远端工作区文件不存在 (HTTP 404): {rel}")),
+    Ok((st, _)) => {
+      last_err = format!("GET {raw_endpoint} 返回 HTTP {st}");
+    }
+    Err(err) => return Err(format!("读取远端工作区文件失败: {err}")),
+  }
+  let abs_fs_path = format!("/{rel}");
+  for candidate_path in [&abs_fs_path, &rel] {
+    let read_body = serde_json::json!({ "path": candidate_path }).to_string();
+    match conn
+      .unary_raw_with_idle_timeout(
+        SERVICE_DAEMON,
+        "POST",
+        "/fs/read",
+        read_body.as_bytes(),
+        Duration::from_secs(30),
+        total_timeout,
+      )
+      .await
+    {
+      Ok((st, _)) if st == 401 || st == 403 => return Err("Muse 登录已过期".to_string()),
+      Ok((st, bytes)) if (200..300).contains(&st) => {
+        if let Some((payload, mime)) = extract_muse_fs_read_envelope_bytes(bytes, clamped_max) {
+          let name = rel.rsplit('/').next().unwrap_or("file").to_string();
+          let mime_type = mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
+          return Ok(MuseWorkspaceFileResult {
+            remote_path: rel.clone(),
+            name,
+            mime_type,
+            bytes: payload,
+          });
+        }
+      }
+      Ok((404, _)) => return Err(format!("远端工作区文件不存在 (HTTP 404): {rel}")),
+      Ok((st, _)) => {
+        last_err = format!("POST /fs/read 返回 HTTP {st}");
+      }
+      Err(err) => return Err(format!("读取远端工作区文件失败: {err}")),
+    }
+  }
+  Err(if last_err.is_empty() {
+    format!("读取远端工作区文件失败: {rel}")
+  } else {
+    last_err
+  })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MuseStrictTurnStatus {
@@ -129,17 +800,17 @@ pub(super) async fn verify_muse_session_exists_in_list(
   Ok(muse_session_list_contains(&list_val, session_id))
 }
 
-struct StrictTurnAnalysis {
-  found: bool,
-  is_latest_turn: bool,
-  still_in_progress: bool,
-  text: String,
-  cands: Vec<MuseMediaCandidate>,
-  history_event_count: usize,
-  history_truncated: bool,
+pub(super) struct StrictTurnAnalysis {
+  pub(super) found: bool,
+  pub(super) is_latest_turn: bool,
+  pub(super) still_in_progress: bool,
+  pub(super) text: String,
+  pub(super) cands: Vec<MuseMediaCandidate>,
+  pub(super) history_event_count: usize,
+  pub(super) history_truncated: bool,
 }
 
-fn analyze_strict_muse_history_turn(
+pub(super) fn analyze_strict_muse_history_turn(
   hist_val: &Value,
   request_node_id: &str,
   history_limit: usize,
@@ -198,6 +869,7 @@ fn analyze_strict_muse_history_turn(
 }
 
 pub(crate) async fn inspect_isolated_muse_session_turn(
+  account_uuid: &str,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   session_id: &str,
@@ -221,7 +893,8 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     Ok(c) => c,
     Err(e) => return MuseStrictTurnOutcome::TransportError(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn =
+    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return MuseStrictTurnOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return MuseStrictTurnOutcome::TransportError(m),
@@ -460,5 +1133,92 @@ mod tests {
       .expect("distinct session on same account must acquire concurrently");
     drop(guard_a);
     drop(guard_b);
+  }
+
+  #[test]
+  fn sanitize_muse_workspace_rel_path_enforces_strict_workspace_jail() {
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("workspace/out/report.json").unwrap(),
+      "workspace/out/report.json"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("sandbox://workspace/data.csv").unwrap(),
+      "workspace/data.csv"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("/home/hatch/workspace/sub/a.py").unwrap(),
+      "workspace/sub/a.py"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("/workspace/notes.md").unwrap(),
+      "workspace/notes.md"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("workspace/report..v2.json").unwrap(),
+      "workspace/report..v2.json"
+    );
+    assert!(validate_muse_session_id_path_safe("..").is_err());
+    assert!(validate_muse_session_id_path_safe("sid/bad").is_err());
+    assert!(validate_muse_session_id_path_safe("sid-ok_123").is_ok());
+    for bad in [
+      "",
+      "   ",
+      "workspace",
+      "workspace/",
+      "/etc/passwd",
+      "etc/passwd",
+      "workspace/../.ssh/id_rsa",
+      "workspace/sub/../../etc/passwd",
+      "sandbox://../secret.txt",
+      "workspace/%2e%2e/secret",
+      "C:\\Windows\\win.ini",
+      "~/secret",
+      "workspace/bad\0name.txt",
+    ] {
+      assert!(
+        sanitize_muse_workspace_rel_path(bad).is_err(),
+        "expected jail rejection for {bad:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn auto_approve_policy_and_headless_manual_guard_behave_safely() {
+    assert_eq!(
+      MuseAutoApprovePolicy::from_opt_str_and_bool(None, Some(false), true).unwrap(),
+      MuseAutoApprovePolicy::Off
+    );
+    assert_eq!(
+      MuseAutoApprovePolicy::from_opt_str_and_bool(None, Some(true), false).unwrap(),
+      MuseAutoApprovePolicy::SafeOnce
+    );
+    assert_eq!(
+      MuseAutoApprovePolicy::from_opt_str_and_bool(Some("safe_always"), Some(false), false).unwrap(),
+      MuseAutoApprovePolicy::SafeAlways
+    );
+    assert_eq!(
+      MuseAutoApprovePolicy::from_opt_str_and_bool(Some("off"), Some(true), true).unwrap(),
+      MuseAutoApprovePolicy::Off
+    );
+    assert!(MuseAutoApprovePolicy::from_opt_str_and_bool(Some("bogus"), None, false).is_err());
+
+    let acct = format!("acc-manual-guard-{}", Uuid::new_v4().simple());
+    assert!(!has_active_headless_manual_approval_for_account(&acct));
+    {
+      let _g1 = HeadlessManualApprovalAccountGuard::acquire(&acct, true);
+      let _g2 = HeadlessManualApprovalAccountGuard::acquire(&acct, true);
+      assert!(has_active_headless_manual_approval_for_account(&acct));
+      drop(_g1);
+      assert!(has_active_headless_manual_approval_for_account(&acct));
+    }
+    assert!(!has_active_headless_manual_approval_for_account(&acct));
+
+    let sid = format!("sid-manual-{}", Uuid::new_v4().simple());
+    let aid = format!("aid-manual-{}", Uuid::new_v4().simple());
+    mark_headless_manual_waiting_approval(Some(&sid), Some(&aid));
+    assert!(is_headless_manual_approval_protected(&aid, None));
+    assert!(is_headless_manual_approval_protected("other-aid", Some(&sid)));
+    clear_headless_manual_waiting_approval(Some(&sid), Some(&aid));
+    assert!(!is_headless_manual_approval_protected(&aid, Some(&sid)));
   }
 }
