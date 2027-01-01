@@ -1374,6 +1374,9 @@ impl SessionManager {
     self.mark_store_dirty();
 
     crate::protocol_client::evict_protocol_http_client(old_effective.as_ref());
+    if provider_id == ProviderId::muse() {
+      crate::protocol_muse::evict_unary_noise_pool_for_account(&uuid);
+    }
     if let Some(ref pid) = locked.store.accounts[index].proxy_pool_id.clone() {
       Self::sync_bound_pool_routes(&locked.store, pid);
     } else if let Ok(Some(new_eff)) =
@@ -2566,6 +2569,7 @@ impl SessionManager {
     let base_key = base_account_key(&key);
     self.invalidate_windows_protocol_cookie_cache(&base_key);
     crate::protocol_muse::evict_muse_creds_cache_for_cookie(sent_cookie_header, proxy_url);
+    crate::protocol_muse::evict_unary_noise_pool_for_account(&base_key.uuid);
     base_key
   }
 
@@ -4295,11 +4299,13 @@ impl SessionManager {
       let mut changed = false;
       for acc in &mut locked.store.accounts {
         if acc.provider_id.is_muse() && acc.uuid == target_uuid {
-          let prev_cleared = acc.video_quota_cooldown_cleared_at_ms.unwrap_or(0);
-          let next_cleared = now.max(prev_cleared.saturating_add(1));
-          acc.video_quota_cooldown_until_ms = None;
-          acc.video_quota_cooldown_cleared_at_ms = Some(next_cleared);
-          changed = true;
+          if acc.video_quota_cooldown_until_ms.is_some() {
+            let prev_cleared = acc.video_quota_cooldown_cleared_at_ms.unwrap_or(0);
+            let next_cleared = now.max(prev_cleared.saturating_add(1));
+            acc.video_quota_cooldown_until_ms = None;
+            acc.video_quota_cooldown_cleared_at_ms = Some(next_cleared);
+            changed = true;
+          }
           break;
         }
       }

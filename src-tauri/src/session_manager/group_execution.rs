@@ -2546,6 +2546,7 @@ impl SessionManager {
               target_host: None,
               observed_command: None,
               connector_slug: None,
+              raw_approval: None,
               summary,
               options,
             };

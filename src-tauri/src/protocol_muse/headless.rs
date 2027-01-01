@@ -12,7 +12,251 @@ static HEADLESS_MANUAL_WAITING_SESSIONS: OnceLock<Mutex<HashMap<String, Instant>
 static HEADLESS_MANUAL_WAITING_APPROVALS: OnceLock<Mutex<HashMap<String, Instant>>> =
   OnceLock::new();
 
+struct PooledNoiseConn {
+  conn: MuseNoiseConn,
+  idle_since: Instant,
+}
+
+#[derive(Default)]
+struct AccountWorkspaceTurnState {
+  active_turns: usize,
+  generation: u64,
+}
+
+static MUSE_UNARY_NOISE_POOL: OnceLock<Mutex<HashMap<String, Vec<PooledNoiseConn>>>> =
+  OnceLock::new();
+static MUSE_ACCOUNT_WORKSPACE_TURNS: OnceLock<Mutex<HashMap<String, AccountWorkspaceTurnState>>> =
+  OnceLock::new();
+
 const HEADLESS_MANUAL_WAITING_TTL: Duration = Duration::from_secs(1800);
+const HEADLESS_MANUAL_WAITING_MAX_ENTRIES: usize = 2048;
+const MUSE_UNARY_NOISE_POOL_MAX_TOTAL: usize = 128;
+const MUSE_UNARY_NOISE_POOL_MAX_PER_KEY: usize = 2;
+const MUSE_UNARY_NOISE_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const MUSE_UNARY_NOISE_POOL_MAX_AGE: Duration = Duration::from_secs(180);
+
+pub(super) struct AccountWorkspaceTurnGuard {
+  account_key: String,
+  start_generation: u64,
+  overlapped_at_enter: bool,
+}
+
+impl AccountWorkspaceTurnGuard {
+  pub(super) fn enter(account_uuid: &str) -> Self {
+    let key = account_uuid.trim().to_ascii_lowercase();
+    let map = MUSE_ACCOUNT_WORKSPACE_TURNS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 512 {
+      guard.retain(|_, st| st.active_turns > 0);
+    }
+    let st = guard.entry(key.clone()).or_default();
+    st.active_turns = st.active_turns.saturating_add(1);
+    st.generation = st.generation.wrapping_add(1);
+    Self {
+      account_key: key,
+      start_generation: st.generation,
+      overlapped_at_enter: st.active_turns > 1,
+    }
+  }
+
+  /// True ONLY if zero other turns on this account overlapped with this turn so far.
+  pub(super) fn was_exclusive(&self) -> bool {
+    if self.overlapped_at_enter {
+      return false;
+    }
+    let Some(map) = MUSE_ACCOUNT_WORKSPACE_TURNS.get() else {
+      return false;
+    };
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+      .get(&self.account_key)
+      .is_some_and(|st| st.active_turns == 1 && st.generation == self.start_generation)
+  }
+}
+
+impl Drop for AccountWorkspaceTurnGuard {
+  fn drop(&mut self) {
+    if let Some(map) = MUSE_ACCOUNT_WORKSPACE_TURNS.get() {
+      let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+      if let Some(st) = guard.get_mut(&self.account_key) {
+        st.active_turns = st.active_turns.saturating_sub(1);
+        st.generation = st.generation.wrapping_add(1);
+      }
+    }
+  }
+}
+
+fn unary_noise_pool_key(
+  account_uuid: &str,
+  cookie_header: &str,
+  proxy_url: Option<&url::Url>,
+) -> String {
+  format!(
+    "{}::{}",
+    account_uuid.trim().to_ascii_lowercase(),
+    muse_creds_cache_key(cookie_header, proxy_url)
+  )
+}
+
+pub(crate) fn evict_unary_noise_pool_for_account(account_uuid: &str) {
+  let Some(pool) = MUSE_UNARY_NOISE_POOL.get() else {
+    return;
+  };
+  let Ok(mut guard) = pool.lock() else {
+    return;
+  };
+  let clean = account_uuid.trim().to_ascii_lowercase();
+  if clean.is_empty() {
+    guard.clear();
+  } else {
+    let prefix = format!("{clean}::");
+    guard.retain(|k, _| !k.starts_with(&prefix));
+  }
+}
+
+pub(crate) fn evict_unary_noise_pool_for_proxy_url(local_url: &str) {
+  let clean = local_url.trim();
+  if clean.is_empty() {
+    return;
+  }
+  let Some(pool) = MUSE_UNARY_NOISE_POOL.get() else {
+    return;
+  };
+  let Ok(mut guard) = pool.lock() else {
+    return;
+  };
+  for bucket in guard.values_mut() {
+    bucket.retain(|e| e.conn.proxy_url_key != clean);
+  }
+  guard.retain(|_, b| !b.is_empty());
+}
+
+pub(super) fn evict_unary_noise_pool_for_creds_key(creds_key: &str) {
+  let clean = creds_key.trim();
+  if clean.is_empty() {
+    return;
+  }
+  let Some(pool) = MUSE_UNARY_NOISE_POOL.get() else {
+    return;
+  };
+  let Ok(mut guard) = pool.lock() else {
+    return;
+  };
+  let suffix = format!("::{clean}");
+  guard.retain(|k, _| !k.ends_with(&suffix));
+}
+
+fn take_pooled_unary_noise_conn(key: &str) -> Option<MuseNoiseConn> {
+  let pool = MUSE_UNARY_NOISE_POOL.get()?;
+  let mut guard = pool.lock().ok()?;
+  let bucket = guard.get_mut(key)?;
+  while let Some(entry) = bucket.pop() {
+    if !entry.conn.poisoned
+      && entry.idle_since.elapsed() < MUSE_UNARY_NOISE_POOL_IDLE_TTL
+      && entry.conn.created_at.elapsed() < MUSE_UNARY_NOISE_POOL_MAX_AGE
+    {
+      if bucket.is_empty() {
+        guard.remove(key);
+      }
+      return Some(entry.conn);
+    }
+  }
+  guard.remove(key);
+  None
+}
+
+pub(super) fn release_pooled_unary_noise_conn(key: &str, mut conn: MuseNoiseConn) {
+  // Only pool pristine, unpoisoned, within-max-age unary connections.
+  if conn.poisoned
+    || conn.created_at.elapsed() >= MUSE_UNARY_NOISE_POOL_MAX_AGE
+    || !conn.queued_sub_lines.is_empty()
+    || !conn.stream_errors.is_empty()
+    || !conn.assemblies.is_empty()
+    || !conn.stream_line_bufs.is_empty()
+  {
+    return;
+  }
+  conn.ended_stream_ids.clear();
+  let pool = MUSE_UNARY_NOISE_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+  let Ok(mut guard) = pool.lock() else {
+    return;
+  };
+  for bucket in guard.values_mut() {
+    bucket.retain(|e| {
+      !e.conn.poisoned
+        && e.idle_since.elapsed() < MUSE_UNARY_NOISE_POOL_IDLE_TTL
+        && e.conn.created_at.elapsed() < MUSE_UNARY_NOISE_POOL_MAX_AGE
+    });
+  }
+  guard.retain(|_, b| !b.is_empty());
+  let mut total: usize = guard.values().map(Vec::len).sum();
+  while total >= MUSE_UNARY_NOISE_POOL_MAX_TOTAL {
+    let oldest_key = guard
+      .iter()
+      .filter_map(|(k, b)| b.first().map(|e| (k.clone(), e.idle_since)))
+      .min_by_key(|(_, ts)| *ts)
+      .map(|(k, _)| k);
+    let Some(ok) = oldest_key else {
+      break;
+    };
+    if let Some(b) = guard.get_mut(&ok) {
+      if !b.is_empty() {
+        b.remove(0);
+        total = total.saturating_sub(1);
+      }
+      if b.is_empty() {
+        guard.remove(&ok);
+      }
+    } else {
+      break;
+    }
+  }
+  let bucket = guard.entry(key.to_string()).or_default();
+  if bucket.len() < MUSE_UNARY_NOISE_POOL_MAX_PER_KEY {
+    bucket.push(PooledNoiseConn {
+      conn,
+      idle_since: Instant::now(),
+    });
+  }
+}
+
+pub(super) async fn acquire_unary_noise_conn(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  client_timeout_secs: u64,
+  prefer_pool: bool,
+) -> ProtocolOutcome<(MuseNoiseConn, String, bool)> {
+  let key = unary_noise_pool_key(account_uuid, cookie_header, proxy_url);
+  if prefer_pool {
+    if let Some(conn) = take_pooled_unary_noise_conn(&key) {
+      return ProtocolOutcome::Ok((conn, key, true));
+    }
+  }
+  let client = match build_protocol_http_client(proxy_url, client_timeout_secs) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let noise_out = if account_uuid.trim().is_empty() {
+    connect_muse_noise(&client, proxy_url, cookie_header).await
+  } else {
+    connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await
+  };
+  match noise_out {
+    ProtocolOutcome::Ok(c) => ProtocolOutcome::Ok((c, key, false)),
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    } => ProtocolOutcome::NeedsApproval {
+      partial_text,
+      thread_url,
+      approval,
+    },
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MuseAutoApprovePolicy {
@@ -226,7 +470,7 @@ pub(crate) fn has_active_headless_manual_approval_for_account(account_uuid: &str
 fn insert_bounded_waiting_map(map: &Mutex<HashMap<String, Instant>>, key: String, now: Instant) {
   let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
   g.retain(|_, ts| ts.elapsed() < HEADLESS_MANUAL_WAITING_TTL);
-  while g.len() >= 512 && !g.contains_key(&key) {
+  while g.len() >= HEADLESS_MANUAL_WAITING_MAX_ENTRIES && !g.contains_key(&key) {
     if let Some(oldest) = g.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
       g.remove(&oldest);
     } else {
@@ -330,6 +574,34 @@ pub(super) fn is_headless_manual_approval_protected(
   is_headless_manual_approval_protected_for_sessions(approval_id, &[], session_id)
 }
 
+fn strip_muse_workspace_prefixes(raw: &str) -> String {
+  let normalized = raw.trim().replace('\\', "/");
+  let mut s = normalized.as_str();
+  if let Some(rest) = s.strip_prefix("sandbox://") {
+    s = rest;
+  }
+  s = s.trim_start_matches('/');
+  while let Some(rest) = s.strip_prefix("./") {
+    s = rest.trim_start_matches('/');
+  }
+  for prefix in ["fs/raw/", "media/raw/", "home/hatch/"] {
+    if let Some(rest) = s.strip_prefix(prefix) {
+      s = rest.trim_start_matches('/');
+    }
+  }
+  s.to_string()
+}
+
+fn has_forbidden_workspace_path_chars(stripped: &str) -> bool {
+  let bytes = stripped.as_bytes();
+  let is_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+  if is_win_drive || stripped.contains("://") || stripped.starts_with('~') {
+    return true;
+  }
+  let low = stripped.to_ascii_lowercase();
+  low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
+}
+
 pub(crate) fn sanitize_muse_workspace_rel_path(raw: &str) -> Result<String, String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() {
@@ -341,17 +613,9 @@ pub(crate) fn sanitize_muse_workspace_rel_path(raw: &str) -> Result<String, Stri
   if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
     return Err("remote_path 包含非法控制字符".to_string());
   }
-  let normalized = trimmed.replace('\\', "/");
-  let stripped = normalized
-    .strip_prefix("sandbox://")
-    .unwrap_or(&normalized)
-    .trim_start_matches('/');
-  let stripped = stripped
-    .strip_prefix("home/hatch/")
-    .unwrap_or(stripped)
-    .trim_start_matches('/');
-  if stripped.contains(':') || stripped.contains('%') || stripped.starts_with('~') {
-    return Err("remote_path 包含不允许的协议、盘符或编码转义字符".to_string());
+  let stripped = strip_muse_workspace_prefixes(trimmed);
+  if has_forbidden_workspace_path_chars(&stripped) {
+    return Err("remote_path 包含不允许的协议、盘符或编码路径穿越字符".to_string());
   }
   let mut segs: Vec<&str> = Vec::new();
   for seg in stripped.split('/') {
@@ -367,6 +631,526 @@ pub(crate) fn sanitize_muse_workspace_rel_path(raw: &str) -> Result<String, Stri
     return Err("remote_path 必须位于 workspace/ 目录内（例如 workspace/report.json）".to_string());
   }
   Ok(segs.join("/"))
+}
+
+pub(crate) fn sanitize_muse_workspace_dir_path(raw: Option<&str>) -> Result<String, String> {
+  let trimmed = raw.map(str::trim).unwrap_or("");
+  if trimmed.is_empty() {
+    return Ok("workspace".to_string());
+  }
+  if trimmed.len() > 512 {
+    return Err("path 路径过长（上限 512 字符）".to_string());
+  }
+  if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    return Err("path 包含非法控制字符".to_string());
+  }
+  let stripped = strip_muse_workspace_prefixes(trimmed);
+  if has_forbidden_workspace_path_chars(&stripped) {
+    return Err("path 包含不允许的协议、盘符或编码路径穿越字符".to_string());
+  }
+  let mut segs: Vec<&str> = Vec::new();
+  for seg in stripped.split('/') {
+    if seg.is_empty() {
+      continue;
+    }
+    if seg == "." || seg == ".." {
+      return Err("path 禁止路径穿越（. / ..）".to_string());
+    }
+    segs.push(seg);
+  }
+  if segs.is_empty() {
+    return Ok("workspace".to_string());
+  }
+  if segs[0] != "workspace" {
+    return Err("path 必须位于 workspace/ 目录内（例如 workspace 或 workspace/out）".to_string());
+  }
+  Ok(segs.join("/"))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MuseWorkspaceEntry {
+  pub path: String,
+  pub name: String,
+  pub is_dir: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub size_bytes: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub modified_at_ms: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub modified_at_raw: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MuseWorkspaceListResult {
+  pub root_path: String,
+  pub count: usize,
+  pub truncated: bool,
+  pub entries: Vec<MuseWorkspaceEntry>,
+}
+
+fn is_ignored_workspace_noise_dir(name: &str) -> bool {
+  matches!(
+    name,
+    ".git"
+      | "node_modules"
+      | "__pycache__"
+      | ".venv"
+      | "venv"
+      | ".cache"
+      | ".npm"
+      | ".cargo"
+      | ".content-migrations"
+      | ".self_improvement_cleanup"
+  )
+}
+
+fn is_muse_internal_state_path(path: &str, name: &str, is_dir: bool) -> bool {
+  let low_path = path.to_ascii_lowercase();
+  if low_path == "workspace/user/files" || low_path.starts_with("workspace/user/files/") {
+    return true;
+  }
+  if name.starts_with('.') {
+    return true;
+  }
+  const INTERNAL_ROOTS: &[&str] = &[
+    "workspace/agents",
+    "workspace/cron.d",
+    "workspace/custom-connectors",
+    "workspace/custom-skills",
+    "workspace/feed",
+    "workspace/goals",
+    "workspace/memory",
+    "workspace/scheduler",
+    "workspace/self_improvement",
+    "workspace/skills",
+    "workspace/space-versions",
+    "workspace/space_data",
+    "workspace/spaces",
+    "workspace/system",
+    "workspace/system-cron.d",
+    "workspace/ts-spaces",
+    "workspace/user",
+  ];
+  let _ = is_dir;
+  INTERNAL_ROOTS
+    .iter()
+    .any(|root| low_path == *root || low_path.starts_with(&format!("{root}/")))
+}
+
+fn parse_fs_entry_mtime(ent: &Value) -> (Option<u64>, Option<String>) {
+  for key in ["mtime_ms", "modified_at_ms", "mtimeMs", "modifiedAtMs"] {
+    if let Some(ms) = ent.get(key).and_then(|v| v.as_u64()) {
+      return (Some(ms), None);
+    }
+  }
+  for key in ["mtime", "modified_at", "modifiedAt", "updated_at", "updatedAt", "mod_time"] {
+    if let Some(val) = ent.get(key) {
+      if let Some(n) = val.as_u64() {
+        let ms = if n < 10_000_000_000 { n.saturating_mul(1000) } else { n };
+        return (Some(ms), None);
+      }
+      if let Some(f) = val.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+        let ms = if f < 10_000_000_000.0 {
+          (f * 1000.0).round() as u64
+        } else {
+          f.round() as u64
+        };
+        return (Some(ms), None);
+      }
+      if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(n) = s.parse::<u64>() {
+          let ms = if n < 10_000_000_000 { n.saturating_mul(1000) } else { n };
+          return (Some(ms), Some(s.to_string()));
+        }
+        return (None, Some(s.to_string()));
+      }
+    }
+  }
+  (None, None)
+}
+
+fn parse_muse_fs_list_entries(dir_path: &str, val: &Value) -> Vec<MuseWorkspaceEntry> {
+  let root = val
+    .get("result")
+    .or_else(|| val.get("data"))
+    .unwrap_or(val);
+  let Some(arr) = root
+    .as_array()
+    .or_else(|| root.get("entries").and_then(|v| v.as_array()))
+    .or_else(|| root.get("items").and_then(|v| v.as_array()))
+    .or_else(|| root.get("files").and_then(|v| v.as_array()))
+    .or_else(|| {
+      root
+        .get("data")
+        .and_then(|d| d.get("entries").or_else(|| d.get("items")).or_else(|| d.get("files")))
+        .and_then(|v| v.as_array())
+    })
+  else {
+    return Vec::new();
+  };
+  let mut out = Vec::with_capacity(arr.len());
+  for ent in arr {
+    let (raw_name, raw_path, is_dir, size_bytes, modified_at_ms, modified_at_raw) =
+      if let Some(s) = ent.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+          continue;
+        }
+        let is_d = trimmed.ends_with('/');
+        let clean = trimmed.trim_end_matches('/');
+        let name = clean.rsplit('/').next().unwrap_or(clean).to_string();
+        let path_opt = clean.contains('/').then(|| clean.to_string());
+        (name, path_opt, is_d, None, None, None)
+      } else if ent.is_object() {
+        let raw_p = ent
+          .get("path")
+          .or_else(|| ent.get("rel_path"))
+          .or_else(|| ent.get("relative_path"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string);
+        let raw_n = ent
+          .get("name")
+          .or_else(|| ent.get("filename"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+          .or_else(|| {
+            raw_p
+              .as_deref()
+              .and_then(|p| p.trim_end_matches('/').rsplit('/').next())
+              .filter(|s| !s.is_empty())
+              .map(ToString::to_string)
+          });
+        let Some(name) = raw_n else {
+          continue;
+        };
+        let type_low = ent
+          .get("type")
+          .or_else(|| ent.get("kind"))
+          .or_else(|| ent.get("entry_type"))
+          .and_then(|v| v.as_str())
+          .map(|s| s.trim().to_ascii_lowercase())
+          .unwrap_or_default();
+        let is_d = ent
+          .get("is_dir")
+          .or_else(|| ent.get("isDir"))
+          .or_else(|| ent.get("dir"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or_else(|| {
+            matches!(type_low.as_str(), "dir" | "directory" | "folder")
+              || raw_p.as_deref().is_some_and(|p| p.ends_with('/'))
+          });
+        let size = ent
+          .get("size")
+          .or_else(|| ent.get("size_bytes"))
+          .or_else(|| ent.get("sizeBytes"))
+          .or_else(|| ent.get("bytes"))
+          .and_then(|v| v.as_u64());
+        let (mtime_ms, mtime_raw) = parse_fs_entry_mtime(ent);
+        (name, raw_p, is_d, if is_d { None } else { size }, mtime_ms, mtime_raw)
+      } else {
+        continue;
+      };
+
+    let candidate_rel = match raw_path {
+      Some(p) => {
+        let stripped = strip_muse_workspace_prefixes(&p);
+        if stripped.starts_with("workspace/") || stripped == "workspace" {
+          stripped
+        } else if let Some(dir_sub) = dir_path.strip_prefix("workspace/") {
+          if !dir_sub.is_empty() && stripped.starts_with(&format!("{dir_sub}/")) {
+            format!("workspace/{stripped}")
+          } else {
+            format!("{}/{}", dir_path.trim_end_matches('/'), stripped.trim_start_matches('/'))
+          }
+        } else {
+          format!("{}/{}", dir_path.trim_end_matches('/'), stripped.trim_start_matches('/'))
+        }
+      }
+      None => format!("{}/{}", dir_path.trim_end_matches('/'), raw_name.trim_start_matches('/')),
+    };
+    let clean_path = if is_dir {
+      match sanitize_muse_workspace_dir_path(Some(&candidate_rel)) {
+        Ok(p) if p != dir_path => p,
+        _ => continue,
+      }
+    } else {
+      match sanitize_muse_workspace_rel_path(&candidate_rel) {
+        Ok(p) => p,
+        Err(_) => continue,
+      }
+    };
+    let clean_name = clean_path
+      .rsplit('/')
+      .next()
+      .unwrap_or(&raw_name)
+      .to_string();
+    out.push(MuseWorkspaceEntry {
+      path: clean_path,
+      name: clean_name,
+      is_dir,
+      size_bytes,
+      modified_at_ms,
+      modified_at_raw,
+    });
+  }
+  out
+}
+
+pub(super) async fn list_muse_workspace_entries_on_conn(
+  conn: &mut MuseNoiseConn,
+  root_dir: &str,
+  recursive: bool,
+  max_depth: usize,
+  limit: usize,
+  skip_user_uploads: bool,
+  deadline: tokio::time::Instant,
+) -> Result<MuseWorkspaceListResult, String> {
+  let clamped_depth = max_depth.clamp(1, 4);
+  let clamped_limit = limit.clamp(1, 500);
+  let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+  let mut visited_dirs: HashSet<String> = HashSet::new();
+  let mut seen_paths: HashSet<String> = HashSet::new();
+  let mut entries: Vec<MuseWorkspaceEntry> = Vec::new();
+  let mut truncated = false;
+  queue.push_back((root_dir.to_string(), 1));
+  visited_dirs.insert(root_dir.to_string());
+
+  while let Some((dir, depth)) = queue.pop_front() {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem < Duration::from_millis(400) {
+      truncated = true;
+      break;
+    }
+    let req_timeout = rem.min(Duration::from_secs(8));
+    let mut list_res: Option<Value> = None;
+    let abs_dir = format!("/{dir}");
+    for candidate_dir in [dir.as_str(), abs_dir.as_str()] {
+      let body = serde_json::json!({ "path": candidate_dir }).to_string();
+      match conn
+        .unary_json(SERVICE_DAEMON, "POST", "/fs/list", body.as_bytes(), req_timeout)
+        .await
+      {
+        Ok((st, _)) if st == 401 || st == 403 => {
+          return Err("Muse 登录已过期".to_string());
+        }
+        Ok((st, val)) if (200..300).contains(&st) => {
+          if let Err(detail) = unwrap_muse_api_result(&val) {
+            if candidate_dir == dir.as_str() {
+              continue;
+            }
+            if dir == root_dir {
+              return Err(format!("列出工作区目录失败 ({root_dir}): {detail}"));
+            }
+            break;
+          }
+          list_res = Some(val);
+          break;
+        }
+        Ok((404, _)) => {
+          if candidate_dir == dir.as_str() {
+            continue;
+          }
+          if dir == root_dir {
+            return Err(format!(
+              "远端工作区目录不存在 (workspace_file_not_found, HTTP 404): {root_dir}"
+            ));
+          }
+          break;
+        }
+        Ok((st, val)) => {
+          if candidate_dir == dir.as_str() {
+            continue;
+          }
+          if dir == root_dir {
+            let detail = format_muse_fs_error_detail(&val);
+            return Err(if detail.is_empty() {
+              format!("列出工作区目录失败 (HTTP {st}): {root_dir}")
+            } else {
+              format!("列出工作区目录失败 (HTTP {st}): {detail}")
+            });
+          }
+          break;
+        }
+        Err(err) => {
+          if dir == root_dir {
+            return Err(format!("列出工作区目录连接失败: {err}"));
+          }
+          truncated = true;
+          break;
+        }
+      }
+    }
+    let Some(val) = list_res else {
+      continue;
+    };
+    let parsed = parse_muse_fs_list_entries(&dir, &val);
+    for ent in parsed {
+      if skip_user_uploads && is_muse_internal_state_path(&ent.path, &ent.name, ent.is_dir) {
+        continue;
+      }
+      if ent.is_dir && is_ignored_workspace_noise_dir(&ent.name) {
+        continue;
+      }
+      if !seen_paths.insert(ent.path.clone()) {
+        continue;
+      }
+      if entries.len() >= clamped_limit {
+        truncated = true;
+        break;
+      }
+      let next_dir = ent.is_dir.then(|| ent.path.clone());
+      entries.push(ent);
+      if recursive && depth < clamped_depth {
+        if let Some(sub) = next_dir {
+          if visited_dirs.insert(sub.clone()) {
+            queue.push_back((sub, depth + 1));
+          }
+        }
+      }
+    }
+    if truncated {
+      break;
+    }
+  }
+  entries.sort_by(|a, b| a.path.cmp(&b.path));
+  let count = entries.len();
+  Ok(MuseWorkspaceListResult {
+    root_path: root_dir.to_string(),
+    count,
+    truncated,
+    entries,
+  })
+}
+
+pub(crate) async fn list_isolated_muse_workspace_files(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  raw_path: Option<&str>,
+  recursive: bool,
+  max_depth: usize,
+  limit: usize,
+  timeout_secs: Option<u64>,
+) -> Result<MuseWorkspaceListResult, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let root_dir = sanitize_muse_workspace_dir_path(raw_path)?;
+  let budget_secs = timeout_secs.unwrap_or(20).clamp(5, 120);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(budget_secs);
+  for attempt in 0..2 {
+    let rem_secs = deadline
+      .saturating_duration_since(tokio::time::Instant::now())
+      .as_secs()
+      .max(5);
+    let (mut conn, pool_key, reused) = match acquire_unary_noise_conn(
+      account_uuid,
+      proxy_url,
+      cookie_header,
+      rem_secs.min(25),
+      attempt == 0,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("建立 Muse 连接前存在待审批请求".to_string());
+      }
+    };
+    match list_muse_workspace_entries_on_conn(
+      &mut conn,
+      &root_dir,
+      recursive,
+      max_depth,
+      limit,
+      false,
+      deadline,
+    )
+    .await
+    {
+      Ok(res) => {
+        release_pooled_unary_noise_conn(&pool_key, conn);
+        return Ok(res);
+      }
+      Err(err) => {
+        if attempt == 0 && reused && err.contains("连接失败") {
+          continue;
+        }
+        return Err(err);
+      }
+    }
+  }
+  Err(format!("列出工作区目录失败: {root_dir}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceFileFingerprint {
+  pub(super) size_bytes: Option<u64>,
+  pub(super) modified_at_ms: Option<u64>,
+  pub(super) modified_at_raw: Option<String>,
+}
+
+pub(super) async fn snapshot_muse_workspace_files_fast(
+  conn: &mut MuseNoiseConn,
+  budget: Duration,
+) -> Option<HashMap<String, WorkspaceFileFingerprint>> {
+  let deadline = tokio::time::Instant::now() + budget;
+  let list = list_muse_workspace_entries_on_conn(
+    conn,
+    "workspace",
+    true,
+    3,
+    300,
+    true,
+    deadline,
+  )
+  .await
+  .ok()?;
+  // Fail-closed: never diff against a truncated baseline or post-snapshot (avoids false-positive floods).
+  if list.truncated {
+    return None;
+  }
+  let mut out = HashMap::with_capacity(list.entries.len());
+  for ent in list.entries {
+    if ent.is_dir {
+      continue;
+    }
+    out.insert(
+      ent.path,
+      WorkspaceFileFingerprint {
+        size_bytes: ent.size_bytes,
+        modified_at_ms: ent.modified_at_ms,
+        modified_at_raw: ent.modified_at_raw,
+      },
+    );
+  }
+  Some(out)
+}
+
+pub(super) fn diff_muse_workspace_snapshots(
+  before: &HashMap<String, WorkspaceFileFingerprint>,
+  after: &HashMap<String, WorkspaceFileFingerprint>,
+) -> Vec<String> {
+  let mut changed = Vec::new();
+  for (path, fp) in after {
+    if is_muse_user_uploaded_path(path) {
+      continue;
+    }
+    let is_new_or_changed = match before.get(path) {
+      None => true,
+      Some(prev) => prev != fp,
+    };
+    if is_new_or_changed {
+      changed.push(path.clone());
+    }
+  }
+  changed.sort();
+  changed
 }
 
 #[derive(Debug, Clone)]
@@ -388,83 +1172,104 @@ pub(crate) async fn list_isolated_muse_sessions(
     return Err("缺少 Muse 登录 Cookie".to_string());
   }
   let clamped = limit.clamp(1, 200);
-  let client = build_protocol_http_client(proxy_url, 25)?;
-  let mut conn =
-    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return Err("建立 Muse 连接前存在待审批请求".to_string());
-    }
-  };
-  let (st, list_val) = conn
-    .unary_json(SERVICE_DAEMON, "GET", "/api/session/list", &[], Duration::from_secs(12))
-    .await?;
-  if st == 401 || st == 403 {
-    return Err("Muse 登录已过期".to_string());
-  }
-  if !(200..300).contains(&st) {
-    let detail = format_muse_fs_error_detail(&list_val);
-    return Err(if detail.is_empty() {
-      format!("拉取 Muse 会话列表失败 (HTTP {st})")
-    } else {
-      format!("拉取 Muse 会话列表失败 (HTTP {st}): {detail}")
-    });
-  }
-  let root = unwrap_muse_api_result(&list_val)
-    .map_err(|detail| format!("拉取 Muse 会话列表失败: {detail}"))?;
-  let rows = root
-    .get("sessions")
-    .or_else(|| root.get("data").and_then(|d| d.get("sessions")))
-    .and_then(|v| v.as_array())
-    .or_else(|| root.as_array())
-    .cloned()
-    .unwrap_or_default();
-  let mut sessions = Vec::new();
-  for row in rows {
-    let deleted = row.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
-    if deleted && !include_deleted {
-      continue;
-    }
-    let Some(sid) = extract_muse_session_id(&row) else {
-      continue;
+  let mut last_err = String::new();
+  for attempt in 0..2 {
+    let (mut conn, pool_key, reused) = match acquire_unary_noise_conn(
+      account_uuid,
+      proxy_url,
+      cookie_header,
+      25,
+      attempt == 0,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("建立 Muse 连接前存在待审批请求".to_string());
+      }
     };
-    let title = row
-      .get("title")
-      .or_else(|| row.get("name"))
-      .and_then(|v| v.as_str())
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .map(ToString::to_string);
-    let created_at = row.get("created_at").or_else(|| row.get("createdAt")).cloned();
-    let updated_at = row.get("updated_at").or_else(|| row.get("updatedAt")).cloned();
-    let lifecycle = row.get("lifecycle").and_then(|v| v.as_str()).map(ToString::to_string);
-    let origin = row.get("origin").and_then(|v| v.as_str()).map(ToString::to_string);
-    let status = row.get("status").and_then(|v| v.as_str()).map(ToString::to_string);
-    sessions.push(serde_json::json!({
-      "session_id": sid,
-      "title": title,
-      "created_at": created_at,
-      "updated_at": updated_at,
-      "lifecycle": lifecycle,
-      "origin": origin,
-      "status": status,
-      "deleted": deleted,
-    }));
-    if sessions.len() >= clamped {
-      break;
+    let (st, list_val) = match conn
+      .unary_json(SERVICE_DAEMON, "GET", "/api/session/list", &[], Duration::from_secs(12))
+      .await
+    {
+      Ok(v) => v,
+      Err(err) => {
+        last_err = err;
+        if attempt == 0 && reused {
+          continue;
+        }
+        return Err(last_err);
+      }
+    };
+    if st == 401 || st == 403 {
+      return Err("Muse 登录已过期".to_string());
     }
+    release_pooled_unary_noise_conn(&pool_key, conn);
+    if !(200..300).contains(&st) {
+      let detail = format_muse_fs_error_detail(&list_val);
+      return Err(if detail.is_empty() {
+        format!("拉取 Muse 会话列表失败 (HTTP {st})")
+      } else {
+        format!("拉取 Muse 会话列表失败 (HTTP {st}): {detail}")
+      });
+    }
+    let root = unwrap_muse_api_result(&list_val)
+      .map_err(|detail| format!("拉取 Muse 会话列表失败: {detail}"))?;
+    let rows = root
+      .get("sessions")
+      .or_else(|| root.get("data").and_then(|d| d.get("sessions")))
+      .and_then(|v| v.as_array())
+      .or_else(|| root.as_array())
+      .cloned()
+      .unwrap_or_default();
+    let mut sessions = Vec::new();
+    for row in rows {
+      let deleted = row.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+      if deleted && !include_deleted {
+        continue;
+      }
+      let Some(sid) = extract_muse_session_id(&row) else {
+        continue;
+      };
+      let title = row
+        .get("title")
+        .or_else(|| row.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let created_at = row.get("created_at").or_else(|| row.get("createdAt")).cloned();
+      let updated_at = row.get("updated_at").or_else(|| row.get("updatedAt")).cloned();
+      let lifecycle = row.get("lifecycle").and_then(|v| v.as_str()).map(ToString::to_string);
+      let origin = row.get("origin").and_then(|v| v.as_str()).map(ToString::to_string);
+      let status = row.get("status").and_then(|v| v.as_str()).map(ToString::to_string);
+      sessions.push(serde_json::json!({
+        "session_id": sid,
+        "title": title,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "lifecycle": lifecycle,
+        "origin": origin,
+        "status": status,
+        "deleted": deleted,
+      }));
+      if sessions.len() >= clamped {
+        break;
+      }
+    }
+    let has_more = root
+      .get("has_more")
+      .or_else(|| root.get("hasMore"))
+      .and_then(|v| v.as_bool())
+      .unwrap_or(false);
+    return Ok(serde_json::json!({
+      "count": sessions.len(),
+      "has_more": has_more,
+      "sessions": sessions,
+    }));
   }
-  let has_more = root
-    .get("has_more")
-    .or_else(|| root.get("hasMore"))
-    .and_then(|v| v.as_bool())
-    .unwrap_or(false);
-  Ok(serde_json::json!({
-    "count": sessions.len(),
-    "has_more": has_more,
-    "sessions": sessions,
-  }))
+  Err(last_err)
 }
 
 fn validate_muse_session_id_path_safe(raw: &str) -> Result<String, String> {
@@ -495,15 +1300,6 @@ pub(crate) async fn delete_isolated_muse_session(
   }
   let clean_sid_owned = validate_muse_session_id_path_safe(session_id)?;
   let clean_sid = clean_sid_owned.as_str();
-  let client = build_protocol_http_client(proxy_url, 25)?;
-  let mut conn =
-    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return Err("建立 Muse 连接前存在待审批请求".to_string());
-    }
-  };
   let body_simple = serde_json::json!({ "session_id": clean_sid }).to_string();
   let body_rpc = serde_json::json!({
     "method": "/api/session/delete",
@@ -519,42 +1315,72 @@ pub(crate) async fn delete_isolated_muse_session(
   ];
   let mut last_status = 0u64;
   let mut last_detail = String::new();
-  for (verb, path, body) in attempts {
-    match conn
-      .unary_json(SERVICE_DAEMON, verb, path, body, Duration::from_secs(12))
-      .await
+  for conn_attempt in 0..2 {
+    let (mut conn, pool_key, reused) = match acquire_unary_noise_conn(
+      account_uuid,
+      proxy_url,
+      cookie_header,
+      25,
+      conn_attempt == 0,
+    )
+    .await
     {
-      Ok((st, _)) if st == 401 || st == 403 => {
-        return Err("Muse 登录已过期".to_string());
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("建立 Muse 连接前存在待审批请求".to_string());
       }
-      Ok((st, val)) if (200..300).contains(&st) => {
-        if let Err(detail) = unwrap_muse_api_result(&val) {
+    };
+    let mut transport_err_on_reused = false;
+    for (idx, (verb, path, body)) in attempts.iter().enumerate() {
+      match conn
+        .unary_json(SERVICE_DAEMON, verb, path, body, Duration::from_secs(12))
+        .await
+      {
+        Ok((st, _)) if st == 401 || st == 403 => {
+          return Err("Muse 登录已过期".to_string());
+        }
+        Ok((st, val)) if (200..300).contains(&st) => {
+          if let Err(detail) = unwrap_muse_api_result(&val) {
+            if is_muse_session_not_found_error(&detail) {
+              release_pooled_unary_noise_conn(&pool_key, conn);
+              return Err(format!("指定 Muse 会话不存在或已删除 (session_not_found): {detail}"));
+            }
+            last_status = st;
+            last_detail = detail;
+            continue;
+          }
+          release_pooled_unary_noise_conn(&pool_key, conn);
+          return Ok(serde_json::json!({
+            "ok": true,
+            "deleted": true,
+            "session_id": clean_sid,
+            "endpoint": path,
+          }));
+        }
+        Ok((st, val)) => {
+          let detail = format_muse_fs_error_detail(&val);
           if is_muse_session_not_found_error(&detail) {
+            release_pooled_unary_noise_conn(&pool_key, conn);
             return Err(format!("指定 Muse 会话不存在或已删除 (session_not_found): {detail}"));
           }
           last_status = st;
           last_detail = detail;
-          continue;
         }
-        return Ok(serde_json::json!({
-          "ok": true,
-          "deleted": true,
-          "session_id": clean_sid,
-          "endpoint": path,
-        }));
-      }
-      Ok((st, val)) => {
-        let detail = format_muse_fs_error_detail(&val);
-        if is_muse_session_not_found_error(&detail) {
-          return Err(format!("指定 Muse 会话不存在或已删除 (session_not_found): {detail}"));
+        Err(err) => {
+          if conn_attempt == 0 && reused && idx == 0 && conn.last_err_pre_send {
+            transport_err_on_reused = true;
+            break;
+          }
+          return Err(format!("删除 Muse 会话连接失败: {err}"));
         }
-        last_status = st;
-        last_detail = detail;
-      }
-      Err(err) => {
-        return Err(format!("删除 Muse 会话连接失败: {err}"));
       }
     }
+    if transport_err_on_reused {
+      continue;
+    }
+    release_pooled_unary_noise_conn(&pool_key, conn);
+    break;
   }
   Err(if last_detail.is_empty() {
     format!("Muse Daemon 暂不支持远端删除会话或返回 HTTP {last_status}")
@@ -569,21 +1395,16 @@ pub(crate) async fn read_isolated_muse_workspace_file(
   cookie_header: &str,
   raw_remote_path: &str,
   max_bytes: usize,
+  timeout_secs: Option<u64>,
 ) -> Result<MuseWorkspaceFileResult, String> {
   if cookie_header.trim().is_empty() {
     return Err("缺少 Muse 登录 Cookie".to_string());
   }
   let rel = sanitize_muse_workspace_rel_path(raw_remote_path)?;
   let clamped_max = max_bytes.clamp(1024, MUSE_MAX_LOCAL_STREAM_BYTES as usize);
-  let client = build_protocol_http_client(proxy_url, 25)?;
-  let mut conn =
-    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return Err("建立 Muse 连接前存在待审批请求".to_string());
-    }
-  };
+  let default_budget = if clamped_max > 50 * 1024 * 1024 { 120 } else { 45 };
+  let total_budget = Duration::from_secs(timeout_secs.unwrap_or(default_budget).clamp(5, 300));
+  let deadline = tokio::time::Instant::now() + total_budget;
   let encoded_rel = rel
     .split('/')
     .filter(|seg| !seg.is_empty())
@@ -591,82 +1412,139 @@ pub(crate) async fn read_isolated_muse_workspace_file(
     .collect::<Vec<_>>()
     .join("/");
   let raw_endpoint = format!("/fs/raw/{encoded_rel}");
-  let total_timeout = if clamped_max > 50 * 1024 * 1024 {
-    Duration::from_secs(240)
-  } else {
-    Duration::from_secs(120)
-  };
-  let mut last_err: String;
-  match conn
-    .unary_raw_with_idle_timeout(
-      SERVICE_DAEMON,
-      "GET",
-      &raw_endpoint,
-      &[],
-      Duration::from_secs(30),
-      total_timeout,
+  let mut last_err = String::new();
+
+  for attempt in 0..2 {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem < Duration::from_secs(2) {
+      return Err(if last_err.is_empty() {
+        format!("读取远端工作区文件超时（超过 {}s 上限）: {rel}", total_budget.as_secs())
+      } else {
+        last_err
+      });
+    }
+    let (mut conn, pool_key, reused) = match acquire_unary_noise_conn(
+      account_uuid,
+      proxy_url,
+      cookie_header,
+      rem.as_secs().clamp(8, 25),
+      attempt == 0,
     )
     .await
-  {
-    Ok((st, _)) if st == 401 || st == 403 => return Err("Muse 登录已过期".to_string()),
-    Ok((st, bytes)) if (200..300).contains(&st) => {
-      if bytes.len() > clamped_max {
-        return Err(format!(
-          "远端文件体积 ({} bytes) 超过上限 ({clamped_max} bytes)",
-          bytes.len()
-        ));
+    {
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("建立 Muse 连接前存在待审批请求".to_string());
       }
-      if let Some((payload, magic_mime)) = extract_muse_raw_file_bytes(bytes, clamped_max) {
-        let name = rel.rsplit('/').next().unwrap_or("file").to_string();
-        let mime_type = magic_mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
-        return Ok(MuseWorkspaceFileResult {
-          remote_path: rel,
-          name,
-          mime_type,
-          bytes: payload,
-        });
-      }
-      last_err = format!("远端文件为空: {rel}");
+    };
+    let rem_after_conn = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem_after_conn < Duration::from_secs(2) {
+      return Err(format!(
+        "读取远端工作区文件超时（连接阶段耗尽 {}s 上限）: {rel}",
+        total_budget.as_secs()
+      ));
     }
-    Ok((404, _)) => return Err(format!("远端工作区文件不存在 (HTTP 404): {rel}")),
-    Ok((st, _)) => {
-      last_err = format!("GET {raw_endpoint} 返回 HTTP {st}");
-    }
-    Err(err) => return Err(format!("读取远端工作区文件失败: {err}")),
-  }
-  let abs_fs_path = format!("/{rel}");
-  for candidate_path in [&abs_fs_path, &rel] {
-    let read_body = serde_json::json!({ "path": candidate_path }).to_string();
     match conn
       .unary_raw_with_idle_timeout(
         SERVICE_DAEMON,
-        "POST",
-        "/fs/read",
-        read_body.as_bytes(),
-        Duration::from_secs(30),
-        total_timeout,
+        "GET",
+        &raw_endpoint,
+        &[],
+        rem_after_conn.min(Duration::from_secs(20)),
+        rem_after_conn,
       )
       .await
     {
       Ok((st, _)) if st == 401 || st == 403 => return Err("Muse 登录已过期".to_string()),
       Ok((st, bytes)) if (200..300).contains(&st) => {
-        if let Some((payload, mime)) = extract_muse_fs_read_envelope_bytes(bytes, clamped_max) {
+        release_pooled_unary_noise_conn(&pool_key, conn);
+        if bytes.len() > clamped_max {
+          return Err(format!(
+            "远端文件体积 ({} bytes) 超过上限 ({clamped_max} bytes)",
+            bytes.len()
+          ));
+        }
+        if let Some((payload, magic_mime)) = extract_muse_raw_file_bytes(bytes, clamped_max) {
           let name = rel.rsplit('/').next().unwrap_or("file").to_string();
-          let mime_type = mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
+          let mime_type = magic_mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
           return Ok(MuseWorkspaceFileResult {
-            remote_path: rel.clone(),
+            remote_path: rel,
             name,
             mime_type,
             bytes: payload,
           });
         }
+        last_err = format!("远端文件为空: {rel}");
+        break;
       }
-      Ok((404, _)) => return Err(format!("远端工作区文件不存在 (HTTP 404): {rel}")),
+      Ok((404, _)) => {
+        release_pooled_unary_noise_conn(&pool_key, conn);
+        return Err(format!(
+          "远端工作区文件不存在 (workspace_file_not_found, HTTP 404): {rel}"
+        ));
+      }
       Ok((st, _)) => {
-        last_err = format!("POST /fs/read 返回 HTTP {st}");
+        last_err = format!("GET {raw_endpoint} 返回 HTTP {st}");
       }
-      Err(err) => return Err(format!("读取远端工作区文件失败: {err}")),
+      Err(err) => {
+        last_err = format!("读取远端工作区文件失败: {err}");
+        if attempt == 0 && reused {
+          continue;
+        }
+        return Err(last_err);
+      }
     }
+
+    let abs_fs_path = format!("/{rel}");
+    for candidate_path in [&abs_fs_path, &rel] {
+      let rem_fb = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if rem_fb < Duration::from_secs(3) {
+        break;
+      }
+      let read_body = serde_json::json!({ "path": candidate_path }).to_string();
+      match conn
+        .unary_raw_with_idle_timeout(
+          SERVICE_DAEMON,
+          "POST",
+          "/fs/read",
+          read_body.as_bytes(),
+          rem_fb.min(Duration::from_secs(15)),
+          rem_fb,
+        )
+        .await
+      {
+        Ok((st, _)) if st == 401 || st == 403 => return Err("Muse 登录已过期".to_string()),
+        Ok((st, bytes)) if (200..300).contains(&st) => {
+          if let Some((payload, mime)) = extract_muse_fs_read_envelope_bytes(bytes, clamped_max) {
+            release_pooled_unary_noise_conn(&pool_key, conn);
+            let name = rel.rsplit('/').next().unwrap_or("file").to_string();
+            let mime_type = mime.or_else(|| infer_mime_from_ext(&name).map(ToString::to_string));
+            return Ok(MuseWorkspaceFileResult {
+              remote_path: rel.clone(),
+              name,
+              mime_type,
+              bytes: payload,
+            });
+          }
+          break;
+        }
+        Ok((404, _)) => {
+          release_pooled_unary_noise_conn(&pool_key, conn);
+          return Err(format!(
+            "远端工作区文件不存在 (workspace_file_not_found, HTTP 404): {rel}"
+          ));
+        }
+        Ok((st, _)) => {
+          last_err = format!("POST /fs/read 返回 HTTP {st}");
+        }
+        Err(err) => {
+          return Err(format!("读取远端工作区文件失败: {err}"));
+        }
+      }
+    }
+    release_pooled_unary_noise_conn(&pool_key, conn);
+    break;
   }
   Err(if last_err.is_empty() {
     format!("读取远端工作区文件失败: {rel}")
@@ -688,6 +1566,7 @@ pub(crate) enum MuseStrictTurnOutcome {
     status: MuseStrictTurnStatus,
     session_id: String,
     request_node_id: String,
+    is_latest_turn: bool,
     text: String,
     media: Vec<MuseStudioMediaItem>,
     pending_approval: Option<DirectApprovalRequest>,
@@ -720,7 +1599,7 @@ pub(super) fn muse_session_lock(
   };
   let map = MUSE_ISOLATED_SESSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-  if guard.len() > 128 {
+  if guard.len() > 512 {
     guard.retain(|_, weak| weak.strong_count() > 0);
   }
   if let Some(existing) = guard.get(&key).and_then(|w| w.upgrade()) {
@@ -868,6 +1747,7 @@ pub(super) fn analyze_strict_muse_history_turn(
   }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn inspect_isolated_muse_session_turn(
   account_uuid: &str,
   proxy_url: Option<&url::Url>,
@@ -877,6 +1757,32 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
   history_limit: usize,
   allow_thumbnail_fallback: bool,
   max_media_bytes: usize,
+) -> MuseStrictTurnOutcome {
+  inspect_isolated_muse_session_turn_with_options(
+    account_uuid,
+    proxy_url,
+    cookie_header,
+    session_id,
+    request_node_id,
+    history_limit,
+    allow_thumbnail_fallback,
+    max_media_bytes,
+    false,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn inspect_isolated_muse_session_turn_with_options(
+  account_uuid: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  session_id: &str,
+  request_node_id: &str,
+  history_limit: usize,
+  allow_thumbnail_fallback: bool,
+  max_media_bytes: usize,
+  skip_media_download: bool,
 ) -> MuseStrictTurnOutcome {
   if cookie_header.trim().is_empty() {
     return MuseStrictTurnOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -889,64 +1795,84 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     );
   }
   let clamped_limit = history_limit.clamp(10, 200);
-  let client = match build_protocol_http_client(proxy_url, 25) {
-    Ok(c) => c,
-    Err(e) => return MuseStrictTurnOutcome::TransportError(e),
-  };
-  let mut conn =
-    match connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) => return MuseStrictTurnOutcome::NeedsAuth(m),
-    ProtocolOutcome::FallbackWebView(m) => return MuseStrictTurnOutcome::TransportError(m),
-    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
-  };
-
   let hist_path = muse_history_path_with_limit(Some(clean_sid), clamped_limit);
-  let hist_val = match conn
-    .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
-    .await
-  {
-    Ok((st, _)) if st == 401 || st == 403 => {
-      return MuseStrictTurnOutcome::NeedsAuth("Muse 登录已过期".to_string());
-    }
-    Ok((st, val)) if st == 404 => {
-      let detail = format_muse_fs_error_detail(&val);
-      return MuseStrictTurnOutcome::SessionNotFound {
-        session_id: clean_sid.to_string(),
-        request_node_id: clean_nid.to_string(),
-        reason: if detail.is_empty() {
-          format!("指定 Muse 会话不存在或不属于当前账号 (session_id={clean_sid}, HTTP 404)")
-        } else {
-          format!("指定 Muse 会话不存在或不属于当前账号 (HTTP 404): {detail}")
-        },
+  let (mut conn, pool_key, hist_val) = {
+    let mut attempt_out: Option<(MuseNoiseConn, String, Value)> = None;
+    for attempt in 0..2 {
+      let (mut conn, pool_key, reused) = match acquire_unary_noise_conn(
+        account_uuid,
+        proxy_url,
+        cookie_header,
+        25,
+        attempt == 0,
+      )
+      .await
+      {
+        ProtocolOutcome::Ok(v) => v,
+        ProtocolOutcome::NeedsAuth(m) => return MuseStrictTurnOutcome::NeedsAuth(m),
+        ProtocolOutcome::FallbackWebView(m) => return MuseStrictTurnOutcome::TransportError(m),
+        ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
       };
-    }
-    Ok((st, val)) if (200..300).contains(&st) => {
-      if let Err(detail) = unwrap_muse_api_result(&val) {
-        if is_muse_session_not_found_error(&detail) {
+      match conn
+        .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+        .await
+      {
+        Ok((st, _)) if st == 401 || st == 403 => {
+          return MuseStrictTurnOutcome::NeedsAuth("Muse 登录已过期".to_string());
+        }
+        Ok((st, val)) if st == 404 => {
+          release_pooled_unary_noise_conn(&pool_key, conn);
+          let detail = format_muse_fs_error_detail(&val);
           return MuseStrictTurnOutcome::SessionNotFound {
             session_id: clean_sid.to_string(),
             request_node_id: clean_nid.to_string(),
-            reason: format!("指定 Muse 会话不存在或已失效: {detail}"),
+            reason: if detail.is_empty() {
+              format!("指定 Muse 会话不存在或不属于当前账号 (session_id={clean_sid}, HTTP 404)")
+            } else {
+              format!("指定 Muse 会话不存在或不属于当前账号 (HTTP 404): {detail}")
+            },
           };
         }
+        Ok((st, val)) if (200..300).contains(&st) => {
+          if let Err(detail) = unwrap_muse_api_result(&val) {
+            if is_muse_session_not_found_error(&detail) {
+              release_pooled_unary_noise_conn(&pool_key, conn);
+              return MuseStrictTurnOutcome::SessionNotFound {
+                session_id: clean_sid.to_string(),
+                request_node_id: clean_nid.to_string(),
+                reason: format!("指定 Muse 会话不存在或已失效: {detail}"),
+              };
+            }
+          }
+          attempt_out = Some((conn, pool_key, val));
+          break;
+        }
+        Ok((st, val)) => {
+          release_pooled_unary_noise_conn(&pool_key, conn);
+          let detail = format_muse_fs_error_detail(&val);
+          let msg = format!("查询 Muse 会话历史返回 HTTP {st}: {detail}");
+          if is_muse_session_not_found_error(&msg) {
+            return MuseStrictTurnOutcome::SessionNotFound {
+              session_id: clean_sid.to_string(),
+              request_node_id: clean_nid.to_string(),
+              reason: msg,
+            };
+          }
+          return MuseStrictTurnOutcome::TransportError(msg);
+        }
+        Err(e) => {
+          if attempt == 0 && reused {
+            continue;
+          }
+          return MuseStrictTurnOutcome::TransportError(format!("查询 Muse 会话历史失败: {e}"));
+        }
       }
-      val
     }
-    Ok((st, val)) => {
-      let detail = format_muse_fs_error_detail(&val);
-      let msg = format!("查询 Muse 会话历史返回 HTTP {st}: {detail}");
-      if is_muse_session_not_found_error(&msg) {
-        return MuseStrictTurnOutcome::SessionNotFound {
-          session_id: clean_sid.to_string(),
-          request_node_id: clean_nid.to_string(),
-          reason: msg,
-        };
+    match attempt_out {
+      Some(v) => v,
+      None => {
+        return MuseStrictTurnOutcome::TransportError("查询 Muse 会话历史失败".to_string());
       }
-      return MuseStrictTurnOutcome::TransportError(msg);
-    }
-    Err(e) => {
-      return MuseStrictTurnOutcome::TransportError(format!("查询 Muse 会话历史失败: {e}"));
     }
   };
 
@@ -956,6 +1882,7 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     if analysis.history_event_count == 0 {
       match verify_muse_session_exists_in_list(&mut conn, clean_sid).await {
         Ok(Some(false)) => {
+          release_pooled_unary_noise_conn(&pool_key, conn);
           return MuseStrictTurnOutcome::SessionNotFound {
             session_id: clean_sid.to_string(),
             request_node_id: clean_nid.to_string(),
@@ -970,6 +1897,7 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
         _ => {}
       }
     }
+    release_pooled_unary_noise_conn(&pool_key, conn);
     return MuseStrictTurnOutcome::NotFound {
       session_id: clean_sid.to_string(),
       request_node_id: clean_nid.to_string(),
@@ -982,10 +1910,12 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     if let Some(approval) =
       fetch_matching_pending_approval_strict(&mut conn, &HashSet::new(), Some(clean_sid)).await
     {
+      release_pooled_unary_noise_conn(&pool_key, conn);
       return MuseStrictTurnOutcome::Found {
         status: MuseStrictTurnStatus::WaitingApproval,
         session_id: clean_sid.to_string(),
         request_node_id: clean_nid.to_string(),
+        is_latest_turn: true,
         text: analysis.text,
         media: Vec::new(),
         pending_approval: Some(approval),
@@ -996,10 +1926,12 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
   }
 
   if analysis.still_in_progress {
+    release_pooled_unary_noise_conn(&pool_key, conn);
     return MuseStrictTurnOutcome::Found {
       status: MuseStrictTurnStatus::InProgress,
       session_id: clean_sid.to_string(),
       request_node_id: clean_nid.to_string(),
+      is_latest_turn: analysis.is_latest_turn,
       text: analysis.text,
       media: Vec::new(),
       pending_approval: None,
@@ -1008,11 +1940,12 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     };
   }
 
-  let media = if analysis.cands.is_empty() {
+  let media = if skip_media_download || analysis.cands.is_empty() {
     Vec::new()
   } else {
     collect_studio_media_items(
       &mut conn,
+      Some(account_uuid),
       proxy_url,
       cookie_header,
       &analysis.cands,
@@ -1021,11 +1954,13 @@ pub(crate) async fn inspect_isolated_muse_session_turn(
     )
     .await
   };
+  release_pooled_unary_noise_conn(&pool_key, conn);
 
   MuseStrictTurnOutcome::Found {
     status: MuseStrictTurnStatus::Done,
     session_id: clean_sid.to_string(),
     request_node_id: clean_nid.to_string(),
+    is_latest_turn: analysis.is_latest_turn,
     text: analysis.text,
     media,
     pending_approval: None,
@@ -1220,5 +2155,154 @@ mod tests {
     assert!(is_headless_manual_approval_protected("other-aid", Some(&sid)));
     clear_headless_manual_waiting_approval(Some(&sid), Some(&aid));
     assert!(!is_headless_manual_approval_protected(&aid, Some(&sid)));
+  }
+
+  #[test]
+  fn workspace_path_sanitization_listing_and_diff_handle_native_filenames_safely() {
+    // Legal Linux filenames with `:` (timestamps) and literal `%` are allowed inside workspace/.
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("workspace/2027-01-01T12:00:00.log").unwrap(),
+      "workspace/2027-01-01T12:00:00.log"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("workspace/100%_report.csv").unwrap(),
+      "workspace/100%_report.csv"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("/fs/raw/workspace/sub/a.toml").unwrap(),
+      "workspace/sub/a.toml"
+    );
+    assert_eq!(
+      sanitize_muse_workspace_rel_path("./workspace/out.jsonl").unwrap(),
+      "workspace/out.jsonl"
+    );
+    assert!(sanitize_muse_workspace_rel_path("http://evil.com/workspace/a.txt").is_err());
+    assert!(sanitize_muse_workspace_rel_path("workspace/%2f..%2fetc/passwd").is_err());
+    assert!(sanitize_muse_workspace_rel_path("workspace/%5c..%5csecret").is_err());
+
+    assert_eq!(sanitize_muse_workspace_dir_path(None).unwrap(), "workspace");
+    assert_eq!(sanitize_muse_workspace_dir_path(Some("workspace/sub/")).unwrap(), "workspace/sub");
+    assert!(sanitize_muse_workspace_dir_path(Some("workspace/../etc")).is_err());
+
+    let raw_list = serde_json::json!({
+      "result": {
+        "entries": [
+          { "name": "config.toml", "is_dir": false, "size": 42, "mtime": 1767000000 },
+          { "name": "sub", "type": "directory" },
+          { "path": "../escape.txt", "is_dir": false, "size": 10 },
+          "trace.jsonl"
+        ]
+      }
+    });
+    let parsed = parse_muse_fs_list_entries("workspace", &raw_list);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].path, "workspace/config.toml");
+    assert_eq!(parsed[0].modified_at_ms, Some(1_767_000_000_000));
+    assert!(parsed[1].is_dir);
+    assert_eq!(parsed[1].path, "workspace/sub");
+    assert_eq!(parsed[2].path, "workspace/trace.jsonl");
+
+    // Listing a subdirectory where daemon returns paths relative to workspace/ must not double-prefix.
+    let sub_list = serde_json::json!({
+      "entries": [
+        { "name": "a.toml", "path": "sub/a.toml", "is_dir": false, "size": 12 },
+        { "name": "sub", "path": "sub", "is_dir": true }
+      ]
+    });
+    let sub_parsed = parse_muse_fs_list_entries("workspace/sub", &sub_list);
+    assert_eq!(sub_parsed.len(), 2);
+    assert_eq!(sub_parsed[0].path, "workspace/sub/a.toml");
+    assert_eq!(sub_parsed[1].path, "workspace/sub/sub");
+    assert!(sub_parsed[1].is_dir);
+
+    let mut before = HashMap::new();
+    before.insert(
+      "workspace/existing.json".to_string(),
+      WorkspaceFileFingerprint {
+        size_bytes: Some(10),
+        modified_at_ms: Some(1000),
+        modified_at_raw: None,
+      },
+    );
+    let mut after = before.clone();
+    after.insert(
+      "workspace/existing.json".to_string(),
+      WorkspaceFileFingerprint {
+        size_bytes: Some(25),
+        modified_at_ms: Some(2000),
+        modified_at_raw: None,
+      },
+    );
+    after.insert(
+      "workspace/sub/new.customext".to_string(),
+      WorkspaceFileFingerprint {
+        size_bytes: Some(8),
+        modified_at_ms: Some(2000),
+        modified_at_raw: None,
+      },
+    );
+    after.insert(
+      "workspace/user/files/upload.png".to_string(),
+      WorkspaceFileFingerprint {
+        size_bytes: Some(100),
+        modified_at_ms: Some(2000),
+        modified_at_raw: None,
+      },
+    );
+    let changed = diff_muse_workspace_snapshots(&before, &after);
+    assert_eq!(
+      changed,
+      vec![
+        "workspace/existing.json".to_string(),
+        "workspace/sub/new.customext".to_string(),
+      ]
+    );
+
+    // AccountWorkspaceTurnGuard detects any concurrent overlapping turn on the same account.
+    let acct = format!("ws-turn-{}", Uuid::new_v4().simple());
+    {
+      let g1 = AccountWorkspaceTurnGuard::enter(&acct);
+      assert!(g1.was_exclusive());
+      {
+        let g2 = AccountWorkspaceTurnGuard::enter(&acct);
+        assert!(!g1.was_exclusive(), "overlap must disable workspace_diff for first turn");
+        assert!(!g2.was_exclusive(), "overlap must disable workspace_diff for second turn");
+      }
+      // Even after g2 exits, g1 overlapped during its lifetime so was_exclusive must stay false.
+      assert!(!g1.was_exclusive());
+    }
+    // Subsequent isolated turn after all prior turns finished is exclusive again.
+    let g3 = AccountWorkspaceTurnGuard::enter(&acct);
+    assert!(g3.was_exclusive());
+
+    // Muse built-in VM platform directories are excluded from automatic workspace_diff snapshots,
+    // while user-created directories (including workspace/your_files/) remain tracked.
+    for internal in [
+      ("workspace/agents", "agents", true),
+      ("workspace/cron.d", "cron.d", true),
+      ("workspace/custom-skills", "custom-skills", true),
+      ("workspace/self_improvement", "self_improvement", true),
+      ("workspace/spaces", "spaces", true),
+      ("workspace/system", "system", true),
+      ("workspace/user/files/ref.png", "ref.png", false),
+      ("workspace/.self_improvement_cleanup", ".self_improvement_cleanup", false),
+    ] {
+      assert!(
+        is_muse_internal_state_path(internal.0, internal.1, internal.2),
+        "expected internal path skipped: {}",
+        internal.0
+      );
+    }
+    for user_path in [
+      ("workspace/your_files/deliverable.png", "deliverable.png", false),
+      ("workspace/project_alpha/config.toml", "config.toml", false),
+      ("workspace/report.json", "report.json", false),
+    ] {
+      assert!(
+        !is_muse_internal_state_path(user_path.0, user_path.1, user_path.2),
+        "user artifact must NOT be skipped: {}",
+        user_path.0
+      );
+    }
   }
 }

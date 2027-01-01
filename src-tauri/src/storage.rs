@@ -1622,6 +1622,8 @@ pub struct DirectApprovalRequest {
   pub observed_command: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub connector_slug: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub raw_approval: Option<serde_json::Value>,
   pub summary: String,
   #[serde(default)]
   pub options: Vec<DirectApprovalOption>,

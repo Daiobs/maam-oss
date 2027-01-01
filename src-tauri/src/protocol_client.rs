@@ -7,10 +7,17 @@ use std::time::Duration;
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-const MAX_PROTOCOL_CLIENT_CACHE_ENTRIES: usize = 256;
+const MAX_PROTOCOL_CLIENT_CACHE_ENTRIES: usize = 512;
+const MAX_MEDIA_DOH_CACHE_ENTRIES: usize = 512;
+const MEDIA_DOH_CACHE_TTL_SECS: u64 = 300;
+const MAX_MEDIA_DOH_CLIENT_CACHE_ENTRIES: usize = 64;
 
 static PROTOCOL_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), (reqwest::Client, u64)>>> =
   OnceLock::new();
+static MEDIA_DOH_CACHE: OnceLock<
+  Mutex<HashMap<(String, String), (Vec<IpAddr>, std::time::Instant)>>,
+> = OnceLock::new();
+static MEDIA_DOH_CLIENT_CACHE: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
 
 pub type SubmissionCheckpoint<'a, Receipt> =
   &'a (dyn Fn(Receipt) -> futures_util::future::BoxFuture<'a, Result<(), String>> + Send + Sync);
@@ -219,30 +226,58 @@ pub fn is_transient_pre_send_error_message(msg: &str) -> bool {
 }
 
 pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
-  let Some(cache) = PROTOCOL_CLIENT_CACHE.get() else {
-    return;
-  };
-  let Ok(mut guard) = cache.lock() else {
-    return;
-  };
-  if let Some(upstream) = proxy_url {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream).ok();
-    guard.retain(|(k, _), _| {
-      k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
-    });
-  } else {
-    guard.retain(|(k, _), _| !k.is_empty());
+  let effective = proxy_url.and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(u).ok());
+  if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
+    if let Ok(mut guard) = cache.lock() {
+      if let Some(upstream) = proxy_url {
+        guard.retain(|(k, _), _| {
+          k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
+        });
+      } else {
+        guard.retain(|(k, _), _| !k.is_empty());
+      }
+    }
+  }
+  if let Some(doh_clients) = MEDIA_DOH_CLIENT_CACHE.get() {
+    if let Ok(mut guard) = doh_clients.lock() {
+      if let Some(upstream) = proxy_url {
+        guard.retain(|k, _| {
+          k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
+        });
+      } else {
+        guard.retain(|k, _| !k.is_empty());
+      }
+    }
+  }
+  if let Some(doh_cache) = MEDIA_DOH_CACHE.get() {
+    if let Ok(mut guard) = doh_cache.lock() {
+      if let Some(upstream) = proxy_url {
+        guard.retain(|(_, k), _| {
+          k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
+        });
+      } else {
+        guard.retain(|(_, k), _| !k.is_empty());
+      }
+    }
   }
 }
 
 pub fn evict_protocol_http_client_by_local_url(local_url: &str) {
-  let Some(cache) = PROTOCOL_CLIENT_CACHE.get() else {
-    return;
-  };
-  let Ok(mut guard) = cache.lock() else {
-    return;
-  };
-  guard.retain(|(k, _), _| k != local_url);
+  if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
+    if let Ok(mut guard) = cache.lock() {
+      guard.retain(|(k, _), _| k != local_url);
+    }
+  }
+  if let Some(doh_clients) = MEDIA_DOH_CLIENT_CACHE.get() {
+    if let Ok(mut guard) = doh_clients.lock() {
+      guard.retain(|k, _| k != local_url);
+    }
+  }
+  if let Some(doh_cache) = MEDIA_DOH_CACHE.get() {
+    if let Ok(mut guard) = doh_cache.lock() {
+      guard.retain(|(_, k), _| k != local_url);
+    }
+  }
 }
 
 pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
@@ -640,6 +675,77 @@ pub(crate) async fn resolve_public_media_addrs(
   }
 }
 
+fn media_doh_cache_get(host: &str, proxy_key: &str) -> Option<Vec<IpAddr>> {
+  let cache = MEDIA_DOH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut guard = cache.lock().ok()?;
+  let key = (host.to_ascii_lowercase(), proxy_key.to_string());
+  if let Some((ips, cached_at)) = guard.get(&key) {
+    if cached_at.elapsed() < Duration::from_secs(MEDIA_DOH_CACHE_TTL_SECS) && !ips.is_empty() {
+      return Some(ips.clone());
+    }
+    guard.remove(&key);
+  }
+  None
+}
+
+fn media_doh_cache_put(host: &str, proxy_key: &str, ips: Vec<IpAddr>) {
+  if ips.is_empty() {
+    return;
+  }
+  let cache = MEDIA_DOH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  let Ok(mut guard) = cache.lock() else {
+    return;
+  };
+  let now = std::time::Instant::now();
+  if guard.len() >= MAX_MEDIA_DOH_CACHE_ENTRIES {
+    let ttl = Duration::from_secs(MEDIA_DOH_CACHE_TTL_SECS);
+    guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
+  }
+  if guard.len() >= MAX_MEDIA_DOH_CACHE_ENTRIES {
+    if let Some(oldest_key) = guard
+      .iter()
+      .min_by_key(|(_, (_, ts))| *ts)
+      .map(|(k, _)| k.clone())
+    {
+      guard.remove(&oldest_key);
+    }
+  }
+  guard.insert((host.to_ascii_lowercase(), proxy_key.to_string()), (ips, now));
+}
+
+fn get_or_build_media_doh_client(proxy_url: Option<&url::Url>) -> Option<(String, reqwest::Client)> {
+  let proxy_key = match proxy_url {
+    Some(u) => crate::proxy_bridge::resolve_local_http_proxy(u)
+      .ok()?
+      .to_string(),
+    None => String::new(),
+  };
+  let cache = MEDIA_DOH_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(client) = guard.get(&proxy_key) {
+      return Some((proxy_key, client.clone()));
+    }
+  }
+  let mut builder = crate::platform::new_reqwest_client_builder()
+    .no_proxy()
+    .redirect(reqwest::redirect::Policy::none())
+    .tcp_nodelay(true)
+    .pool_idle_timeout(Duration::from_secs(30))
+    .pool_max_idle_per_host(2)
+    .timeout(Duration::from_secs(5));
+  if !proxy_key.is_empty() {
+    builder = builder.proxy(reqwest::Proxy::all(proxy_key.as_str()).ok()?);
+  }
+  let client = builder.build().ok()?;
+  if let Ok(mut guard) = cache.lock() {
+    if guard.len() >= MAX_MEDIA_DOH_CLIENT_CACHE_ENTRIES {
+      guard.clear();
+    }
+    guard.insert(proxy_key.clone(), client.clone());
+  }
+  Some((proxy_key, client))
+}
+
 async fn resolve_media_fake_ip(
   host: &str,
   port: u16,
@@ -652,15 +758,15 @@ async fn resolve_media_fake_ip(
     "https://dns.google/resolve",
     "https://dns.alidns.com/resolve",
   ];
-  let mut builder = crate::platform::new_reqwest_client_builder()
-    .no_proxy()
-    .redirect(reqwest::redirect::Policy::none())
-    .timeout(Duration::from_secs(5));
-  if let Some(proxy_url) = proxy_url {
-    let upstream = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
-    builder = builder.proxy(reqwest::Proxy::all(upstream.as_str()).ok()?);
+  let (proxy_key, client) = get_or_build_media_doh_client(proxy_url)?;
+  if let Some(cached_ips) = media_doh_cache_get(host, &proxy_key) {
+    return Some(
+      cached_ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect(),
+    );
   }
-  let client = builder.build().ok()?;
   let mut tasks = FuturesUnordered::new();
   for endpoint in DOH_ENDPOINTS {
     let client = client.clone();
@@ -689,13 +795,12 @@ async fn resolve_media_fake_ip(
               })
               .filter_map(|answer| answer.get("data")?.as_str()?.parse::<IpAddr>().ok())
               .filter(|ip| is_public_media_ip(*ip))
-              .map(|ip| SocketAddr::new(ip, port))
               .collect::<Vec<_>>(),
           )
         }
       };
       let (ipv4, ipv6) = tokio::join!(query("A", 1), query("AAAA", 28));
-      let combined: Vec<_> = ipv4.into_iter().flatten().chain(ipv6.into_iter().flatten()).collect();
+      let combined: Vec<IpAddr> = ipv4.into_iter().flatten().chain(ipv6.into_iter().flatten()).collect();
       if combined.is_empty() {
         None
       } else {
@@ -704,8 +809,14 @@ async fn resolve_media_fake_ip(
     });
   }
   while let Some(res) = tasks.next().await {
-    if let Some(addrs) = res {
-      return Some(addrs);
+    if let Some(ips) = res {
+      media_doh_cache_put(host, &proxy_key, ips.clone());
+      return Some(
+        ips
+          .into_iter()
+          .map(|ip| SocketAddr::new(ip, port))
+          .collect(),
+      );
     }
   }
   None
@@ -1027,5 +1138,16 @@ mod tests {
     assert!(is_proxy_or_waf_html_error(403, "Cloudflare attention required"));
     assert!(!is_proxy_or_waf_html_error(401, r#"{"error":"unauthorized"}"#));
     assert!(!is_proxy_or_waf_html_error(403, r#"{"error":"session expired"}"#));
+  }
+
+  #[test]
+  fn media_doh_cache_stores_and_retrieves_case_insensitively() {
+    let host = format!("media-{}.example.test", uuid::Uuid::new_v4().simple());
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    assert!(media_doh_cache_get(&host, "").is_none());
+    media_doh_cache_put(&host, "", vec![ip]);
+    let hit = media_doh_cache_get(&host.to_ascii_uppercase(), "").expect("cached hit");
+    assert_eq!(hit, vec![ip]);
+    assert!(media_doh_cache_get(&host, "http://127.0.0.1:9999").is_none());
   }
 }

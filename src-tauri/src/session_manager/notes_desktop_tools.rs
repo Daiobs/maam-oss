@@ -1420,6 +1420,7 @@ impl SessionManager {
           target_host: None,
           observed_command: None,
           connector_slug: None,
+          raw_approval: None,
           summary: if max_steps == 0 {
             format!("步骤 {step}（{target_name}）：{summary}")
           } else {

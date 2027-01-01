@@ -1068,6 +1068,7 @@ fn resolve_http_proxy_bridge(
     };
     if let Some(mut evicted) = guard.remove(&oldest_key) {
       crate::protocol_client::evict_protocol_http_client_by_local_url(evicted.local_url.as_str());
+      crate::protocol_muse::evict_unary_noise_pool_for_proxy_url(evicted.local_url.as_str());
       if let Some(tx) = evicted.shutdown.take() {
         let _ = tx.send(());
       }
@@ -1892,6 +1893,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 
       if route.route_changed && !local_url.is_empty() {
         crate::protocol_client::evict_protocol_http_client_by_local_url(&local_url);
+        crate::protocol_muse::evict_unary_noise_pool_for_proxy_url(&local_url);
         if route.failover_active {
           crate::observability::log_event(
             "INFO",
@@ -1990,6 +1992,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
             if let Some(next_route) = outcome.failover_target {
               if !local_url.is_empty() {
                 crate::protocol_client::evict_protocol_http_client_by_local_url(&local_url);
+                crate::protocol_muse::evict_unary_noise_pool_for_proxy_url(&local_url);
               }
               if let Some(next_cand) = static_candidates.get(next_route.node_index) {
                 let retry_started = Instant::now();

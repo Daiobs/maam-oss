@@ -99,7 +99,7 @@ mod group_execution;
 mod media_cache;
 mod mcp_headless_bridge;
 #[cfg(desktop)]
-pub(crate) use mcp_headless_bridge::CachedMcpMediaItem;
+pub(crate) use mcp_headless_bridge::{CachedMcpMediaItem, MAX_MCP_CACHED_MEDIA_ITEMS_PER_TURN};
 mod notes_desktop_tools;
 mod webview_lifecycle;
 
@@ -1470,6 +1470,9 @@ pub struct SessionManager {
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
   in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
+  pub(crate) app_data_dir: PathBuf,
+  #[cfg(desktop)]
+  mcp_turn_artifacts: Arc<mcp_headless_bridge::McpTurnArtifactState>,
   pub(crate) inner: Mutex<InnerState>,
 }
 
@@ -1676,6 +1679,9 @@ impl SessionManager {
       self_hosted_rt,
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
+      app_data_dir: app_data_dir.clone(),
+      #[cfg(desktop)]
+      mcp_turn_artifacts: Arc::new(mcp_headless_bridge::McpTurnArtifactState::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,

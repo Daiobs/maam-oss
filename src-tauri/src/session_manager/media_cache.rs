@@ -21,11 +21,23 @@ impl SessionManager {
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
       let brand = &bytes[8..12];
-      if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+      if brand == b"heic"
+        || brand == b"heix"
+        || brand == b"hevc"
+        || brand == b"hevx"
+        || brand == b"mif1"
+        || brand == b"msf1"
+      {
         return Some("image/heic");
       }
-      if brand == b"avif" {
+      if brand == b"avif" || brand == b"avis" {
         return Some("image/avif");
+      }
+      if brand == b"M4A " || brand == b"M4B " {
+        return Some("audio/mp4");
+      }
+      if brand == b"qt  " {
+        return Some("video/quicktime");
       }
       return Some("video/mp4");
     }
@@ -83,6 +95,7 @@ impl SessionManager {
           "csv" => Some("csv"),
           "tsv" => Some("tsv"),
           "json" => Some("json"),
+          "jsonl" | "ndjson" => Some("jsonl"),
           "xml" => Some("xml"),
           "yaml" | "yml" => Some("yaml"),
           "log" => Some("log"),
@@ -201,6 +214,7 @@ impl SessionManager {
       "md" | "markdown" => "text/markdown; charset=utf-8",
       "csv" => "text/csv; charset=utf-8",
       "json" => "application/json; charset=utf-8",
+      "jsonl" | "ndjson" => "application/x-ndjson; charset=utf-8",
       "xml" => "application/xml; charset=utf-8",
       "html" | "htm" => "text/html; charset=utf-8",
       "yaml" | "yml" => "text/yaml; charset=utf-8",
@@ -473,22 +487,83 @@ impl SessionManager {
     Some((mime, bytes))
   }
 
+  fn looks_like_binary_magic(bytes: &[u8]) -> bool {
+    if Self::detect_media_mime_from_magic(bytes).is_some() {
+      return true;
+    }
+    bytes.starts_with(b"PK\x03\x04")
+      || bytes.starts_with(b"PK\x05\x06")
+      || bytes.starts_with(b"\x1f\x8b")
+      || bytes.starts_with(b"\x7fELF")
+      || bytes.starts_with(b"SQLite format 3\0")
+      || bytes.starts_with(b"OggS")
+      || bytes.starts_with(b"fLaC")
+      || bytes.starts_with(b"Rar!")
+      || bytes.starts_with(b"7z\xbc\xaf\x27\x1c")
+      || bytes.starts_with(b"\xfd7zXZ\0")
+      || bytes.starts_with(b"\0asm")
+      || (bytes.starts_with(b"MZ") && bytes.iter().take(64).any(|&b| b == 0))
+  }
+
   pub(super) fn extract_utf8_text_preview(
     bytes: &[u8],
     mime: Option<&str>,
     name: Option<&str>,
     url: &str,
   ) -> Option<String> {
-    if !crate::protocol_client::is_text_previewable(mime, name, url) {
+    if bytes.is_empty() || Self::looks_like_binary_magic(bytes) {
       return None;
+    }
+    if let Some(m) = mime.map(str::trim).filter(|s| !s.is_empty()) {
+      let low = m.to_ascii_lowercase();
+      let is_svg = low.contains("svg");
+      if (!is_svg && low.starts_with("image/"))
+        || low.starts_with("video/")
+        || low.starts_with("audio/")
+        || low.starts_with("font/")
+        || low.contains("pdf")
+        || low.contains("zip")
+        || low.contains("gzip")
+        || low.contains("x-tar")
+        || low.contains("x-rar")
+        || low.contains("x-7z")
+        || low.contains("wasm")
+        || low.contains("openxmlformats")
+        || low.contains("msword")
+        || low.contains("ms-excel")
+        || low.contains("ms-powerpoint")
+      {
+        return None;
+      }
     }
     let slice = if bytes.len() > 32 * 1024 {
       &bytes[..32 * 1024]
     } else {
       bytes
     };
-    let text = String::from_utf8_lossy(slice);
-    let ctrl_count = text
+    if slice.contains(&0) {
+      return None;
+    }
+    let known_text = crate::protocol_client::is_text_previewable(mime, name, url);
+    let text_cow = if known_text {
+      String::from_utf8_lossy(slice)
+    } else {
+      // Allow UTF-8 content with any extension (e.g. .jsonl, .customext, Makefile),
+      // tolerating a cut multi-byte sequence at the 32 KiB prefix boundary.
+      let valid_len = slice.len();
+      let mut parsed: Option<&str> = None;
+      let max_back = if bytes.len() > 32 * 1024 { 3 } else { 0 };
+      for back in 0..=max_back {
+        if valid_len >= back {
+          if let Ok(s) = std::str::from_utf8(&slice[..valid_len - back]) {
+            parsed = Some(s);
+            break;
+          }
+        }
+      }
+      std::borrow::Cow::Borrowed(parsed?)
+    };
+    let ctrl_count = text_cow
       .chars()
       .take(512)
       .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
@@ -496,7 +571,7 @@ impl SessionManager {
     if ctrl_count > 6 {
       return None;
     }
-    let clipped: String = text.chars().take(16 * 1024).collect();
+    let clipped: String = text_cow.chars().take(16 * 1024).collect();
     if clipped.trim().is_empty() {
       None
     } else {

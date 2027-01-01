@@ -17,18 +17,21 @@ const FORK_ALLOWED_DOWNLOAD_PREFIX: &str =
   "https://github.com/daiobs/maam-oss/releases/download/";
 const UPSTREAM_LATEST_API_URL: &str =
   "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const FALLBACK_FORK_VERSION: &str = "0.9.18-oss.6";
+const FALLBACK_FORK_VERSION: &str = "0.9.18-oss.7";
 const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
   Some(v) => v,
   None => "",
 };
 
-fn current_fork_version(_app: &AppHandle) -> String {
+pub(crate) fn current_fork_version_static() -> &'static str {
   option_env!("MAAM_OSS_VERSION")
     .map(clean_version)
     .filter(|v| !v.is_empty())
     .unwrap_or(FALLBACK_FORK_VERSION)
-    .to_string()
+}
+
+fn current_fork_version(_app: &AppHandle) -> String {
+  current_fork_version_static().to_string()
 }
 
 fn is_allowed_http_loopback(url: &Url) -> bool {

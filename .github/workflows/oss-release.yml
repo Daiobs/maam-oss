@@ -16,7 +16,7 @@ on:
         default: false
         required: false
       release_tag:
-        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.6)
+        description: Release tag when running workflow_dispatch (required when publish_release=true, e.g. v0.9.18-oss.7)
         type: string
         default: ""
         required: false
@@ -61,7 +61,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.6"
+            tag="v${cfg_version}-oss.7"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -122,7 +122,7 @@ jobs:
             echo "Error: release_tag is required when workflow_dispatch runs with publish_release=true (refusing to fall back and overwrite an existing release)." >&2
             exit 1
           else
-            tag="v${cfg_version}-oss.6"
+            tag="v${cfg_version}-oss.7"
           fi
           ver="${tag#v}"
           ver="${ver#V}"
@@ -259,27 +259,35 @@ jobs:
           win_url="https://github.com/Daiobs/maam-oss/releases/download/${tag}/maam-oss-windows-x64-setup.exe"
 
           cat > "$pub_dir/release-notes.txt" <<'EOF'
-          ## 叠号 OSS 百号并发基础设施、审批/媒体保真修复与 MCP Phase 1 演进 (__TAG__)
+          ## 叠号 OSS 原生多模态 Agent 能力释放、工作区发现与百号并发传输升级 (__TAG__)
 
-          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），本版针对 100+ Muse 多账号自主并发协作场景落地 Phase 0 + Phase 1 全量基础设施扩容、实机缺陷根治与通用 MCP 原语升级。
+          基于上游开源项目 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) (`v__CFG_VERSION__`, Apache-2.0) 的独立长期演进开源桌面构建（分支 `oss-main`，不启用 `.pro-overlay`），本版围绕 **原生多模态能力无损透传、云端 VM 工作区原件可靠发现与防覆写快照、动态 MCP 能力发现、审批/取消/防重交闭环以及百账号规模并发传输** 进行架构级升级。
 
           ### 本版核心修复与增强（__TAG__）
-          1. **百号并发缓存与通道去瓶颈（Phase 0）**：
-             - 全面消除 32/48/64 低阈值整表清空抖动：`PROTOCOL_CLIENT_CACHE` 升至 256 LRU、`MUSE_CREDS_CACHE` 升至 256 LRU + 同键 Singleflight + 按账号定向失效、`BRIDGE_MAP` 升至 256/128、`sing-box` 单池活跃节点上限 64→160；
-             - `diehao_start_task(new_session=true)` 改走异步单连接 Noise 建会，提单延迟从 4.3s–49s 降至 ~1ms，并修复无 `request_node_id` 时误退回桌面 `direct` 通道的问题；
-             - 修复 `TcpListener::accept()` 瞬态错误退出监听循环、`LocalMcpTaskMap` 淘汰误触 `cancel_tx` 取消在途任务、`WaitingApproval` 淘汰保护、支持 `hard_timeout_secs`（60–1800s）与媒体落盘 `spawn_blocking` 异步卸载。
-          2. **4 项真机关键缺陷根治（Phase 0）**：
-             - **`.json` 产物静默篡改根治**：分离 `GET /fs/raw` 原始字节直读与 `POST /fs/read` JSON 信封解包，修正原件/缩略图双阶段回退顺序，扩展代码/文本/数据路径自动回收；
-             - **审批 5 连缺陷根治**：补齐 `resolve_studio_muse_approval_and_resume` 会话锁、策略传递、原 `waiting_approval` 任务回写与审批后严格历史对账防截断；隔离 Headless `auto_approve=false` 免受后台自动审批抢答与跨会话劫持；新增 `auto_approve_policy`（`off` / `safe_once` / `safe_always`）与结构化 Sentinel 审批元数据；
-             - **`lease-vm` 429/403/451 防风暴**：消除 HTTP 429 84× 放大、区分 403 WAF/地区风控与真掉线、显式归类 `error_kind=vm_unallocated`；
-             - **额度 Chunk 发现修复**：扩大 Next.js chunk 扫描范围并优先匹配订阅/设置 chunk，恢复批量账号实时额度采集。
-          3. **通用 MCP 观测、长轮询、工作区原语、负载精准去重与附件去重（Phase 1）**：
-             - `diehao_get_task` / `diehao_get_tasks` 新增无状态 `wait_ms`（0–25000ms）长轮询与结构化 `activity`（阶段/活动码/子代理数/活跃工具）；
-             - `resolve_target_account` 接入 `active_mcp_tasks` 负载均衡，并对审批恢复镜像任务按共享活动句柄与 `(account_uuid, session_id, request_node_id)` 去重，杜绝单次执行双重计载；新增通用原语 `diehao_list_sessions` / `diehao_delete_session` / `diehao_read_workspace_file`（严格 `workspace/` 沙箱越权防护）与 `media[].remote_path`；
-             - 同 VM 透明 SHA-256 附件去重复用，Headless `attachment_paths` 上限提至 12；实时 HTTP `tools/list` 按需裁剪未启用工具。
+          1. **云端 VM 工作区原件发现、读取与不可变轮次快照**：
+             - 新增 `diehao_list_workspace_files`（递归深度 1–4、安全过滤 `.git`/`node_modules`/`__pycache__` 与 `workspace/` 沙箱围栏）及 `diehao_read_workspace_file` 统一 `timeout_secs`（5–300s）与清晰 `workspace_file_not_found`（404）错误归类；
+             - 独占回合前后自动执行轻量 `workspace/` 快照差分（并发多会话或基线截断时 Fail-Closed 跳过，杜绝跨会话串文件），自动捕获静默写入工作区的多模态与文本/数据原件（`discovery_source="workspace_diff"`）；
+             - 新增持久化有界不可变轮次产物索引（`mcp_turn_artifacts.json` + SHA-256 + `captured_at_ms`），彻底消除跨会话同名文件覆写污染，并在缓存淘汰时通过 SHA-256 校验与 `artifact_stale_warning` 显式告警；
+             - 移除文本预览的扩展名白名单限制，基于魔数 + UTF-8 嗅探支持 `.jsonl`/`.toml` 等任意文本原件预览；单轮媒体缓存上限提升至 24 并透出 `media_total_count`/`media_truncated`。
+          2. **原生多模态透传与向前兼容（不硬编码上层业务）**：
+             - 小图片附件（≤2 MiB，魔数校验 `png/jpeg/webp/gif`）自动走原生内联 `{"type":"image",...}` 块直达模型视觉编码器；新增 `inject_file_manifest: false` 支持严格零改写透传 prompt；
+             - 新增 `pending_approval.raw_approval`（严格脱敏 + 字节上限）与 `widgets[]` 原样透出，放宽 `is_muse_blocking_activity` 为开放集合、修正 `ftyp` 魔数区分（`heic`/`avif`/`m4a`/`mov`/`mp4`）、保护 Markdown 代码围栏内示例不被误剥离、修复流式 `thinking` 块与 `chat.error` 误报 `done`；
+             - 同步上游 12s idle 文本推测媒体早退优化，避免文字提及媒体时无谓干等。
+          3. **动态 MCP 能力发现与协议契约增强**：
+             - `initialize` 返回真实 `fork_version`（`0.9.18-oss.7`）与 `capabilities.experimental.diehao`，实现标准 JSON-RPC `ping`；
+             - 新增 `diehao_get_capabilities` 动态查询实时版本、服务端时钟、真实附件/超时/轮询上限、原生特性开关及全量 `error_kinds`；
+             - `diehao_list_accounts` 补充 `server_time_ms`、`waiting_approval_mcp_tasks`、`auth_updated_at_ms`、`auth_expires_at_ms`、`auth_session_only` 及平台细粒度能力标签；`tools/call` 错误响应补充 `_meta.error_kind`；修复 `classify_mcp_error_kind` 对 `HTTP error: 503/504/451/429/401` 与误判数字串的边界。
+          4. **审批、取消与防重交可靠性闭环**：
+             - 根治向虚构/失效 `approval_id` 发起 `deny`/`allow` 误返 `done` 假成功（返回明确 `approval_not_found`，且不再覆写已提交任务的 `submitted=true`）；修复审批恢复 `baseline_seq` 范围限定与 `AlreadyResolved` 恢复竞态；
+             - 显式会话提交前自动查验远端 `request_node_id` 幂等防重交（截断时自动扩窗），新增跨账号自动选号并发去重（限定同平台自动新建会话）；
+             - 强化取消竞态防护（跨镜像共享原子取消标志 + `activity.phase="error"`）与 `diehao_get_tasks(wait_ms>0)` 响应语义（新增可选 `known_done_task_ids` 避免混合批次空转，同时保持轮询间隙完成 0ms 即时唤醒）。
+          5. **百账号并发传输与资源池优化**：
+             - 新增有界 Unary Noise WebSocket 连接池（上限 128、每键 2、空闲 45s / 最长存活 180s、`poisoned` 脏连接隔离及鉴权/代理切线自动驱逐），大幅降低高频控制面 RTT；
+             - `PROTOCOL_CLIENT_CACHE` 扩容至 512 LRU，新增 `MEDIA_DOH_CACHE`（512/300s）与 `MEDIA_DOH_CLIENT_CACHE`（64，随代理驱逐同步清理）；
+             - 回环 MCP Server 启用 `TCP_NODELAY`、单缓冲区响应写入与 `MAX_KEEPALIVE_REQUESTS=512`；引入 `AutoSelectReservation` 消除并发自动选号惊群；`MUSE_UPLOAD_DEDUP_CACHE` 升至 2048 LRU + `LOCAL_FILE_SHA256_CACHE`（512）；`CREDS_CACHE_TTL` 增加 ±20s 抖动并优先 `lease-vm` 减少冷唤醒开销。
 
           ### 既有核心能力基线（100% 保留）
-          - 完整保留 `v0.9.18-oss.1`–`oss.4` 全部能力：Muse 轻量协议 `Set-Cookie: hatch_sess` 滑动轮换持久化、`credential_updated_at_ms`、视频冷却真状态与语义治理、200MB 流式分片直传、回环 HTTP/1.1 Keep-Alive、独立标识 `com.daiobs.maam-oss` 100% 目录隔离、遥测默认关闭与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
+          - 完整保留 `v0.9.18-oss.1`–`oss.6` 全部能力与 100% MCP 向后兼容：Muse `Set-Cookie: hatch_sess` 滑动轮换持久化、视频冷却真状态治理、200MB 流式分片直传、`com.daiobs.maam-oss` 独立隔离目录、遥测默认关闭与 `Daiobs/maam-oss` 白名单 SHA-256 自动更新。
 
           ### 产物说明
           - `maam-oss-windows-x64-setup.exe`：Windows x64 NSIS 安装包

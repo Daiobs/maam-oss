@@ -344,9 +344,11 @@ impl PoolFailoverCoordinator {
     let pool = self.pools.entry(pool_id.to_string()).or_default();
     pool.expire_cooldowns(now, self.policy.recovery_mode);
     for node in available_nodes {
-      pool
-        .node_names
-        .insert(node.node_id.clone(), node.node_name.clone());
+      if pool.node_names.get(&node.node_id).map(String::as_str) != Some(node.node_name.as_str()) {
+        pool
+          .node_names
+          .insert(node.node_id.clone(), node.node_name.clone());
+      }
     }
     let available_ids: HashSet<&str> = available_nodes
       .iter()
@@ -422,9 +424,11 @@ impl PoolFailoverCoordinator {
     let pool = self.pools.entry(pool_id.to_string()).or_default();
     pool.expire_cooldowns(now, policy.recovery_mode);
     for node in available_nodes {
-      pool
-        .node_names
-        .insert(node.node_id.clone(), node.node_name.clone());
+      if pool.node_names.get(&node.node_id).map(String::as_str) != Some(node.node_name.as_str()) {
+        pool
+          .node_names
+          .insert(node.node_id.clone(), node.node_name.clone());
+      }
     }
     let available_ids: HashSet<&str> = available_nodes
       .iter()

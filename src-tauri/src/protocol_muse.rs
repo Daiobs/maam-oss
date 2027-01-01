@@ -21,10 +21,11 @@ use uuid::Uuid;
 mod headless;
 pub(crate) use headless::{
   clear_headless_manual_waiting_approval, delete_isolated_muse_session,
-  has_active_headless_manual_approval_for_account, inspect_isolated_muse_session_turn,
-  list_isolated_muse_sessions, mark_headless_manual_waiting_approval,
-  read_isolated_muse_workspace_file, MuseActivitySink, MuseAutoApprovePolicy,
-  MuseStrictTurnOutcome, MuseStrictTurnStatus,
+  evict_unary_noise_pool_for_account, evict_unary_noise_pool_for_proxy_url,
+  has_active_headless_manual_approval_for_account, inspect_isolated_muse_session_turn_with_options,
+  list_isolated_muse_sessions, list_isolated_muse_workspace_files,
+  mark_headless_manual_waiting_approval, read_isolated_muse_workspace_file, MuseActivitySink,
+  MuseAutoApprovePolicy, MuseStrictTurnOutcome, MuseStrictTurnStatus,
 };
 
 const MUSE_ORIGIN: &str = "https://muse.ai";
@@ -40,6 +41,7 @@ const MUSE_SINGLE_WRITE_FALLBACK_MAX: usize = 8 * 1024 * 1024;
 const MUSE_MAX_LOCAL_STREAM_BYTES: u64 = 200 * 1024 * 1024;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const MUSE_SUB_ACTION_DISCOVERY_COOLDOWN: Duration = Duration::from_secs(300);
+const MUSE_SUB_ACTION_DISCOVERY_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 const MIN_ROTATED_HATCH_SESS_LEN: usize = 32;
@@ -47,7 +49,9 @@ const ROTATED_HATCH_SESS_TTL: Duration = Duration::from_secs(1800);
 const ROTATED_HATCH_SESS_MAX_ENTRIES: usize = 256;
 const MAX_MUSE_CREDS_CACHE_ENTRIES: usize = 256;
 const MUSE_UPLOAD_DEDUP_TTL: Duration = Duration::from_secs(900);
-const MAX_MUSE_UPLOAD_DEDUP_ENTRIES: usize = 512;
+const MAX_MUSE_UPLOAD_DEDUP_ENTRIES: usize = 2048;
+#[cfg(desktop)]
+const MAX_LOCAL_FILE_SHA256_CACHE_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone)]
 struct MuseCredsCacheEntry {
@@ -74,11 +78,15 @@ static MUSE_CREDS_INFLIGHT_LOCKS: OnceLock<
 > = OnceLock::new();
 static MUSE_UPLOAD_DEDUP_CACHE: OnceLock<Mutex<HashMap<(String, String, u64), (String, Instant)>>> =
   OnceLock::new();
+#[cfg(desktop)]
+static LOCAL_FILE_SHA256_CACHE: OnceLock<Mutex<HashMap<(String, u128, u64), (String, Instant)>>> =
+  OnceLock::new();
 static MUSE_ROTATED_HATCH_SESS: OnceLock<Mutex<HashMap<String, (RotatedHatchSess, Instant)>>> =
   OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static MUSE_SUB_ACTION_DISCOVERY_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static MUSE_SUB_ACTION_LAST_DISCOVERY_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static MUSE_SUB_ACTION_LAST_DISCOVERY_AT: OnceLock<Mutex<Option<(Instant, bool)>>> =
+  OnceLock::new();
 static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn hatch_sess_hash_key(value: &str) -> String {
@@ -429,10 +437,28 @@ pub(crate) fn take_rotated_hatch_sess(anchor_cookie_header: &str) -> Option<Rota
   (exp > now).then_some(rot)
 }
 
+#[cfg(test)]
 fn should_attempt_sub_action_discovery(last_attempt: Option<Instant>, now: Instant) -> bool {
   match last_attempt {
     None => true,
     Some(prev) => now.saturating_duration_since(prev) >= MUSE_SUB_ACTION_DISCOVERY_COOLDOWN,
+  }
+}
+
+fn should_attempt_sub_action_discovery_with_outcome(
+  last: Option<(Instant, bool)>,
+  now: Instant,
+) -> bool {
+  match last {
+    None => true,
+    Some((prev, was_transport_err)) => {
+      let wait = if was_transport_err {
+        MUSE_SUB_ACTION_DISCOVERY_ERROR_BACKOFF
+      } else {
+        MUSE_SUB_ACTION_DISCOVERY_COOLDOWN
+      };
+      now.saturating_duration_since(prev) >= wait
+    }
   }
 }
 
@@ -1035,14 +1061,21 @@ fn next_chunk_priority(path: &str) -> u8 {
   }
 }
 
+enum SubActionDiscoveryOutcome {
+  Found(String),
+  CleanMiss,
+  TransportFailed,
+}
+
 async fn discover_muse_sub_action_id(
   client: &reqwest::Client,
   cookie_header: &str,
-) -> Option<String> {
+) -> SubActionDiscoveryOutcome {
   const MAX_CHUNKS: usize = 48;
   let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
   let mut script_paths: Vec<String> = Vec::new();
   let mut consecutive_net_errs = 0u32;
+  let mut any_http_ok = false;
   for page_path in ["/", "/settings"] {
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     if rem < Duration::from_secs(2) {
@@ -1062,12 +1095,13 @@ async fn discover_muse_sub_action_id(
     if !resp.status().is_success() {
       continue;
     }
+    any_http_ok = true;
     let Ok(html) = resp.text().await else {
       continue;
     };
     if let Some(inline_id) = extract_muse_sub_action_id_from_script(&html) {
       eprintln!("[muse-quota] discovered fetchSubscriptionAction inline from {page_path}");
-      return Some(inline_id);
+      return SubActionDiscoveryOutcome::Found(inline_id);
     }
     collect_next_static_script_paths(&html, &mut script_paths, MAX_CHUNKS);
     if script_paths.len() >= MAX_CHUNKS {
@@ -1093,7 +1127,7 @@ async fn discover_muse_sub_action_id(
         if let Ok(js) = resp.text().await {
           if let Some(id) = extract_muse_sub_action_id_from_script(&js) {
             eprintln!("[muse-quota] discovered fetchSubscriptionAction in chunk ({total_chunks} scanned)");
-            return Some(id);
+            return SubActionDiscoveryOutcome::Found(id);
           }
         }
       }
@@ -1103,7 +1137,11 @@ async fn discover_muse_sub_action_id(
     }
   }
   eprintln!("[muse-quota] failed to discover fetchSubscriptionAction across {total_chunks} chunks");
-  None
+  if !any_http_ok || consecutive_net_errs >= 3 {
+    SubActionDiscoveryOutcome::TransportFailed
+  } else {
+    SubActionDiscoveryOutcome::CleanMiss
+  }
 }
 
 async fn post_muse_sub_action(
@@ -1189,26 +1227,44 @@ pub async fn fetch_account_status(
           .get_or_init(|| Mutex::new(None))
           .lock()
           .ok()
-          .map(|g| should_attempt_sub_action_discovery(*g, now))
+          .map(|g| should_attempt_sub_action_discovery_with_outcome(*g, now))
           .unwrap_or(false);
         if allow_discovery {
-          if let Ok(mut g) = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-          {
-            *g = Some(now);
-          }
-          if let Some(fresh_id) = discover_muse_sub_action_id(&client, &effective_cookie).await {
-            if fresh_id != action_id {
-              if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
-                *g = Some(fresh_id.clone());
+          match discover_muse_sub_action_id(&client, &effective_cookie).await {
+            SubActionDiscoveryOutcome::Found(fresh_id) => {
+              if let Ok(mut g) = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+              {
+                *g = Some((Instant::now(), false));
               }
-              Some(fresh_id)
-            } else {
+              if fresh_id != action_id {
+                if let Ok(mut g) = MUSE_SUB_ACTION_ID.get_or_init(|| Mutex::new(None)).lock() {
+                  *g = Some(fresh_id.clone());
+                }
+                Some(fresh_id)
+              } else {
+                None
+              }
+            }
+            SubActionDiscoveryOutcome::CleanMiss => {
+              if let Ok(mut g) = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+              {
+                *g = Some((Instant::now(), false));
+              }
               None
             }
-          } else {
-            None
+            SubActionDiscoveryOutcome::TransportFailed => {
+              if let Ok(mut g) = MUSE_SUB_ACTION_LAST_DISCOVERY_AT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+              {
+                *g = Some((Instant::now(), true));
+              }
+              None
+            }
           }
         } else {
           None
@@ -1377,7 +1433,9 @@ pub async fn fetch_gateway_creds(
     if rem_secs < 2 {
       break 'wake_loop;
     }
-    if round % 3 == 0 {
+    // Try lease-vm first on round 0 (warm VMs skip an unnecessary /vm/wake RTT);
+    // wake cold VMs on rounds 1, 4, 7, 10, 13.
+    if round > 0 && round % 3 == 1 {
       let wake_url = format!("{MUSE_ORIGIN}/api/hatch/vm/wake");
       let wake_body = serde_json::json!({ "retry_count": round });
       if let Ok(wake_resp) = post_muse_json_with_retry_ext(
@@ -1808,6 +1866,7 @@ pub fn invalidate_account_caches(account_uuid: &str) {
       }
     }
   }
+  headless::evict_unary_noise_pool_for_account(account_uuid);
   if !clean_uuid.is_empty() {
     let prefix = format!("{clean_uuid}::");
     if let Some(cache) = MUSE_SIDE_CHAT_CACHE.get() {
@@ -1832,6 +1891,7 @@ fn evict_muse_creds_cache(cookie_header: &str, proxy_url: Option<&url::Url>) {
       guard.remove(&key);
     }
   }
+  headless::evict_unary_noise_pool_for_creds_key(&key);
 }
 
 fn muse_creds_inflight_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1867,11 +1927,14 @@ fn insert_muse_creds_cache_entry(
       break;
     }
   }
+  // Jitter creds TTL (±20s around 240s) so 100-account fleets don't expire simultaneously.
+  let base_secs = CREDS_CACHE_TTL.as_secs();
+  let jitter_secs = base_secs.saturating_sub(20) + (rand::random::<u64>() % 41);
   guard.insert(
     key,
     MuseCredsCacheEntry {
       creds,
-      expires_at: now + CREDS_CACHE_TTL,
+      expires_at: now + Duration::from_secs(jitter_secs),
       last_used: now,
       account_tag,
     },
@@ -1980,6 +2043,10 @@ struct MuseNoiseConn {
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
   stream_errors: HashMap<u64, String>,
+  created_at: Instant,
+  poisoned: bool,
+  last_err_pre_send: bool,
+  proxy_url_key: String,
 }
 
 /// Raw binary response handler for `GET /fs/raw/{rel}` and `GET /fs/thumbnail/{rel}`.
@@ -2107,7 +2174,8 @@ impl MuseNoiseConn {
     path: &str,
     body: &[u8],
   ) -> Result<(), (bool, String)> {
-    let frames = encrypt_noise_request(
+    self.last_err_pre_send = false;
+    let frames = match encrypt_noise_request(
       &mut self.transport,
       &mut self.send_nonce,
       stream_id,
@@ -2115,14 +2183,20 @@ impl MuseNoiseConn {
       verb,
       path,
       body,
-    )
-    .map_err(|e| (false, e))?;
+    ) {
+      Ok(f) => f,
+      Err(e) => {
+        self.poisoned = true;
+        self.last_err_pre_send = true;
+        return Err((false, e));
+      }
+    };
     for (idx, f) in frames.into_iter().enumerate() {
-      self
-        .ws
-        .send(Message::Binary(f.into()))
-        .await
-        .map_err(|e| (idx > 0, format!("Muse Noise 发送帧失败: {e}")))?;
+      if let Err(e) = self.ws.send(Message::Binary(f.into())).await {
+        self.poisoned = true;
+        self.last_err_pre_send = idx == 0;
+        return Err((idx > 0, format!("Muse Noise 发送帧失败: {e}")));
+      }
     }
     Ok(())
   }
@@ -2156,17 +2230,24 @@ impl MuseNoiseConn {
           continue;
         }
         Ok(Some(Ok(Message::Close(_)))) => {
+          self.poisoned = true;
           return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string()));
         }
         Ok(Some(Ok(_))) => continue,
-        Ok(_) => return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string())),
+        Ok(_) => {
+          self.poisoned = true;
+          return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string()));
+        }
         Err(_) => return Err(MuseReadErr::Timeout),
       };
       let mut plain = vec![0u8; raw_ws.len() + 32];
-      let pn = self
-        .transport
-        .read_message(self.recv_nonce, &raw_ws, &mut plain)
-        .map_err(|e| MuseReadErr::Fatal(format!("Muse Noise 解密失败: {e}")))?;
+      let pn = match self.transport.read_message(self.recv_nonce, &raw_ws, &mut plain) {
+        Ok(n) => n,
+        Err(e) => {
+          self.poisoned = true;
+          return Err(MuseReadErr::Fatal(format!("Muse Noise 解密失败: {e}")));
+        }
+      };
       self.recv_nonce += 1;
       let Ok(nf) = pb_decode(&plain[..pn]) else {
         continue;
@@ -2409,12 +2490,23 @@ impl MuseNoiseConn {
       let now = tokio::time::Instant::now();
       let deadline = total_deadline.min(idle_deadline);
       if now >= deadline {
+        self.poisoned = true;
+        self.last_err_pre_send = false;
         return Err(format!("Muse Noise 请求 {path} 超时"));
       }
-      let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
-        MuseReadErr::Timeout => format!("Muse Noise 请求 {path} 超时"),
-        MuseReadErr::Fatal(msg) => msg,
-      })?;
+      let ev = match self.read_next_event(deadline - now).await {
+        Ok(ev) => ev,
+        Err(MuseReadErr::Timeout) => {
+          self.poisoned = true;
+          self.last_err_pre_send = false;
+          return Err(format!("Muse Noise 请求 {path} 超时"));
+        }
+        Err(MuseReadErr::Fatal(msg)) => {
+          self.poisoned = true;
+          self.last_err_pre_send = false;
+          return Err(msg);
+        }
+      };
       match ev {
         MuseStreamEvent::Response {
           stream_id,
@@ -2473,6 +2565,8 @@ impl MuseNoiseConn {
           reason,
         } => {
           if stream_id == target_sid {
+            self.poisoned = true;
+            self.last_err_pre_send = false;
             return Err(format!("Muse Noise {path} 重置({code}): {reason}"));
           }
           self.ended_stream_ids.insert(stream_id);
@@ -2526,17 +2620,13 @@ impl MuseNoiseConn {
     let Some(rel) = normalize_muse_daemon_rel_path(raw_path) else {
       return None;
     };
-    let mut cand_paths = Vec::new();
-    cand_paths.push(rel.clone());
-    if !rel.starts_with("workspace/") {
-      cand_paths.push(format!("workspace/{rel}"));
-    } else if let Some(stripped) = rel.strip_prefix("workspace/") {
-      if !stripped.is_empty() {
-        cand_paths.push(stripped.to_string());
-      }
-    }
-    let mut seen_cand_paths = HashSet::new();
-    cand_paths.retain(|p| seen_cand_paths.insert(p.clone()));
+    // Strictly jail all daemon file fetches inside workspace/ (never strip workspace/ to query /<arbitrary>).
+    let ws_rel = if rel.starts_with("workspace/") {
+      rel
+    } else {
+      format!("workspace/{rel}")
+    };
+    let cand_paths = vec![ws_rel];
 
     let total_timeout = if max_bytes > 50 * 1024 * 1024 {
       Duration::from_secs(300)
@@ -2712,7 +2802,9 @@ impl MuseNoiseConn {
     }
   }
 
-  async fn fetch_all_pending_approvals_with_sessions(&mut self) -> Vec<MuseParsedApproval> {
+  async fn fetch_all_pending_approvals_with_sessions_result(
+    &mut self,
+  ) -> Result<Vec<MuseParsedApproval>, String> {
     Box::pin(async move {
       let val = match self
         .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
@@ -2720,17 +2812,25 @@ impl MuseNoiseConn {
       {
         Ok((status, val)) if (200..300).contains(&status) => val,
         Ok((status, val)) => {
-          eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
-          return Vec::new();
+          let detail = sanitize_muse_error_text(&val.to_string(), 240);
+          eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, detail);
+          return Err(format!("GET /approvals HTTP {status}: {detail}"));
         }
         Err(err) => {
           eprintln!("[muse-approval] GET /approvals err: {}", err);
-          return Vec::new();
+          return Err(format!("GET /approvals err: {err}"));
         }
       };
-      parse_muse_pending_approvals_with_sessions(&val)
+      Ok(parse_muse_pending_approvals_with_sessions(&val))
     })
     .await
+  }
+
+  async fn fetch_all_pending_approvals_with_sessions(&mut self) -> Vec<MuseParsedApproval> {
+    self
+      .fetch_all_pending_approvals_with_sessions_result()
+      .await
+      .unwrap_or_default()
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
@@ -2824,6 +2924,7 @@ fn normalize_muse_wire_decision(raw_decision: &str) -> String {
 enum MuseDecideOutcome {
   Resolved(u64),
   AlreadyResolved(u64),
+  NotFound(u64, Value),
   NeedsAuth,
   HttpError(u64, Value),
   TransportError(String),
@@ -2910,7 +3011,14 @@ async fn decide_muse_approval_reliable(
 
   if let Ok((st, _)) = &res {
     if *st == 409 {
-      let pending = conn.fetch_all_pending_approvals().await;
+      let pending = match conn.fetch_all_pending_approvals_with_sessions_result().await {
+        Ok(list) => list.into_iter().map(|p| p.request).collect::<Vec<_>>(),
+        Err(err) => {
+          return MuseDecideOutcome::TransportError(format!(
+            "审批冲突 (HTTP 409) 后核对待审批列表失败: {err}"
+          ));
+        }
+      };
       let Some(fresh) = pending.into_iter().find(|p| p.approval_id == clean_aid) else {
         return MuseDecideOutcome::AlreadyResolved(409);
       };
@@ -2964,7 +3072,18 @@ async fn decide_muse_approval_reliable(
   match res {
     Ok((st, _)) if (200..300).contains(&st) => MuseDecideOutcome::Resolved(st),
     Ok((st, _)) if st == 401 || st == 403 => MuseDecideOutcome::NeedsAuth,
-    Ok((st, _)) if matches!(st, 404 | 410) => MuseDecideOutcome::AlreadyResolved(st),
+    Ok((st, val)) if matches!(st, 404 | 410) => {
+      let detail_low = format_muse_fs_error_detail(&val).to_ascii_lowercase();
+      let explicitly_already_resolved = detail_low.contains("already resolved")
+        || detail_low.contains("already decided")
+        || detail_low.contains("already approved")
+        || detail_low.contains("already denied");
+      if explicitly_already_resolved {
+        MuseDecideOutcome::AlreadyResolved(st)
+      } else {
+        MuseDecideOutcome::NotFound(st, val)
+      }
+    }
     Ok((st, val)) => MuseDecideOutcome::HttpError(st, val),
     Err(err) => MuseDecideOutcome::TransportError(err),
   }
@@ -3254,6 +3373,76 @@ fn extract_muse_approval_session_ids(item: &Value) -> Vec<String> {
   out
 }
 
+fn sanitize_raw_approval_value(val: &Value, depth: u8) -> Value {
+  let mut budget = 16_384usize;
+  sanitize_raw_approval_value_budgeted(val, depth, &mut budget)
+}
+
+fn sanitize_raw_approval_value_budgeted(val: &Value, depth: u8, budget: &mut usize) -> Value {
+  if depth > 6 || *budget == 0 {
+    return Value::Null;
+  }
+  match val {
+    Value::Object(map) => {
+      let mut out = serde_json::Map::with_capacity(map.len().min(64));
+      for (k, v) in map.iter().take(64) {
+        if *budget == 0 {
+          break;
+        }
+        let norm: String = k
+          .chars()
+          .filter(|c| *c != '-' && *c != '_')
+          .flat_map(|c| c.to_lowercase())
+          .collect();
+        if norm.contains("cookie")
+          || norm.contains("authorization")
+          || norm.contains("token")
+          || norm.contains("secret")
+          || norm.contains("password")
+          || norm.contains("passwd")
+          || norm.contains("passphrase")
+          || norm.contains("apikey")
+          || norm.contains("hatchsess")
+          || norm.contains("jwt")
+          || norm.contains("credential")
+          || norm.contains("privatekey")
+          || norm.contains("accesskey")
+          || norm.contains("signingkey")
+          || norm.contains("bearer")
+          || norm.contains("proxyurl")
+          || norm.contains("proxyrelayurl")
+          || norm.starts_with("xauth")
+        {
+          continue;
+        }
+        *budget = budget.saturating_sub(k.len().saturating_add(4));
+        out.insert(k.clone(), sanitize_raw_approval_value_budgeted(v, depth + 1, budget));
+      }
+      Value::Object(out)
+    }
+    Value::Array(arr) => {
+      let mut items = Vec::with_capacity(arr.len().min(64));
+      for v in arr.iter().take(64) {
+        if *budget == 0 {
+          break;
+        }
+        *budget = budget.saturating_sub(2);
+        items.push(sanitize_raw_approval_value_budgeted(v, depth + 1, budget));
+      }
+      Value::Array(items)
+    }
+    Value::String(s) => {
+      let cap = (*budget).min(2000);
+      let cleaned = sanitize_muse_error_text(s, cap);
+      *budget = budget.saturating_sub(cleaned.len().saturating_add(2));
+      Value::String(cleaned)
+    }
+    other => {
+      *budget = budget.saturating_sub(8);
+      other.clone()
+    }
+  }
+}
 fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectApprovalRequest {
   build_muse_approval_request_with_sessions(item, approval_id).request
 }
@@ -3491,6 +3680,7 @@ fn build_muse_approval_request_with_sessions(
       target_host,
       observed_command,
       connector_slug,
+      raw_approval: Some(sanitize_raw_approval_value(item, 0)),
       message_revision,
       allow_always_scope,
       input_mode: None,
@@ -3945,8 +4135,9 @@ fn lookup_muse_upload_dedup(vm_id: &str, sha256_hex: &str, size: u64) -> Option<
   let cache = MUSE_UPLOAD_DEDUP_CACHE.get()?;
   let mut guard = cache.lock().ok()?;
   let key = (vm_id.to_string(), sha256_hex.to_string(), size);
-  if let Some((path, ts)) = guard.get(&key) {
+  if let Some((path, ts)) = guard.get_mut(&key) {
     if ts.elapsed() < MUSE_UPLOAD_DEDUP_TTL {
+      *ts = Instant::now();
       return Some(path.clone());
     }
     guard.remove(&key);
@@ -3986,6 +4177,24 @@ async fn hash_local_file_sha256_and_size(local_path: &str) -> Option<(String, u6
     if !meta.is_file() || meta.len() == 0 || meta.len() > MUSE_MAX_LOCAL_STREAM_BYTES {
       return None;
     }
+    let size = meta.len();
+    let mtime_nanos = meta
+      .modified()
+      .ok()
+      .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+      .map(|d| d.as_nanos())
+      .unwrap_or(0);
+    let cache_key = (path_owned.clone(), mtime_nanos, size);
+    if mtime_nanos > 0 {
+      if let Some(cache) = LOCAL_FILE_SHA256_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+          if let Some((cached_hex, ts)) = guard.get_mut(&cache_key) {
+            *ts = Instant::now();
+            return Some((cached_hex.clone(), size));
+          }
+        }
+      }
+    }
     let mut f = std::fs::File::open(&path_owned).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 262_144];
@@ -3998,7 +4207,22 @@ async fn hash_local_file_sha256_and_size(local_path: &str) -> Option<(String, u6
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Some((hex, meta.len()))
+    if mtime_nanos > 0 {
+      let cache = LOCAL_FILE_SHA256_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+      if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_LOCAL_FILE_SHA256_CACHE_ENTRIES {
+          if let Some(oldest_k) = guard
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone())
+          {
+            guard.remove(&oldest_k);
+          }
+        }
+        guard.insert(cache_key, (hex.clone(), Instant::now()));
+      }
+    }
+    Some((hex, size))
   })
   .await
   .ok()
@@ -4089,6 +4313,55 @@ async fn upload_muse_attachments_with_progress(
     }
 
     if let Some(local_p) = local_p_opt {
+      // Native multimodal vision passthrough: small local images (<= 2 MiB, <= 3 MiB total)
+      // are sent inline as {"type":"image","data_base64":...} so Muse sees them natively
+      // without executing shell scripts to read file_ref paths.
+      #[cfg(desktop)]
+      if att.data_base64.trim().is_empty() && mime.starts_with("image/") {
+        let p_owned = local_p.to_string();
+        let remaining_inline = MUSE_INLINE_TOTAL_IMAGE_MAX.saturating_sub(inline_image_bytes);
+        let inline_cap = MUSE_INLINE_SINGLE_IMAGE_MAX.min(remaining_inline);
+        if inline_cap > 0 {
+          let small_b64: Option<(usize, &'static str, String)> =
+            tokio::task::spawn_blocking(move || {
+              let meta = std::fs::metadata(&p_owned).ok()?;
+              let len = meta.len() as usize;
+              if !meta.is_file() || len == 0 || len > inline_cap {
+                return None;
+              }
+              let bytes = std::fs::read(&p_owned).ok()?;
+              if bytes.is_empty() || bytes.len() > inline_cap {
+                return None;
+              }
+              // Only inline vision formats verified by magic bytes; SVG/HEIC/BMP/mismatches stay on file_ref.
+              let magic_mime = detect_mime_from_magic(&bytes)?;
+              if !matches!(
+                magic_mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+              ) {
+                return None;
+              }
+              Some((
+                bytes.len(),
+                magic_mime,
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+              ))
+            })
+            .await
+            .ok()
+            .flatten();
+          if let Some((byte_len, verified_mime, b64)) = small_b64 {
+            inline_image_bytes = inline_image_bytes.saturating_add(byte_len);
+            items.push(serde_json::json!({
+              "type": "image",
+              "mime_type": verified_mime,
+              "data_base64": b64,
+              "filename": att.name,
+            }));
+            continue;
+          }
+        }
+      }
       let prefer_local_stream = att.data_base64.trim().is_empty()
         || !mime.starts_with("image/")
         || att.size > MUSE_INLINE_SINGLE_IMAGE_MAX;
@@ -4429,6 +4702,14 @@ async fn connect_muse_noise_with_refresh_tagged(
       queued_sub_lines: VecDeque::new(),
       ended_stream_ids: HashSet::new(),
       stream_errors: HashMap::new(),
+      created_at: Instant::now(),
+      poisoned: false,
+      last_err_pre_send: false,
+      proxy_url_key: proxy_url
+        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(u).ok())
+        .map(|u| u.to_string())
+        .or_else(|| proxy_url.map(|u| u.as_str().to_string()))
+        .unwrap_or_default(),
     });
   }
 
@@ -4488,6 +4769,20 @@ fn is_muse_active_activity(code: &str) -> bool {
   !code.is_empty() && !is_muse_idle_activity(code)
 }
 
+fn is_muse_non_blocking_activity(code: &str) -> bool {
+  is_muse_idle_activity(code)
+    || matches!(
+      code,
+      "responding" | "streaming" | "answering" | "writing_response" | "replying"
+    )
+}
+
+/// Open-set blocking activity check: any non-idle, non-streaming activity code (including
+/// future Muse native tools/modes) prevents premature 2.5s settlement.
+fn is_muse_blocking_activity(code: &str) -> bool {
+  !is_muse_non_blocking_activity(code)
+}
+
 fn is_muse_terminal_tool_event(ev_low: &str) -> bool {
   ["result", "done", "complete", "finish", "end", "error", "fail", "cancel"]
     .iter()
@@ -4521,20 +4816,77 @@ fn is_muse_approval_activity(code: &str) -> bool {
     || contains_review_keyword(&low)
 }
 
+fn percent_decode_url_path(input: &str) -> Option<String> {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0usize;
+  while i < bytes.len() {
+    if bytes[i] == b'%' && i + 2 < bytes.len() {
+      let hi = (bytes[i + 1] as char).to_digit(16);
+      let lo = (bytes[i + 2] as char).to_digit(16);
+      if let (Some(h), Some(l)) = (hi, lo) {
+        let decoded = ((h << 4) | l) as u8;
+        if decoded == 0 || decoded == b'\\' {
+          return None;
+        }
+        out.push(decoded);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(bytes[i]);
+    i += 1;
+  }
+  String::from_utf8(out).ok()
+}
+
 fn normalize_muse_daemon_rel_path(raw: &str) -> Option<String> {
   let trimmed = raw.trim();
   if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\\') || trimmed.contains('\0') {
     return None;
   }
-  let mut path_str = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-    url::Url::parse(trimmed)
+  let low_trimmed = trimmed.to_ascii_lowercase();
+  let mut path_str = if low_trimmed.starts_with("https://") || low_trimmed.starts_with("http://") {
+    // Inspect raw URL path BEFORE url::Url::parse collapses dot-segments (e.g. /%2e%2e/ -> /../).
+    let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest)?;
+    let raw_path_before_query = after_scheme
+      .find('/')
+      .map(|idx| &after_scheme[idx..])
+      .unwrap_or("");
+    let raw_path_only = raw_path_before_query
+      .split(['?', '#'])
+      .next()
+      .unwrap_or(raw_path_before_query);
+    let low_raw = raw_path_only.to_ascii_lowercase();
+    if low_raw.contains("%2e")
+      || low_raw.contains("%2f")
+      || low_raw.contains("%5c")
+      || low_raw.contains("%00")
+      || raw_path_only.split('/').any(|seg| seg == "..")
+    {
+      return None;
+    }
+    let raw_url_path = url::Url::parse(trimmed)
       .ok()
-      .map(|u| u.path().to_string())?
-  } else if let Some(rest) = trimmed.strip_prefix("sandbox://") {
+      .map(|u| u.path().to_string())?;
+    percent_decode_url_path(&raw_url_path)?
+  } else if low_trimmed.starts_with("sandbox://") {
+    let rest = &trimmed[10..];
     rest.split(['?', '#']).next().unwrap_or(rest).to_string()
   } else {
     trimmed.split(['?', '#']).next().unwrap_or(trimmed).to_string()
   };
+  // Re-check AFTER decoding to block double-encoded payloads like %252e%252e -> %2e%2e.
+  let low_decoded = path_str.to_ascii_lowercase();
+  if low_decoded.contains("%2e")
+    || low_decoded.contains("%2f")
+    || low_decoded.contains("%5c")
+    || low_decoded.contains("%00")
+    || path_str.contains('\\')
+    || path_str.contains('\0')
+  {
+    return None;
+  }
   for marker in ["/fs/raw/", "fs/raw/", "/media/raw/", "media/raw/"] {
     if let Some(pos) = path_str.find(marker) {
       path_str = path_str[pos + marker.len()..].to_string();
@@ -4543,14 +4895,35 @@ fn normalize_muse_daemon_rel_path(raw: &str) -> Option<String> {
   }
   if let Some(rest) = path_str.strip_prefix("/home/hatch/workspace/") {
     path_str = format!("workspace/{rest}");
-  } else if let Some(rest) = path_str.strip_prefix("/home/hatch/") {
-    path_str = format!("workspace/{}", rest.trim_start_matches('/'));
-  }
-  let rel = path_str.trim_start_matches('/').to_string();
-  if rel.is_empty() || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+  } else if path_str.starts_with("/home/hatch/") {
+    // Reject non-workspace home paths (e.g. /home/hatch/.bashrc, /home/hatch/.ssh/...).
     return None;
   }
-  Some(rel)
+  let had_leading_slash = path_str.starts_with('/');
+  let rel = path_str.trim_start_matches('/').to_string();
+  if rel.is_empty()
+    || rel.starts_with('~')
+    || rel.contains('\\')
+    || rel.contains('\0')
+    || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+  {
+    return None;
+  }
+  // Enforce workspace/ containment:
+  // - Multi-segment paths or absolute leading-'/' paths MUST reside under workspace/.
+  // - Single bare filenames (e.g. hex16 image "0123456789abcdef01.jpg" without leading '/' or '.')
+  //   are allowed and anchored inside workspace/ by fetch_daemon_file_bytes_with_source.
+  let first_seg = rel.split('/').next().unwrap_or("");
+  if first_seg.contains(':') {
+    return None;
+  }
+  if rel.starts_with("workspace/") && rel.len() > "workspace/".len() {
+    Some(rel)
+  } else if !had_leading_slash && !rel.contains('/') && !rel.starts_with('.') {
+    Some(rel)
+  } else {
+    None
+  }
 }
 
 fn parse_muse_transcript(raw: Option<&Value>) -> Option<Value> {
@@ -4711,7 +5084,24 @@ fn detect_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
   } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
     Some("image/gif")
   } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-    Some("video/mp4")
+    let brand = &bytes[8..12];
+    if brand == b"heic"
+      || brand == b"heix"
+      || brand == b"hevc"
+      || brand == b"hevx"
+      || brand == b"mif1"
+      || brand == b"msf1"
+    {
+      Some("image/heic")
+    } else if brand == b"avif" || brand == b"avis" {
+      Some("image/avif")
+    } else if brand == b"M4A " || brand == b"M4B " {
+      Some("audio/mp4")
+    } else if brand == b"qt  " {
+      Some("video/quicktime")
+    } else {
+      Some("video/mp4")
+    }
   } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
     Some("video/webm")
   } else if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
@@ -4734,6 +5124,41 @@ enum MuseMediaSource {
   HttpUrl(String),
 }
 
+pub(crate) fn contains_http_status_code(low: &str, code: &str) -> bool {
+  let prefixes = [
+    format!("http {code}"),
+    format!("http/1.1 {code}"),
+    format!("http/2 {code}"),
+    format!("http error: {code}"),
+    format!("http error {code}"),
+    format!("http status: {code}"),
+    format!("http status {code}"),
+    format!("status {code}"),
+    format!("status: {code}"),
+    format!("status={code}"),
+    format!("status_code={code}"),
+    format!("status_code: {code}"),
+    format!("({code})"),
+    format!("({code} "),
+  ];
+  let bytes = low.as_bytes();
+  for pat in &prefixes {
+    let mut start = 0usize;
+    while let Some(pos) = low[start..].find(pat.as_str()) {
+      let abs_end = start + pos + pat.len();
+      let boundary_ok = pat.ends_with(')')
+        || pat.ends_with(' ')
+        || abs_end >= bytes.len()
+        || !bytes[abs_end].is_ascii_digit();
+      if boundary_ok {
+        return true;
+      }
+      start = start + pos + 1;
+    }
+  }
+  false
+}
+
 pub(crate) fn sanitize_muse_error_text(raw: &str, max_chars: usize) -> String {
   const SENSITIVE_KEYS: &[&str] = &[
     "auth_token=",
@@ -4743,36 +5168,105 @@ pub(crate) fn sanitize_muse_error_text(raw: &str, max_chars: usize) -> String {
     "x-amz-signature=",
     "x-amz-credential=",
     "x-amz-security-token=",
+    "hatch_sess=",
+    "api_key=",
+    "apikey=",
+    "x-api-key=",
+    "password=",
+    "passwd=",
+    "secret=",
     "token=",
     "sig=",
     "cookie=",
   ];
+  const HEADER_PREFIXES: &[&str] = &[
+    "authorization:",
+    "proxy-authorization:",
+    "set-cookie:",
+    "cookie:",
+    "x-api-key:",
+  ];
+  const URL_SCHEMES: &[&str] = &["https://", "http://", "socks5h://", "socks5://", "wss://", "ws://"];
   let mut out = String::with_capacity(raw.len().min(max_chars.saturating_add(32)));
   let bytes = raw.as_bytes();
   let lower = raw.to_ascii_lowercase();
   let mut i = 0usize;
   while i < raw.len() {
+    let prev_boundary = i == 0
+      || matches!(
+        bytes[i - 1],
+        b'?'
+          | b'&'
+          | b';'
+          | b' '
+          | b'\t'
+          | b'\n'
+          | b'\r'
+          | b'"'
+          | b'\''
+          | b'('
+          | b'['
+          | b'{'
+          | b','
+          | b':'
+      );
+    // 1. Redact URL embedded credentials (scheme://user:pass@host -> scheme://<redacted>@host).
+    if let Some(scheme) = URL_SCHEMES.iter().find(|s| lower[i..].starts_with(*s)) {
+      let after_scheme = i + scheme.len();
+      let rest = &raw[after_scheme..];
+      let auth_end = rest
+        .find(|c: char| matches!(c, '/' | '?' | '#' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ')' | ']'))
+        .unwrap_or(rest.len());
+      let authority = &rest[..auth_end];
+      if let Some(at_pos) = authority.rfind('@') {
+        out.push_str(&raw[i..after_scheme]);
+        out.push_str("<redacted>@");
+        i = after_scheme + at_pos + 1;
+        continue;
+      }
+    }
+    // 2. Redact `Bearer <token>` values.
+    if prev_boundary && lower[i..].starts_with("bearer ") {
+      out.push_str(&raw[i..i + 7]);
+      out.push_str("<redacted>");
+      i += 7;
+      while i < raw.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+      }
+      while let Some(ch) = raw[i..].chars().next() {
+        if matches!(
+          ch,
+          ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';'
+        ) {
+          break;
+        }
+        i += ch.len_utf8();
+      }
+      continue;
+    }
+    // 3. Redact colon-delimited sensitive HTTP headers (Cookie:, Set-Cookie:, Authorization:, X-Api-Key:).
+    if prev_boundary {
+      if let Some(hdr) = HEADER_PREFIXES.iter().find(|h| lower[i..].starts_with(*h)) {
+        out.push_str(&raw[i..i + hdr.len()]);
+        out.push_str(" <redacted>");
+        i += hdr.len();
+        while i < raw.len() && matches!(bytes[i], b' ' | b'\t') {
+          i += 1;
+        }
+        while let Some(ch) = raw[i..].chars().next() {
+          if matches!(ch, '\n' | '\r' | '"' | '\'' | '}') {
+            break;
+          }
+          i += ch.len_utf8();
+        }
+        continue;
+      }
+    }
+    // 4. Redact key=value secret pairs.
     let mut matched_key_len: Option<usize> = None;
-    for key in SENSITIVE_KEYS {
-      if lower[i..].starts_with(key) {
-        let prev_ok = i == 0
-          || matches!(
-            bytes[i - 1],
-            b'?'
-              | b'&'
-              | b';'
-              | b' '
-              | b'\t'
-              | b'\n'
-              | b'\r'
-              | b'"'
-              | b'\''
-              | b'('
-              | b'['
-              | b'{'
-              | b','
-          );
-        if prev_ok {
+    if prev_boundary {
+      for key in SENSITIVE_KEYS {
+        if lower[i..].starts_with(key) {
           matched_key_len = Some(key.len());
           break;
         }
@@ -4818,6 +5312,7 @@ struct MuseMediaCandidate {
   fallback_http_url: Option<String>,
   fallback_thumbnail_url: Option<String>,
   is_thumbnail_source: bool,
+  discovery_source: Option<String>,
 }
 
 fn non_empty_json_str(v: Option<&Value>) -> Option<String> {
@@ -4936,6 +5431,9 @@ fn push_or_update_muse_candidate(
     if existing.kind == "file" && cand.kind != "file" {
       existing.kind = cand.kind;
     }
+    if existing.discovery_source.is_none() {
+      existing.discovery_source = cand.discovery_source;
+    }
     return;
   }
   seen.insert(cand.dedup_key.clone(), out.len());
@@ -4985,6 +5483,7 @@ fn push_daemon_candidate_from_path_with_fallback(
       fallback_http_url,
       fallback_thumbnail_url,
       is_thumbnail_source: false,
+      discovery_source: None,
     },
   );
 }
@@ -5193,6 +5692,7 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
         fallback_http_url: None,
         fallback_thumbnail_url: None,
         is_thumbnail_source: false,
+        discovery_source: None,
       });
     }
     let rel = normalize_muse_daemon_rel_path(path_str)?;
@@ -5208,6 +5708,7 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       fallback_http_url: None,
       fallback_thumbnail_url: None,
       is_thumbnail_source: false,
+      discovery_source: None,
     });
   }
   if low.starts_with("file:") {
@@ -5229,6 +5730,7 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
         fallback_http_url: None,
         fallback_thumbnail_url: None,
         is_thumbnail_source: false,
+        discovery_source: None,
       });
     }
     let rel = normalize_muse_daemon_rel_path(path_str)?;
@@ -5241,6 +5743,7 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       fallback_http_url: None,
       fallback_thumbnail_url: None,
       is_thumbnail_source: false,
+      discovery_source: None,
     });
   }
   if let Some((path_str, short_name)) = is_hex16_image_filename(trimmed) {
@@ -5256,6 +5759,7 @@ fn parse_muse_bracket_tag(inner: &str) -> Option<MuseMediaCandidate> {
       fallback_http_url: None,
       fallback_thumbnail_url: None,
       is_thumbnail_source: false,
+      discovery_source: None,
     });
   }
   None
@@ -5467,6 +5971,7 @@ fn collect_muse_media_recursive(
             fallback_http_url: variant_url.clone(),
             fallback_thumbnail_url: variant_thumb_url.clone(),
             is_thumbnail_source: false,
+            discovery_source: None,
           },
         );
         handled_source = true;
@@ -5489,6 +5994,7 @@ fn collect_muse_media_recursive(
                 fallback_http_url: variant_url.clone(),
                 fallback_thumbnail_url: variant_thumb_url.clone(),
                 is_thumbnail_source: false,
+                discovery_source: None,
               },
             );
             handled_source = true;
@@ -5537,6 +6043,7 @@ fn collect_muse_media_recursive(
                   fallback_http_url: variant_url.clone(),
                   fallback_thumbnail_url: variant_thumb_url.clone(),
                   is_thumbnail_source: false,
+                  discovery_source: None,
                 },
               );
               handled_source = true;
@@ -5610,6 +6117,7 @@ fn collect_muse_media_recursive(
                 fallback_http_url: None,
                 fallback_thumbnail_url: None,
                 is_thumbnail_source: is_thumb,
+                discovery_source: None,
               },
             );
           }
@@ -5827,39 +6335,77 @@ fn strip_muse_sandbox_markdown_placeholders(text: &str) -> String {
   let mut out = String::with_capacity(text.len());
   let bytes = text.as_bytes();
   let mut i = 0usize;
+  let mut at_line_start = true;
+  let mut active_fence: Option<(u8, usize)> = None;
   while i < bytes.len() {
-    if i + 2 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'[' {
-      if let Some(close_bracket) = text[i + 2..].find("](") {
-        let label = &text[i + 2..i + 2 + close_bracket];
-        if !label.contains('\n') {
-          let url_start = i + 2 + close_bracket + 2;
-          if let Some(close_paren) = text[url_start..].find(')') {
-            let target = text[url_start..url_start + close_paren].trim();
-            if target.starts_with("sandbox://")
-              || target.starts_with("/fs/raw/")
-              || target.starts_with("/media/raw/")
-              || target.starts_with("workspace/")
-            {
-              i = url_start + close_paren + 1;
-              continue;
+    if at_line_start {
+      let mut j = i;
+      while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        j += 1;
+      }
+      if j + 2 < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+        let ch = bytes[j];
+        let mut count = 0usize;
+        while j + count < bytes.len() && bytes[j + count] == ch {
+          count += 1;
+        }
+        if count >= 3 {
+          let line_end = text[i..].find('\n').map(|o| i + o + 1).unwrap_or(bytes.len());
+          let after_fence = &text[j + count..line_end];
+          let only_trailing_ws = after_fence
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+          if let Some((fch, fcount)) = active_fence {
+            if fch == ch && count >= fcount && only_trailing_ws {
+              active_fence = None;
+            }
+          } else {
+            active_fence = Some((ch, count));
+          }
+          out.push_str(&text[i..line_end]);
+          i = line_end;
+          at_line_start = true;
+          continue;
+        }
+      }
+    }
+    if active_fence.is_none() {
+      if i + 2 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'[' {
+        if let Some(close_bracket) = text[i + 2..].find("](") {
+          let label = &text[i + 2..i + 2 + close_bracket];
+          if !label.contains('\n') {
+            let url_start = i + 2 + close_bracket + 2;
+            if let Some(close_paren) = text[url_start..].find(')') {
+              let target = text[url_start..url_start + close_paren].trim();
+              if target.starts_with("sandbox://")
+                || target.starts_with("/fs/raw/")
+                || target.starts_with("/media/raw/")
+                || target.starts_with("workspace/")
+              {
+                i = url_start + close_paren + 1;
+                at_line_start = false;
+                continue;
+              }
             }
           }
         }
       }
-    }
-    if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
-      if let Some(rel_end) = text[i + 1..].find(']') {
-        let end = i + 1 + rel_end;
-        let inner = &text[i + 1..end];
-        let followed_by_paren = bytes.get(end + 1).copied() == Some(b'(');
-        if !followed_by_paren && should_strip_bracket_media_tag(inner) {
-          i = end + 1;
-          continue;
+      if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+        if let Some(rel_end) = text[i + 1..].find(']') {
+          let end = i + 1 + rel_end;
+          let inner = &text[i + 1..end];
+          let followed_by_paren = bytes.get(end + 1).copied() == Some(b'(');
+          if !followed_by_paren && should_strip_bracket_media_tag(inner) {
+            i = end + 1;
+            at_line_start = false;
+            continue;
+          }
         }
       }
     }
     if let Some(ch) = text[i..].chars().next() {
       out.push(ch);
+      at_line_start = ch == '\n';
       i += ch.len_utf8();
     } else {
       break;
@@ -6529,6 +7075,88 @@ fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplaceme
   None
 }
 
+fn upsert_raw_widget_entry(raw_widgets: &mut Vec<Value>, candidate: &Value) {
+  let payload = candidate.get("payload").filter(|v| v.is_object()).unwrap_or(candidate);
+  let widget_id = [
+    payload.get("widget_id"),
+    candidate.get("widget_id"),
+    payload.get("presentation_id"),
+    candidate.get("presentation_id"),
+    payload.get("id"),
+    candidate.get("id"),
+  ]
+  .into_iter()
+  .flatten()
+  .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()));
+  let data_val = payload
+    .get("data")
+    .and_then(muse_parse_json_or_clone)
+    .or_else(|| candidate.get("data").and_then(muse_parse_json_or_clone))
+    .unwrap_or(Value::Null);
+  let kind = payload
+    .get("kind")
+    .or_else(|| candidate.get("kind"))
+    .or_else(|| data_val.get("kind"))
+    .and_then(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+  if widget_id.is_none() && kind.is_none() {
+    return;
+  }
+  let mut obj = serde_json::Map::new();
+  if let Some(wid) = widget_id {
+    obj.insert("widget_id".to_string(), Value::String(wid.to_string()));
+  }
+  if let Some(k) = kind {
+    obj.insert("kind".to_string(), Value::String(k.to_string()));
+  }
+  if !data_val.is_null() {
+    obj.insert("data".to_string(), sanitize_raw_approval_value(&data_val, 0));
+  }
+  let built = Value::Object(obj);
+  if let Some(wid) = widget_id {
+    if let Some(existing) = raw_widgets
+      .iter_mut()
+      .find(|w| w.get("widget_id").and_then(|v| v.as_str()) == Some(wid))
+    {
+      *existing = built;
+      return;
+    }
+  }
+  if raw_widgets.len() < 32 {
+    raw_widgets.push(built);
+  }
+}
+
+fn collect_muse_raw_widgets_from_value(val: &Value, raw_widgets: &mut Vec<Value>) {
+  let payload = val.get("payload").filter(|v| v.is_object()).unwrap_or(val);
+  let ev_name = muse_event_name(val);
+  if ev_name == "delta.presentation"
+    || val.get("widget_id").is_some()
+    || payload.get("widget_id").is_some()
+  {
+    upsert_raw_widget_entry(raw_widgets, val);
+  }
+  for container in [val, payload] {
+    for key in ["widgets", "presentations"] {
+      if let Some(arr) = container.get(key).and_then(Value::as_array) {
+        for item in arr {
+          upsert_raw_widget_entry(raw_widgets, item);
+        }
+      } else if let Some(obj) = container.get(key).and_then(Value::as_object) {
+        for (k, v) in obj {
+          if let Some(mut v_obj) = v.as_object().cloned() {
+            v_obj
+              .entry("widget_id".to_string())
+              .or_insert_with(|| Value::String(k.clone()));
+            upsert_raw_widget_entry(raw_widgets, &Value::Object(v_obj));
+          }
+        }
+      }
+    }
+  }
+}
+
 fn collect_muse_widgets_from_value(
   val: &Value,
   out: &mut HashMap<String, MuseWidgetReplacement>,
@@ -6539,8 +7167,15 @@ fn collect_muse_widgets_from_value(
       let replace = match out.get(&wid) {
         None => true,
         Some(MuseWidgetReplacement::Empty) => !matches!(rep, MuseWidgetReplacement::Empty),
-        Some(MuseWidgetReplacement::Text(_)) => matches!(rep, MuseWidgetReplacement::Options(_)),
-        Some(MuseWidgetReplacement::Options(_)) => false,
+        Some(MuseWidgetReplacement::Text(old)) => match &rep {
+          MuseWidgetReplacement::Options(_) => true,
+          MuseWidgetReplacement::Text(new_t) => new_t.len() > old.len(),
+          MuseWidgetReplacement::Empty => false,
+        },
+        Some(MuseWidgetReplacement::Options(old_opts)) => match &rep {
+          MuseWidgetReplacement::Options(new_opts) => new_opts.len() > old_opts.len(),
+          _ => false,
+        },
       };
       if replace {
         out.insert(wid, rep);
@@ -6671,6 +7306,7 @@ fn extract_current_turn_history_reply_text(hist_val: &Value, sent_node_id: &str)
 
 async fn reconnect_and_resubscribe_muse(
   conn: &mut MuseNoiseConn,
+  account_uuid: Option<&str>,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   session_id: Option<&str>,
@@ -6679,8 +7315,14 @@ async fn reconnect_and_resubscribe_muse(
     let Ok(client) = build_protocol_http_client(proxy_url, 20) else {
       return false;
     };
-    let ProtocolOutcome::Ok(mut fresh_conn) =
-      connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, true).await
+    let ProtocolOutcome::Ok(mut fresh_conn) = connect_muse_noise_with_refresh_tagged(
+      &client,
+      proxy_url,
+      cookie_header,
+      true,
+      account_uuid,
+    )
+    .await
     else {
       return false;
     };
@@ -6779,8 +7421,14 @@ async fn poll_studio_history_into_stream_state(
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(10))
     .await;
   if hist_res.is_err()
-    && reconnect_and_resubscribe_muse(conn, proxy_url, cookie_header, state.session_id.as_deref())
-      .await
+    && reconnect_and_resubscribe_muse(
+      conn,
+      state.account_uuid.as_deref(),
+      proxy_url,
+      cookie_header,
+      state.session_id.as_deref(),
+    )
+    .await
   {
     hist_res = conn
       .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(10))
@@ -6810,6 +7458,29 @@ fn muse_history_entries_after_seq<'a>(hist_val: &'a Value, min_seq: i64) -> Vec<
         && e.get("seq").and_then(Value::as_i64).is_some_and(|seq| seq > min_seq)
     })
     .collect()
+}
+
+/// Scopes post-`min_seq` recovery strictly inside `sent_node_id`'s turn window (never crosses a
+/// subsequent `message.user` event, preventing cross-turn reply theft).
+fn muse_history_entries_after_seq_scoped<'a>(
+  hist_val: &'a Value,
+  min_seq: i64,
+  sent_node_id: &str,
+) -> Vec<&'a Value> {
+  let clean_node = sent_node_id.trim();
+  if !clean_node.is_empty() {
+    if let Some((_, window)) = muse_history_turn_window(hist_val, clean_node) {
+      return window
+        .into_iter()
+        .filter(|e| {
+          (history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation")
+            && e.get("seq").and_then(Value::as_i64).is_some_and(|seq| seq > min_seq)
+        })
+        .collect();
+    }
+    return Vec::new();
+  }
+  muse_history_entries_after_seq(hist_val, min_seq)
 }
 
 fn muse_history_latest_meta(hist_val: &Value) -> (Option<i64>, Option<String>) {
@@ -6851,6 +7522,7 @@ async fn try_recover_muse_reply_from_history(
   if hist_res.is_err() {
     if reconnect_and_resubscribe_muse(
       conn,
+      state.account_uuid.as_deref(),
       proxy_url,
       cookie_header,
       state.session_id.as_deref(),
@@ -6866,7 +7538,7 @@ async fn try_recover_muse_reply_from_history(
   if let Ok((st, hist_val)) = hist_res {
     if (200..300).contains(&st) {
       let mut entries = if let Some(base_seq) = state.baseline_history_seq {
-        muse_history_entries_after_seq(&hist_val, base_seq)
+        muse_history_entries_after_seq_scoped(&hist_val, base_seq, &state.sent_node_id)
       } else if has_node {
         muse_history_turn(&hist_val, &state.sent_node_id, Some(&state.seen_message_ids))
       } else {
@@ -6876,8 +7548,10 @@ async fn try_recover_muse_reply_from_history(
         entries = muse_history_turn(&hist_val, "", Some(&state.seen_message_ids));
       }
       collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
+      collect_muse_raw_widgets_from_value(&hist_val, &mut state.raw_widgets);
       for entry in &entries {
         collect_muse_widgets_from_value(entry, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
       }
       let recovered = extract_muse_reply_text_from_entries(&entries);
       let rec_trim = recovered.trim();
@@ -6971,6 +7645,7 @@ async fn finalize_muse_reply_media(
         fallback_http_url: None,
         fallback_thumbnail_url: None,
         is_thumbnail_source: false,
+        discovery_source: None,
       });
     }
     if !state.studio_no_thumb
@@ -7004,11 +7679,14 @@ async fn finalize_muse_reply_media(
       };
       for entry in &hist_entries {
         collect_muse_widgets_from_value(entry, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
       }
       if state.reply_text.contains("[[hatch_widget:") {
         collect_muse_widgets_from_value(&val, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(&val, &mut state.raw_widgets);
         for entry in muse_history_entries_sorted(&val) {
           collect_muse_widgets_from_value(entry, &mut state.widgets);
+          collect_muse_raw_widgets_from_value(entry, &mut state.raw_widgets);
         }
       }
       let hist_cands = if use_full_turn_window {
@@ -7092,6 +7770,8 @@ struct MuseStreamState {
   seen_media_keys: HashSet<String>,
   captured_candidates: Vec<MuseMediaCandidate>,
   widgets: HashMap<String, MuseWidgetReplacement>,
+  raw_widgets: Vec<Value>,
+  account_uuid: Option<String>,
   prompt_hint: String,
   studio_no_thumb: bool,
   expected_media_kind: Option<String>,
@@ -7362,6 +8042,16 @@ fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
       || text.contains("[[hatch_widget:")
       || muse_text_asks_user_choice(text)
       || muse_text_looks_like_refusal_or_error(text))
+  {
+    return false;
+  }
+  // Upstream v0.10.x cherry-pick: when media expectation is only text-inferred (not caller-explicit)
+  // and the agent has finished its turn and remained idle for >= 12s, exit cleanly without hanging.
+  if state.expected_media_kind.is_none()
+    && state.saw_message_done
+    && is_muse_idle_activity(&state.last_activity_code)
+    && state.active_subagent_count == 0
+    && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(12)
   {
     return false;
   }
@@ -7704,7 +8394,7 @@ fn apply_root_agent_status_update(state: &mut MuseStreamState, payload: &Value) 
 fn muse_turn_still_working(payload: &Value, state: &MuseStreamState) -> bool {
   muse_message_done_has_pending_work(payload)
     || state.active_subagent_count > 0
-    || is_muse_waiting_activity(&state.last_activity_code)
+    || is_muse_blocking_activity(&state.last_activity_code)
 }
 
 pub struct MuseInlineAutoApprove<'a> {
@@ -7749,6 +8439,7 @@ async fn try_handle_muse_approval(
             if matches!(outcome, MuseDecideOutcome::TransportError(_))
               && Box::pin(reconnect_and_resubscribe_muse(
                 conn,
+                state.account_uuid.as_deref(),
                 proxy_url,
                 cookie_header,
                 state.session_id.as_deref(),
@@ -7786,10 +8477,32 @@ async fn try_handle_muse_approval(
               MuseDecideOutcome::NeedsAuth => {
                 return Some(ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()));
               }
+              MuseDecideOutcome::NotFound(status, resp_val) => {
+                eprintln!(
+                  "[muse-auto-approve] inline decide not_found HTTP {} aid={}: {}",
+                  status,
+                  aid,
+                  sanitize_muse_error_text(&resp_val.to_string(), 240)
+                );
+                // If Sentinel already cleared this approval, ignore it and keep streaming instead
+                // of trapping the turn in an unresolvable WaitingApproval state.
+                if let Ok(pending_list) = conn.fetch_all_pending_approvals_with_sessions_result().await {
+                  let still_pending = pending_list
+                    .iter()
+                    .any(|p| p.request.approval_id == aid);
+                  if !still_pending {
+                    ignored_approval_ids.insert(aid.clone());
+                    state.last_meaningful_event_at = Instant::now();
+                    return None;
+                  }
+                }
+              }
               MuseDecideOutcome::HttpError(status, resp_val) => {
                 eprintln!(
                   "[muse-auto-approve] inline decide HTTP {} aid={}: {}",
-                  status, aid, resp_val
+                  status,
+                  aid,
+                  sanitize_muse_error_text(&resp_val.to_string(), 240)
                 );
               }
               MuseDecideOutcome::TransportError(err) => {
@@ -7953,11 +8666,8 @@ async fn process_muse_event_line(
         state.cur_msg_has_text = false;
         state.cur_bubble_start_offset = state.reply_text.len();
         state.cur_bubble_text.clear();
-        if state.saw_message_done {
-          state.active_subagent_count = 0;
-          if is_muse_waiting_activity(&state.last_activity_code) {
-            state.last_activity_code = "responding".to_string();
-          }
+        if state.saw_message_done && is_muse_blocking_activity(&state.last_activity_code) {
+          state.last_activity_code = "responding".to_string();
         }
       }
       state.settle_deadline = None;
@@ -8002,11 +8712,8 @@ async fn process_muse_event_line(
         } else {
           t
         };
-        if state.saw_message_done {
-          state.active_subagent_count = 0;
-          if is_muse_waiting_activity(&state.last_activity_code) {
-            state.last_activity_code = "responding".to_string();
-          }
+        if state.saw_message_done && is_muse_blocking_activity(&state.last_activity_code) {
+          state.last_activity_code = "responding".to_string();
         }
         if state.need_paragraph_sep && !state.reply_text.trim().is_empty() {
           if !state.reply_text.ends_with('\n') && !chunk.starts_with('\n') {
@@ -8218,6 +8925,8 @@ async fn process_muse_event_line(
       if !is_subagent {
         collect_muse_widgets_from_value(&ev, &mut state.widgets);
         collect_muse_widgets_from_value(payload, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(&ev, &mut state.raw_widgets);
+        collect_muse_raw_widgets_from_value(payload, &mut state.raw_widgets);
         refresh_muse_reply_widgets(state, progress_tx);
       }
       let extra_cands = collect_muse_media_candidates(&ev);
@@ -8231,6 +8940,8 @@ async fn process_muse_event_line(
       if !is_subagent {
         collect_muse_widgets_from_value(&ev, &mut state.widgets);
         collect_muse_widgets_from_value(payload, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(&ev, &mut state.raw_widgets);
+        collect_muse_raw_widgets_from_value(payload, &mut state.raw_widgets);
       }
       let mut msg_text = String::new();
       let mut media_candidates: Vec<MuseMediaCandidate> = Vec::new();
@@ -8277,12 +8988,10 @@ async fn process_muse_event_line(
         }
         for m in msgs[start_idx..].iter().rev() {
           if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-            if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-              for p in parts {
-                if !state.cur_msg_has_text {
-                  if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                    msg_text.push_str(t);
-                  }
+            if !state.cur_msg_has_text {
+              if let Some(content_val) = m.get("content") {
+                if let Some(extracted) = extract_muse_value_text(content_val) {
+                  msg_text.push_str(&extracted);
                 }
               }
             }
@@ -8494,6 +9203,8 @@ async fn process_muse_event_line(
       if !is_subagent {
         collect_muse_widgets_from_value(&ev, &mut state.widgets);
         collect_muse_widgets_from_value(payload, &mut state.widgets);
+        collect_muse_raw_widgets_from_value(&ev, &mut state.raw_widgets);
+        collect_muse_raw_widgets_from_value(payload, &mut state.raw_widgets);
       }
       let mut media_cands = Vec::new();
       for key in ["resources", "images", "files", "attachments", "media", "widgets"] {
@@ -8523,13 +9234,11 @@ async fn process_muse_event_line(
       let msg_id_owned = muse_event_message_id(&ev, payload).map(ToString::to_string);
       if let Some(txt) = ev
         .get("display_text")
-        .or_else(|| payload.get("display_text"))
-        .or_else(|| payload.get("content"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(extract_muse_value_text)
+        .or_else(|| payload.get("display_text").and_then(extract_muse_value_text))
+        .or_else(|| payload.get("content").and_then(extract_muse_value_text))
       {
-        append_muse_bubble_text(state, msg_id_owned.as_deref(), txt, progress_tx);
+        append_muse_bubble_text(state, msg_id_owned.as_deref(), &txt, progress_tx);
       }
       refresh_muse_reply_widgets(state, progress_tx);
       state.saw_message_done = true;
@@ -8590,6 +9299,48 @@ async fn process_muse_event_line(
       None
     }
     _ => {
+      if !is_subagent
+        && matches!(
+          ev_low.as_str(),
+          "error"
+            | "chat.error"
+            | "stream.error"
+            | "session.error"
+            | "turn.error"
+            | "quota.exceeded"
+            | "quota.error"
+        )
+      {
+        let err_detail = format_muse_fs_error_detail(payload);
+        let err_detail = if err_detail.is_empty() {
+          format_muse_fs_error_detail(&ev)
+        } else {
+          err_detail
+        };
+        let err_low = err_detail.to_ascii_lowercase();
+        if contains_http_status_code(&err_low, "401")
+          || err_low.contains("unauthorized")
+          || err_low.contains("session expired")
+          || err_low.contains("unauthenticated")
+        {
+          return Some(ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string()));
+        }
+        if !err_detail.is_empty() {
+          if detect_muse_video_quota_exhausted(&err_detail) || ev_low.starts_with("quota.") {
+            append_muse_bubble_text(state, None, &err_detail, progress_tx);
+            state.saw_message_done = true;
+            state.last_activity_code = "error".to_string();
+            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
+            return None;
+          }
+          if !muse_state_has_output(state) {
+            return Some(ProtocolOutcome::FallbackWebView(format!(
+              "Muse {ev_name}: {}",
+              sanitize_muse_error_text(&err_detail, 400)
+            )));
+          }
+        }
+      }
       if (ev_low.starts_with("tool.")
         || ev_low.contains("tool_call")
         || ev_low.contains("tool_use"))
@@ -8775,7 +9526,7 @@ async fn drain_muse_queued_sub_lines(
       state.chat_stream_ended = true;
       if state.saw_message_done
         && state.active_subagent_count == 0
-        && !is_muse_waiting_activity(&state.last_activity_code)
+        && !is_muse_blocking_activity(&state.last_activity_code)
         && state.settle_deadline.is_none()
         && muse_can_arm_settle(state)
       {
@@ -8832,6 +9583,7 @@ async fn stream_muse_reply_with_session(
 ) -> ProtocolOutcome<ProtocolReply> {
   Box::pin(stream_muse_reply_core_ext(
     conn,
+    None,
     proxy_url,
     cookie_header,
     sent_node_id,
@@ -8857,6 +9609,7 @@ async fn stream_muse_reply_with_session(
 #[allow(clippy::too_many_arguments)]
 async fn stream_muse_reply_core(
   conn: &mut MuseNoiseConn,
+  account_uuid: Option<&str>,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
@@ -8870,9 +9623,10 @@ async fn stream_muse_reply_core(
   expected_media_kind: Option<&str>,
   strict_session_scope: bool,
   activity_sink: Option<Arc<MuseActivitySink>>,
-) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
+) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>, Vec<Value>) {
   Box::pin(stream_muse_reply_core_ext(
     conn,
+    account_uuid,
     proxy_url,
     cookie_header,
     sent_node_id,
@@ -8958,13 +9712,14 @@ async fn reconcile_strict_resume_turn_from_history(
     state.resume_reconcile_stagnant_count = 0;
     progressed = true;
   }
-  let keep_waiting = analysis.still_in_progress && state.resume_reconcile_stagnant_count < 3;
+  let keep_waiting = analysis.still_in_progress && state.resume_reconcile_stagnant_count < 15;
   (keep_waiting, progressed)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_muse_reply_core_ext(
   conn: &mut MuseNoiseConn,
+  account_uuid: Option<&str>,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
@@ -8982,7 +9737,7 @@ async fn stream_muse_reply_core_ext(
   pre_send_approval_ids: Option<HashSet<String>>,
   strict_session_scope: bool,
   activity_sink: Option<Arc<MuseActivitySink>>,
-) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
+) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>, Vec<Value>) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(hard_timeout_secs.max(60));
   let mut idle_deadline = (started_at + Duration::from_secs(150)).min(hard_deadline);
@@ -9016,6 +9771,11 @@ async fn stream_muse_reply_core_ext(
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
     widgets: HashMap::new(),
+    raw_widgets: Vec::new(),
+    account_uuid: account_uuid
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string),
     prompt_hint: prompt_hint.unwrap_or("").to_string(),
     studio_no_thumb,
     expected_media_kind: expected_media_kind
@@ -9079,7 +9839,7 @@ async fn stream_muse_reply_core_ext(
     )
     .await
     {
-      return (res, state.captured_candidates);
+      return (res, state.captured_candidates, state.raw_widgets);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
@@ -9111,7 +9871,7 @@ async fn stream_muse_reply_core_ext(
           )
           .await
           {
-            return (res, state.captured_candidates);
+            return (res, state.captured_candidates, state.raw_widgets);
           }
           continue;
         }
@@ -9130,7 +9890,7 @@ async fn stream_muse_reply_core_ext(
         )
         .await
         {
-          return (res, state.captured_candidates);
+          return (res, state.captured_candidates, state.raw_widgets);
         }
         if muse_can_arm_settle(&state) {
           if chat_stream_id.is_none() && !state.sent_node_id.trim().is_empty() {
@@ -9178,6 +9938,7 @@ async fn stream_muse_reply_core_ext(
               thread_url: None,
             }),
             state.captured_candidates,
+            state.raw_widgets,
           );
         }
         state.settle_deadline = None;
@@ -9197,7 +9958,7 @@ async fn stream_muse_reply_core_ext(
       )
       .await
         && state.active_subagent_count == 0
-        && !is_muse_waiting_activity(&state.last_activity_code)
+        && !is_muse_blocking_activity(&state.last_activity_code)
       {
         state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
       }
@@ -9223,7 +9984,7 @@ async fn stream_muse_reply_core_ext(
         }
         idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(45)).min(hard_deadline);
         if state.active_subagent_count == 0
-          && !is_muse_waiting_activity(&state.last_activity_code)
+          && !is_muse_blocking_activity(&state.last_activity_code)
           && state.settle_deadline.is_none()
         {
           state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
@@ -9231,8 +9992,13 @@ async fn stream_muse_reply_core_ext(
       }
     }
 
+    let approval_probe_interval = if started_at.elapsed() >= Duration::from_secs(30) {
+      Duration::from_millis(4000)
+    } else {
+      Duration::from_millis(2000)
+    };
     if state.last_text_at.elapsed() >= Duration::from_secs(1)
-      && last_probe_at.elapsed() >= Duration::from_millis(2000)
+      && last_probe_at.elapsed() >= approval_probe_interval
     {
       last_probe_at = Instant::now();
       if let Some(approval) = fetch_matching_pending_approval(
@@ -9257,7 +10023,7 @@ async fn stream_muse_reply_core_ext(
         )
         .await
         {
-          return (res, state.captured_candidates);
+          return (res, state.captured_candidates, state.raw_widgets);
         }
         continue;
       }
@@ -9276,7 +10042,7 @@ async fn stream_muse_reply_core_ext(
       )
       .await
       {
-        return (res, state.captured_candidates);
+        return (res, state.captured_candidates, state.raw_widgets);
       }
     }
 
@@ -9292,7 +10058,7 @@ async fn stream_muse_reply_core_ext(
       Err(MuseReadErr::Timeout) => {
         let awaiting_expected = muse_awaiting_expected_media(&state);
         let no_active_wait =
-          state.active_subagent_count == 0 && !is_muse_waiting_activity(&state.last_activity_code);
+          state.active_subagent_count == 0 && !is_muse_blocking_activity(&state.last_activity_code);
         let quiet_elapsed = state.last_meaningful_event_at.elapsed();
         let expected_fallback_ready = if !awaiting_expected || !state.saw_message_done || !no_active_wait {
           false
@@ -9319,7 +10085,8 @@ async fn stream_muse_reply_core_ext(
             let wait_secs = if state.chat_stream_ended { 45 } else { 90 };
             quiet_elapsed >= Duration::from_secs(wait_secs)
           } else {
-            false
+            // Bound audio / any / future explicit expected_media_kind instead of hanging until hard_timeout.
+            quiet_elapsed >= Duration::from_secs(180)
           }
         };
         if awaiting_expected && !expected_fallback_ready {
@@ -9363,7 +10130,7 @@ async fn stream_muse_reply_core_ext(
             )
             .await
             {
-              return (res, state.captured_candidates);
+              return (res, state.captured_candidates, state.raw_widgets);
             }
             continue;
           }
@@ -9398,6 +10165,7 @@ async fn stream_muse_reply_core_ext(
                 thread_url: None,
               }),
               state.captured_candidates,
+              state.raw_widgets,
             );
           }
           return (
@@ -9407,6 +10175,7 @@ async fn stream_muse_reply_core_ext(
               thread_url: None,
             }),
             state.captured_candidates,
+            state.raw_widgets,
           );
         }
         let quiet_ready = if awaiting_expected {
@@ -9415,8 +10184,8 @@ async fn stream_muse_reply_core_ext(
           state.saw_message_done
             && muse_state_has_output(&state)
             && ((no_active_wait && quiet_elapsed >= Duration::from_secs(8))
-              || (state.root_completed_bubbles >= 2 && quiet_elapsed >= Duration::from_secs(12))
-              || quiet_elapsed >= Duration::from_secs(60))
+              || (state.chat_stream_ended && quiet_elapsed >= Duration::from_secs(15))
+              || quiet_elapsed >= Duration::from_secs(90))
         };
         if quiet_ready {
           if let Some(approval) = fetch_matching_pending_approval(
@@ -9441,7 +10210,7 @@ async fn stream_muse_reply_core_ext(
             )
             .await
             {
-              return (res, state.captured_candidates);
+              return (res, state.captured_candidates, state.raw_widgets);
             }
             continue;
           }
@@ -9480,6 +10249,7 @@ async fn stream_muse_reply_core_ext(
               thread_url: None,
             }),
             state.captured_candidates,
+            state.raw_widgets,
           );
         }
         if let Some(sd) = state.settle_deadline {
@@ -9506,7 +10276,7 @@ async fn stream_muse_reply_core_ext(
               )
               .await
               {
-                return (res, state.captured_candidates);
+                return (res, state.captured_candidates, state.raw_widgets);
               }
               continue;
             }
@@ -9547,13 +10317,14 @@ async fn stream_muse_reply_core_ext(
                   thread_url: None,
                 }),
                 state.captured_candidates,
+                state.raw_widgets,
               );
             }
             state.settle_deadline = None;
           }
         }
         if state.last_text_at.elapsed() >= Duration::from_secs(1)
-          && last_probe_at.elapsed() >= Duration::from_millis(2000)
+          && last_probe_at.elapsed() >= approval_probe_interval
         {
           last_probe_at = Instant::now();
           if let Some(approval) = fetch_matching_pending_approval(
@@ -9578,7 +10349,7 @@ async fn stream_muse_reply_core_ext(
             )
             .await
             {
-              return (res, state.captured_candidates);
+              return (res, state.captured_candidates, state.raw_widgets);
             }
             continue;
           }
@@ -9593,6 +10364,7 @@ async fn stream_muse_reply_core_ext(
           fatal_reconnects += 1;
           if reconnect_and_resubscribe_muse(
             conn,
+            state.account_uuid.as_deref(),
             proxy_url,
             cookie_header,
             state.session_id.as_deref(),
@@ -9620,6 +10392,7 @@ async fn stream_muse_reply_core_ext(
           fatal_reconnects += 1;
           if reconnect_and_resubscribe_muse(
             conn,
+            state.account_uuid.as_deref(),
             proxy_url,
             cookie_header,
             state.session_id.as_deref(),
@@ -9678,7 +10451,7 @@ async fn stream_muse_reply_core_ext(
             } else {
               ProtocolOutcome::FallbackWebView(msg)
             };
-            return (outcome, state.captured_candidates);
+            return (outcome, state.captured_candidates, state.raw_widgets);
           }
           continue;
         }
@@ -9686,7 +10459,7 @@ async fn stream_muse_reply_core_ext(
           state.chat_stream_ended = true;
           if state.saw_message_done
             && state.active_subagent_count == 0
-            && !is_muse_waiting_activity(&state.last_activity_code)
+            && !is_muse_blocking_activity(&state.last_activity_code)
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
@@ -9730,7 +10503,7 @@ async fn stream_muse_reply_core_ext(
               } else {
                 ProtocolOutcome::FallbackWebView(msg)
               };
-              return (outcome, state.captured_candidates);
+              return (outcome, state.captured_candidates, state.raw_widgets);
             }
             continue;
           }
@@ -9739,7 +10512,7 @@ async fn stream_muse_reply_core_ext(
           state.chat_stream_ended = true;
           if state.saw_message_done
             && state.active_subagent_count == 0
-            && !is_muse_waiting_activity(&state.last_activity_code)
+            && !is_muse_blocking_activity(&state.last_activity_code)
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
@@ -9769,11 +10542,12 @@ async fn stream_muse_reply_core_ext(
                 format!("Muse chat.stream 重置({code}): {trimmed_reason}")
               }),
               state.captured_candidates,
+              state.raw_widgets,
             );
           }
           if state.saw_message_done
             && state.active_subagent_count == 0
-            && !is_muse_waiting_activity(&state.last_activity_code)
+            && !is_muse_blocking_activity(&state.last_activity_code)
             && state.settle_deadline.is_none()
             && muse_can_arm_settle(&state)
           {
@@ -9803,7 +10577,7 @@ async fn stream_muse_reply_core_ext(
     )
     .await
     {
-      return (res, state.captured_candidates);
+      return (res, state.captured_candidates, state.raw_widgets);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(120)).min(hard_deadline);
@@ -9826,6 +10600,7 @@ async fn stream_muse_reply_core_ext(
       && fatal_reconnects > 0
       && reconnect_and_resubscribe_muse(
         conn,
+        state.account_uuid.as_deref(),
         proxy_url,
         cookie_header,
         state.session_id.as_deref(),
@@ -9856,7 +10631,7 @@ async fn stream_muse_reply_core_ext(
       )
       .await
       {
-        return (res, state.captured_candidates);
+        return (res, state.captured_candidates, state.raw_widgets);
       }
       if tokio::time::Instant::now() < idle_deadline {
         continue 'stream_wait;
@@ -9891,6 +10666,7 @@ async fn stream_muse_reply_core_ext(
       && fatal_reconnects > 0
       && reconnect_and_resubscribe_muse(
         conn,
+        state.account_uuid.as_deref(),
         proxy_url,
         cookie_header,
         state.session_id.as_deref(),
@@ -9925,7 +10701,7 @@ async fn stream_muse_reply_core_ext(
       )
       .await
       {
-        return (res, state.captured_candidates);
+        return (res, state.captured_candidates, state.raw_widgets);
       }
       if tokio::time::Instant::now() < idle_deadline {
         continue 'stream_wait;
@@ -9962,6 +10738,7 @@ async fn stream_muse_reply_core_ext(
         thread_url: None,
       }),
       state.captured_candidates,
+      state.raw_widgets,
     )
   } else if state.post_deny_resume {
     (
@@ -9971,6 +10748,7 @@ async fn stream_muse_reply_core_ext(
         thread_url: None,
       }),
       state.captured_candidates,
+      state.raw_widgets,
     )
   } else if state.saw_unmatched_approval_signal {
     eprintln!(
@@ -9983,6 +10761,7 @@ async fn stream_muse_reply_core_ext(
           .to_string(),
       ),
       state.captured_candidates,
+      state.raw_widgets,
     )
   } else {
     let elapsed = started_at.elapsed().as_secs();
@@ -10013,7 +10792,11 @@ async fn stream_muse_reply_core_ext(
         "Muse 原生协议暂未收到完整回复（等待 {elapsed}s 未收到事件流，可能服务端排队或网络波动），请点击「同步回复」或稍后重试"
       )
     };
-    (ProtocolOutcome::FallbackWebView(detail), state.captured_candidates)
+    (
+      ProtocolOutcome::FallbackWebView(detail),
+      state.captured_candidates,
+      state.raw_widgets,
+    )
   }
 }
 
@@ -10029,9 +10812,7 @@ async fn fetch_matching_pending_approval_strict(
     .into_iter()
     .find(|item| {
       !ignored_ids.contains(&item.request.approval_id)
-        && clean_sid.is_none_or(|sid| {
-          item.session_ids.is_empty() || item.session_ids.iter().any(|c| c == sid)
-        })
+        && clean_sid.is_none_or(|sid| item.session_ids.iter().any(|c| c == sid))
     })
     .map(|item| item.request)
 }
@@ -10625,15 +11406,29 @@ fn attach_muse_thread_url(
 
 pub(crate) fn is_muse_session_not_found_error(msg: &str) -> bool {
   let lower = msg.to_ascii_lowercase();
-  lower.contains("http 404")
-    || lower.contains("status 404")
+  if lower.contains("workspace_file_not_found")
+    || lower.contains("approval_not_found")
+    || lower.contains("/fs/raw")
+    || lower.contains("/fs/read")
+    || lower.contains("/fs/list")
+    || lower.contains("/approvals/")
+    || msg.contains("工作区文件不存在")
+    || msg.contains("工作区目录不存在")
+    || msg.contains("审批不存在")
+  {
+    return false;
+  }
+  lower.contains("session_not_found")
     || lower.contains("session not found")
     || lower.contains("conversation not found")
-    || (lower.contains("not found")
+    || ((lower.contains("http 404") || lower.contains("status 404") || lower.contains("not found"))
       && (lower.contains("/chat/subscribe")
         || lower.contains("/chat/stream")
+        || lower.contains("/chat/history")
+        || lower.contains("/api/session")
         || lower.contains("chat.stream")
-        || lower.contains("session")))
+        || lower.contains("session")
+        || msg.contains("会话")))
 }
 
 fn is_muse_startup_not_ready_error(msg: &str) -> bool {
@@ -11220,6 +12015,12 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     MuseDecideOutcome::NeedsAuth => {
       return ProtocolOutcome::NeedsAuth("Muse 登录已过期".to_string());
     }
+    MuseDecideOutcome::NotFound(status, resp_val) => {
+      let safe_val = sanitize_muse_error_text(&resp_val.to_string(), 400);
+      return ProtocolOutcome::FallbackWebView(format!(
+        "Muse 审批不存在或已过期 (approval_not_found, HTTP {status}): {safe_val}"
+      ));
+    }
     MuseDecideOutcome::HttpError(status, resp_val) => {
       let safe_val = sanitize_muse_error_text(&resp_val.to_string(), 400);
       return ProtocolOutcome::FallbackWebView(format!("Muse 审批提交返回 HTTP {status}: {safe_val}"));
@@ -11234,6 +12035,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
   ignored_ids.insert(clean_aid.to_string());
   let outcome = Box::pin(stream_muse_reply_core_ext(
     &mut conn,
+    None,
     proxy_url,
     cookie_header,
     last_user_node_id.unwrap_or_default(),
@@ -11340,6 +12142,8 @@ pub async fn sync_session_reply_or_approval(
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
     widgets: HashMap::new(),
+    raw_widgets: Vec::new(),
+    account_uuid: None,
     prompt_hint: String::new(),
     studio_no_thumb: false,
     expected_media_kind: None,
@@ -11555,6 +12359,8 @@ pub(crate) async fn run_muse_session_followup_watcher(
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
+      raw_widgets: Vec::new(),
+      account_uuid: None,
       prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
@@ -11744,7 +12550,9 @@ where
       MuseDecideOutcome::Resolved(_) => {
         resolved_count += 1;
       }
-      MuseDecideOutcome::AlreadyResolved(_) | MuseDecideOutcome::HttpError(_, _) => {}
+      MuseDecideOutcome::AlreadyResolved(_)
+      | MuseDecideOutcome::NotFound(_, _)
+      | MuseDecideOutcome::HttpError(_, _) => {}
       MuseDecideOutcome::NeedsAuth => {
         if resolved_count == 0 {
           return Err("muse_approval_needs_auth".to_string());
@@ -11778,6 +12586,7 @@ pub(crate) struct MuseStudioSendParams {
   pub max_media_bytes: usize,
   pub auto_approve_policy: MuseAutoApprovePolicy,
   pub expected_media_kind: Option<String>,
+  pub inject_file_manifest: bool,
   pub activity_sink: Option<Arc<MuseActivitySink>>,
 }
 
@@ -11791,6 +12600,7 @@ pub(crate) struct MuseStudioMediaItem {
   pub remote_url: Option<String>,
   pub bytes: Option<Vec<u8>>,
   pub source_variant: Option<String>,
+  pub discovery_source: Option<String>,
   pub download_error: Option<String>,
 }
 
@@ -11802,12 +12612,17 @@ pub(crate) enum MuseStudioOutcome {
     request_node_id: String,
     text: String,
     media: Vec<MuseStudioMediaItem>,
+    widgets: Vec<Value>,
+    /// True when returned from a remote-history dedup hit on a non-latest turn (must NOT
+    /// overwrite an existing immutable turn artifact snapshot with current live-VM bytes).
+    preserve_existing_snapshot: bool,
   },
   NeedsApproval {
     session_id: String,
     request_node_id: String,
     approval: DirectApprovalRequest,
   },
+  ApprovalNotFound(String),
   NeedsVerify {
     session_id: String,
     request_node_id: String,
@@ -11887,20 +12702,40 @@ pub(crate) async fn create_isolated_muse_session(
   if cookie_header.trim().is_empty() {
     return Err("缺少 Muse 登录 Cookie".to_string());
   }
-  let client = build_protocol_http_client(proxy_url, 30)?;
-  let noise_out = if account_uuid.trim().is_empty() {
-    connect_muse_noise(&client, proxy_url, cookie_header).await
-  } else {
-    connect_muse_noise_for_account(&client, proxy_url, cookie_header, account_uuid).await
-  };
-  let mut conn = match noise_out {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return Err("建立 Muse 连接前存在待审批请求".to_string());
+  let mut last_err = String::new();
+  for attempt in 0..2 {
+    let (mut conn, pool_key, reused) = match headless::acquire_unary_noise_conn(
+      account_uuid,
+      proxy_url,
+      cookie_header,
+      30,
+      attempt == 0,
+    )
+    .await
+    {
+      ProtocolOutcome::Ok(v) => v,
+      ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("建立 Muse 连接前存在待审批请求".to_string());
+      }
+    };
+    match start_isolated_muse_session_on_conn(&mut conn, title).await {
+      Ok(sid) => {
+        headless::release_pooled_unary_noise_conn(&pool_key, conn);
+        return Ok(sid);
+      }
+      Err(err) => {
+        last_err = err;
+        // Non-idempotent POST /session/start: retry ONLY if the reused pooled socket failed
+        // strictly BEFORE sending any frame (never retry on timeout, read EOF, or API error).
+        if attempt == 0 && reused && conn.last_err_pre_send {
+          continue;
+        }
+        return Err(last_err);
+      }
     }
-  };
-  start_isolated_muse_session_on_conn(&mut conn, title).await
+  }
+  Err(last_err)
 }
 
 fn default_studio_approval_picker(approval: &DirectApprovalRequest) -> Option<String> {
@@ -11919,6 +12754,7 @@ fn once_only_studio_approval_picker(approval: &DirectApprovalRequest) -> Option<
 
 async fn resolve_studio_single_candidate(
   conn: &mut MuseNoiseConn,
+  account_uuid: Option<&str>,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   cand: &MuseMediaCandidate,
@@ -11926,6 +12762,7 @@ async fn resolve_studio_single_candidate(
   max_media_bytes: usize,
 ) -> MuseStudioMediaItem {
   let max_bytes = max_media_bytes.clamp(1024 * 1024, MUSE_MAX_LOCAL_STREAM_BYTES as usize);
+  let discovery_source = cand.discovery_source.clone();
   match &cand.source {
     MuseMediaSource::DataUrl(data_url) => {
       if let Some((meta, b64)) = data_url.strip_prefix("data:").and_then(|s| s.split_once(',')) {
@@ -11944,6 +12781,7 @@ async fn resolve_studio_single_candidate(
             remote_url: None,
             bytes: Some(bytes),
             source_variant: Some("inline".to_string()),
+            discovery_source,
             download_error: None,
           },
           Ok(_) => MuseStudioMediaItem {
@@ -11954,6 +12792,7 @@ async fn resolve_studio_single_candidate(
             remote_url: None,
             bytes: None,
             source_variant: Some("inline".to_string()),
+            discovery_source,
             download_error: Some("内联媒体体积超限或为空".to_string()),
           },
           Err(e) => MuseStudioMediaItem {
@@ -11964,6 +12803,7 @@ async fn resolve_studio_single_candidate(
             remote_url: None,
             bytes: None,
             source_variant: Some("inline".to_string()),
+            discovery_source,
             download_error: Some(format!("解码内联媒体失败: {e}")),
           },
         }
@@ -11976,6 +12816,7 @@ async fn resolve_studio_single_candidate(
           remote_url: None,
           bytes: None,
           source_variant: Some("inline".to_string()),
+          discovery_source,
           download_error: Some("无效的 data URL".to_string()),
         }
       }
@@ -11987,8 +12828,14 @@ async fn resolve_studio_single_candidate(
         .await;
       if fetched.is_none() {
         if let Ok(client) = build_protocol_http_client(proxy_url, 30) {
-          if let ProtocolOutcome::Ok(mut fresh_conn) =
-            connect_muse_noise(&client, proxy_url, cookie_header).await
+          if let ProtocolOutcome::Ok(mut fresh_conn) = connect_muse_noise_with_refresh_tagged(
+            &client,
+            proxy_url,
+            cookie_header,
+            false,
+            account_uuid,
+          )
+          .await
           {
             fetched = fresh_conn
               .fetch_daemon_file_bytes_with_source(path, max_bytes, allow_image_thumb)
@@ -12024,6 +12871,7 @@ async fn resolve_studio_single_candidate(
           remote_url: cand.fallback_http_url.clone(),
           bytes: Some(bytes),
           source_variant: Some(if is_thumb { "thumbnail" } else { "original" }.to_string()),
+          discovery_source,
           download_error: None,
         }
       } else if let Some(ref fallback_url) = cand.fallback_http_url {
@@ -12044,6 +12892,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(fallback_url.clone()),
             bytes: Some(bytes),
             source_variant: Some("original".to_string()),
+            discovery_source,
             download_error: None,
           }
         } else if allow_image_thumb {
@@ -12065,6 +12914,7 @@ async fn resolve_studio_single_candidate(
                 remote_url: Some(thumb_url.clone()),
                 bytes: Some(bytes),
                 source_variant: Some("thumbnail".to_string()),
+                discovery_source,
                 download_error: None,
               };
             }
@@ -12077,6 +12927,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(fallback_url.clone()),
             bytes: None,
             source_variant: None,
+            discovery_source,
             download_error: Some(format!("拉取 Muse 远端原件失败: {path}")),
           }
         } else {
@@ -12088,6 +12939,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(fallback_url.clone()),
             bytes: None,
             source_variant: None,
+            discovery_source,
             download_error: Some(format!("拉取 Muse 远端原件失败: {path}")),
           }
         }
@@ -12106,6 +12958,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(thumb_url.clone()),
             bytes: Some(bytes),
             source_variant: Some("thumbnail".to_string()),
+            discovery_source,
             download_error: None,
           }
         } else {
@@ -12117,6 +12970,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(thumb_url.clone()),
             bytes: None,
             source_variant: None,
+            discovery_source,
             download_error: Some(format!("读取 Muse Daemon 原件及缩略图均失败: {path}")),
           }
         }
@@ -12129,6 +12983,7 @@ async fn resolve_studio_single_candidate(
           remote_url: None,
           bytes: None,
           source_variant: None,
+          discovery_source,
           download_error: Some(format!("读取 Muse Daemon 原件失败: {path}")),
         }
       }
@@ -12143,6 +12998,7 @@ async fn resolve_studio_single_candidate(
           remote_url: Some(url.clone()),
           bytes: None,
           source_variant: Some("thumbnail".to_string()),
+          discovery_source,
           download_error: Some(if cand.kind == "video" {
             "视频候选缺少原件地址（已拒绝使用封面缩略图冒充视频）".to_string()
           } else {
@@ -12163,6 +13019,7 @@ async fn resolve_studio_single_candidate(
           remote_url: Some(url.clone()),
           bytes: None,
           source_variant: Some("external_url".to_string()),
+          discovery_source,
           download_error: None,
         }
       } else {
@@ -12189,6 +13046,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(url.clone()),
             bytes: Some(bytes),
             source_variant: Some(variant.to_string()),
+            discovery_source,
             download_error: None,
           }
         } else {
@@ -12200,6 +13058,7 @@ async fn resolve_studio_single_candidate(
             remote_url: Some(url.clone()),
             bytes: None,
             source_variant: None,
+            discovery_source,
             download_error: Some(format!(
               "下载 HTTP 原件失败: {}",
               sanitize_muse_error_text(url, 240)
@@ -12255,6 +13114,7 @@ async fn fetch_muse_http_bytes(
 
 async fn collect_studio_media_items(
   conn: &mut MuseNoiseConn,
+  account_uuid: Option<&str>,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   candidates: &[MuseMediaCandidate],
@@ -12266,6 +13126,7 @@ async fn collect_studio_media_items(
     out.push(
       resolve_studio_single_candidate(
         conn,
+        account_uuid,
         proxy_url,
         cookie_header,
         cand,
@@ -12276,6 +13137,64 @@ async fn collect_studio_media_items(
     );
   }
   out
+}
+
+fn append_workspace_diff_candidates(
+  cands: &mut Vec<MuseMediaCandidate>,
+  uploaded_paths: &HashSet<String>,
+  before_ws: Option<&HashMap<String, headless::WorkspaceFileFingerprint>>,
+  after_ws: Option<&HashMap<String, headless::WorkspaceFileFingerprint>>,
+) {
+  let (Some(before), Some(after)) = (before_ws, after_ws) else {
+    return;
+  };
+  let changed = headless::diff_muse_workspace_snapshots(before, after);
+  if changed.is_empty() {
+    return;
+  }
+  let mut seen: HashMap<String, usize> = cands
+    .iter()
+    .enumerate()
+    .map(|(i, c)| (c.dedup_key.clone(), i))
+    .collect();
+  for rel in changed {
+    if is_muse_user_uploaded_path(&rel) {
+      continue;
+    }
+    let norm = rel.trim().trim_start_matches('/');
+    if uploaded_paths
+      .iter()
+      .any(|u| u.trim().trim_start_matches('/').eq_ignore_ascii_case(norm))
+    {
+      continue;
+    }
+    let dedup_key = format!("daemon:{rel}");
+    if seen.contains_key(&dedup_key) {
+      continue;
+    }
+    let mime = infer_mime_from_ext(&rel).map(ToString::to_string);
+    let name = rel
+      .rsplit('/')
+      .next()
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string);
+    let kind = classify_media_kind(&rel, mime.as_deref(), name.as_deref()).to_string();
+    push_or_update_muse_candidate(
+      cands,
+      &mut seen,
+      MuseMediaCandidate {
+        dedup_key,
+        kind,
+        mime_type: mime,
+        name,
+        source: MuseMediaSource::DaemonPath(rel),
+        fallback_http_url: None,
+        fallback_thumbnail_url: None,
+        is_thumbnail_source: false,
+        discovery_source: Some("workspace_diff".to_string()),
+      },
+    );
+  }
 }
 
 fn collect_studio_candidates_and_text_from_entries(
@@ -12320,6 +13239,7 @@ fn collect_studio_candidates_and_text_from_entries(
         fallback_http_url: None,
         fallback_thumbnail_url: None,
         is_thumbnail_source: false,
+        discovery_source: None,
       },
     );
   }
@@ -12406,9 +13326,10 @@ where
 
   let sid = match explicit_sid.as_deref() {
     Some(existing) => {
-      // Fail-closed pre-check: ensure the explicit session exists on this account's VM
-      // before subscribing or streaming, so deleted/foreign sessions never silently create or cross-bind.
-      let probe_path = muse_history_path_with_limit(Some(existing), 1);
+      // Fail-closed pre-check + remote idempotency guard: query last 20 events in the same 1 RTT
+      // so (a) deleted/foreign sessions fail fast with session_not_found, and
+      // (b) a caller-reused request_node_id already landed on remote (e.g. post-restart) NEVER duplicates execution!
+      let probe_path = muse_history_path_with_limit(Some(existing), 20);
       match conn
         .unary_json(SERVICE_DAEMON, "GET", &probe_path, &[], Duration::from_secs(8))
         .await
@@ -12444,7 +13365,73 @@ where
               ));
             }
           }
-          if muse_history_entries_sorted(&val).is_empty() {
+          let mut existing_turn = headless::analyze_strict_muse_history_turn(&val, &request_node_id, 20);
+          if !existing_turn.found && existing_turn.history_truncated {
+            let wide_path = muse_history_path_with_limit(Some(existing), 200);
+            if let Ok((wst, wval)) = conn
+              .unary_json(SERVICE_DAEMON, "GET", &wide_path, &[], Duration::from_secs(10))
+              .await
+            {
+              if (200..300).contains(&wst) {
+                existing_turn = headless::analyze_strict_muse_history_turn(&wval, &request_node_id, 200);
+              }
+            }
+          }
+          if existing_turn.found {
+            if existing_turn.is_latest_turn {
+              if let Some(approval) = fetch_matching_pending_approval_strict(
+                &mut conn,
+                &HashSet::new(),
+                Some(existing),
+              )
+              .await
+              {
+                if params.auto_approve_policy == MuseAutoApprovePolicy::Off {
+                  mark_headless_manual_waiting_approval(
+                    Some(existing),
+                    Some(&approval.approval_id),
+                  );
+                }
+                return MuseStudioOutcome::NeedsApproval {
+                  session_id: existing.to_string(),
+                  request_node_id,
+                  approval,
+                };
+              }
+            }
+            if existing_turn.still_in_progress {
+              return MuseStudioOutcome::NeedsVerify {
+                session_id: existing.to_string(),
+                request_node_id,
+                reason: "远端会话已存在相同 request_node_id 且正在执行中（已自动拦截重复提交，请通过 diehao_get_session_turn 跟踪）".to_string(),
+              };
+            }
+            let filtered_existing =
+              filter_out_muse_uploaded_candidates(existing_turn.cands, &HashSet::new());
+            let media = if filtered_existing.is_empty() {
+              Vec::new()
+            } else {
+              collect_studio_media_items(
+                &mut conn,
+                Some(&params.account_uuid),
+                params.proxy_url.as_ref(),
+                &params.cookie_header,
+                &filtered_existing,
+                params.allow_thumbnail_fallback,
+                params.max_media_bytes,
+              )
+              .await
+            };
+            return MuseStudioOutcome::Completed {
+              session_id: existing.to_string(),
+              request_node_id,
+              text: strip_muse_sandbox_markdown_placeholders(&existing_turn.text),
+              media,
+              widgets: Vec::new(),
+              preserve_existing_snapshot: !existing_turn.is_latest_turn,
+            };
+          }
+          if existing_turn.history_event_count == 0 {
             match headless::verify_muse_session_exists_in_list(&mut conn, existing).await {
               Ok(Some(false)) => {
                 return MuseStudioOutcome::SessionNotFound(format!(
@@ -12570,10 +13557,21 @@ where
   } else {
     params.prompt.as_str()
   };
-  let effective_prompt = append_muse_uploaded_file_manifest(base_prompt, &items);
+  let effective_prompt = if params.inject_file_manifest {
+    append_muse_uploaded_file_manifest(base_prompt, &items)
+  } else {
+    base_prompt.to_string()
+  };
   if !effective_prompt.trim().is_empty() || items.is_empty() {
     items.push(serde_json::json!({ "type": "text", "text": effective_prompt }));
   }
+
+  let ws_turn_guard = headless::AccountWorkspaceTurnGuard::enter(&params.account_uuid);
+  let before_ws = if ws_turn_guard.was_exclusive() {
+    headless::snapshot_muse_workspace_files_fast(&mut conn, Duration::from_secs(8)).await
+  } else {
+    None
+  };
 
   let chat_json = serde_json::json!({
     "items": items,
@@ -12608,7 +13606,7 @@ where
   }
   const STARTUP_BACKOFF_MS: &[u64] = &[2000, 3000, 4000, 5000];
   let mut startup_retries = 0usize;
-  let (outcome, cands) = loop {
+  let (outcome, cands, raw_widgets) = loop {
     let stream_sid = conn.alloc_stream_id();
     match conn
       .send_request_with_id_checked(
@@ -12633,8 +13631,9 @@ where
       }
     }
 
-    let (res, cands) = stream_muse_reply_core(
+    let (res, cands, widgets) = stream_muse_reply_core(
       &mut conn,
+      Some(&params.account_uuid),
       params.proxy_url.as_ref(),
       &params.cookie_header,
       request_node_id.clone(),
@@ -12666,12 +13665,24 @@ where
         continue;
       }
     }
-    break (res, cands);
+    break (res, cands, widgets);
   };
 
   match outcome {
     ProtocolOutcome::Ok(reply) => {
-      let filtered_cands = filter_out_muse_uploaded_candidates(cands, &uploaded_paths);
+      let mut filtered_cands = filter_out_muse_uploaded_candidates(cands, &uploaded_paths);
+      if before_ws.is_some() && ws_turn_guard.was_exclusive() {
+        let after_ws =
+          headless::snapshot_muse_workspace_files_fast(&mut conn, Duration::from_secs(8)).await;
+        if ws_turn_guard.was_exclusive() {
+          append_workspace_diff_candidates(
+            &mut filtered_cands,
+            &uploaded_paths,
+            before_ws.as_ref(),
+            after_ws.as_ref(),
+          );
+        }
+      }
       if !filtered_cands.is_empty() {
         if let Some(ref sink) = params.activity_sink {
           sink.set_phase("downloading_media");
@@ -12679,6 +13690,7 @@ where
       }
       let media = collect_studio_media_items(
         &mut conn,
+        Some(&params.account_uuid),
         params.proxy_url.as_ref(),
         &params.cookie_header,
         &filtered_cands,
@@ -12691,6 +13703,8 @@ where
         request_node_id,
         text: strip_muse_sandbox_markdown_placeholders(&reply.text),
         media,
+        widgets: raw_widgets,
+        preserve_existing_snapshot: false,
       }
     }
     ProtocolOutcome::NeedsApproval { approval, .. } => {
@@ -12792,6 +13806,21 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
+  let pre_hist_path = muse_history_path_with_limit(Some(clean_sid), 10);
+  let mut baseline_seq = match conn
+    .unary_json(SERVICE_DAEMON, "GET", &pre_hist_path, &[], Duration::from_secs(6))
+    .await
+  {
+    Ok((st, val)) if (200..300).contains(&st) => muse_history_latest_meta(&val).0,
+    _ => None,
+  };
+  let ws_turn_guard = headless::AccountWorkspaceTurnGuard::enter(account_uuid);
+  let before_ws = if ws_turn_guard.was_exclusive() {
+    headless::snapshot_muse_workspace_files_fast(&mut conn, Duration::from_secs(8)).await
+  } else {
+    None
+  };
+
   let sub_body = serde_json::json!({ "delta_stream": true, "session_id": clean_sid }).to_string();
   if let Err(e) = conn
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
@@ -12824,7 +13853,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
   )
   .await
   {
-    MuseDecideOutcome::Resolved(_) | MuseDecideOutcome::AlreadyResolved(_) => {
+    MuseDecideOutcome::Resolved(_) => {
       clear_headless_manual_waiting_approval(
         if effective_policy == MuseAutoApprovePolicy::Off {
           None
@@ -12833,6 +13862,25 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
         },
         Some(clean_aid),
       );
+    }
+    MuseDecideOutcome::AlreadyResolved(_) => {
+      // If approval was already resolved before we sent decide, the reply may already exist at
+      // seq <= baseline_seq; clear baseline_seq so scoped strict-turn recovery can pick it up.
+      baseline_seq = None;
+      clear_headless_manual_waiting_approval(
+        if effective_policy == MuseAutoApprovePolicy::Off {
+          None
+        } else {
+          Some(clean_sid)
+        },
+        Some(clean_aid),
+      );
+    }
+    MuseDecideOutcome::NotFound(st, val) => {
+      let safe_val = sanitize_muse_error_text(&val.to_string(), 320);
+      return MuseStudioOutcome::ApprovalNotFound(format!(
+        "指定 Muse 审批不存在、已失效或不属于当前状态 (approval_not_found, HTTP {st}): {safe_val}"
+      ));
     }
     MuseDecideOutcome::NeedsAuth => {
       return MuseStudioOutcome::NeedsAuth("Muse 登录已过期".to_string());
@@ -12877,8 +13925,9 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
 
   let mut ignored = HashSet::new();
   ignored.insert(clean_aid.to_string());
-  let (outcome, cands) = Box::pin(stream_muse_reply_core_ext(
+  let (outcome, cands, raw_widgets) = Box::pin(stream_muse_reply_core_ext(
     &mut conn,
+    Some(account_uuid),
     proxy_url,
     cookie_header,
     request_node_id.to_string(),
@@ -12891,7 +13940,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
     // Always skip in-stream media downloads: collect_studio_media_items downloads right after.
     true,
     expected_media_kind,
-    None,
+    baseline_seq,
     is_negative,
     None,
     None,
@@ -12929,7 +13978,20 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
           }
         }
       }
-      let filtered_cands = filter_out_muse_uploaded_candidates(final_cands, &HashSet::new());
+      let empty_uploads = HashSet::new();
+      let mut filtered_cands = filter_out_muse_uploaded_candidates(final_cands, &empty_uploads);
+      if before_ws.is_some() && ws_turn_guard.was_exclusive() {
+        let after_ws =
+          headless::snapshot_muse_workspace_files_fast(&mut conn, Duration::from_secs(8)).await;
+        if ws_turn_guard.was_exclusive() {
+          append_workspace_diff_candidates(
+            &mut filtered_cands,
+            &empty_uploads,
+            before_ws.as_ref(),
+            after_ws.as_ref(),
+          );
+        }
+      }
       if !filtered_cands.is_empty() {
         if let Some(ref sink) = activity_sink {
           sink.set_phase("downloading_media");
@@ -12937,6 +13999,7 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
       }
       let media = collect_studio_media_items(
         &mut conn,
+        Some(account_uuid),
         proxy_url,
         cookie_header,
         &filtered_cands,
@@ -12949,6 +14012,8 @@ pub(crate) async fn resolve_studio_muse_approval_and_resume(
         request_node_id: request_node_id.to_string(),
         text: strip_muse_sandbox_markdown_placeholders(&final_text),
         media,
+        widgets: raw_widgets,
+        preserve_existing_snapshot: false,
       }
     }
     ProtocolOutcome::NeedsApproval { approval, .. } => {
@@ -13045,6 +14110,7 @@ pub(crate) async fn sync_studio_muse_request_result(
       if !text.trim().is_empty() || !filtered_cands.is_empty() {
         let media = collect_studio_media_items(
           &mut conn,
+          None,
           proxy_url,
           cookie_header,
           &filtered_cands,
@@ -13057,6 +14123,8 @@ pub(crate) async fn sync_studio_muse_request_result(
           request_node_id: clean_nid.to_string(),
           text: strip_muse_sandbox_markdown_placeholders(&text),
           media,
+          widgets: Vec::new(),
+          preserve_existing_snapshot: false,
         }
       } else {
         MuseStudioOutcome::NeedsVerify {
@@ -14033,6 +15101,8 @@ mod tests {
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
+      raw_widgets: Vec::new(),
+      account_uuid: None,
       prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
@@ -14141,6 +15211,8 @@ mod tests {
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
+      raw_widgets: Vec::new(),
+      account_uuid: None,
       prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
@@ -14613,6 +15685,8 @@ mod tests {
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
       widgets: HashMap::new(),
+      raw_widgets: Vec::new(),
+      account_uuid: None,
       prompt_hint: prompt_hint.to_string(),
       studio_no_thumb: false,
       expected_media_kind: None,
@@ -15074,6 +16148,7 @@ mod tests {
       target_host: None,
       observed_command: None,
       connector_slug: None,
+      raw_approval: None,
       message_revision: Some(1),
       allow_always_scope: None,
       input_mode: None,
@@ -15192,6 +16267,7 @@ mod tests {
       target_host: None,
       observed_command: None,
       connector_slug: None,
+      raw_approval: None,
       message_revision: Some(1),
       allow_always_scope: None,
       input_mode: None,
@@ -15223,6 +16299,7 @@ mod tests {
       target_host: None,
       observed_command: None,
       connector_slug: None,
+      raw_approval: None,
       message_revision: Some(1),
       allow_always_scope: Some("destination_domain".to_string()),
       input_mode: None,
@@ -15771,5 +16848,146 @@ mod tests {
       &sessions,
       Some(&other_sid),
     ));
+  }
+
+  #[test]
+  fn native_passthrough_fixes_url_decode_magic_fences_open_activity_and_error_isolation() {
+    // 1. HTTP URL percent-decoding prevents %20 -> %2520 double encoding while blocking traversal.
+    assert_eq!(
+      normalize_muse_daemon_rel_path("https://vm.metaaivm.com/fs/raw/workspace/my%20file%20v1.png").as_deref(),
+      Some("workspace/my file v1.png")
+    );
+    assert_eq!(
+      normalize_muse_daemon_rel_path("HTTPS://vm.metaaivm.com/fs/raw/workspace/my%20file.png").as_deref(),
+      Some("workspace/my file.png")
+    );
+    assert!(normalize_muse_daemon_rel_path("https://vm.metaaivm.com/fs/raw/workspace/%2e%2e/secret").is_none());
+    assert!(normalize_muse_daemon_rel_path("https://vm.metaaivm.com/fs/raw/workspace/%252e%252e/secret").is_none());
+    assert!(normalize_muse_daemon_rel_path("https://vm.metaaivm.com/fs/raw/workspace/sub/../secret").is_none());
+    assert!(normalize_muse_daemon_rel_path("sandbox://workspace/%2e%2e/secret").is_none());
+    assert!(normalize_muse_daemon_rel_path("/etc/passwd").is_none());
+    assert!(normalize_muse_daemon_rel_path("sandbox:///etc/passwd").is_none());
+    assert!(normalize_muse_daemon_rel_path("/fs/raw/etc/passwd").is_none());
+    assert!(normalize_muse_daemon_rel_path("/home/hatch/.bashrc").is_none());
+
+    // Extended secret redaction in sanitize_muse_error_text & sanitize_raw_approval_value.
+    let raw_cmd = "curl -H 'Authorization: Bearer SECRET_JWT' -H 'Cookie: hatch_sess=SESS123' https://u:p@proxy.local:8080/x?api_key=K1";
+    let safe_cmd = sanitize_muse_error_text(raw_cmd, 500);
+    for leaked in ["SECRET_JWT", "SESS123", "u:p@", "K1"] {
+      assert!(!safe_cmd.contains(leaked), "leaked {leaked} in {safe_cmd}");
+    }
+    let raw_ap2 = serde_json::json!({
+      "X-Api-Key": "KEY_SECRET",
+      "user_jwt": "JWT_SECRET",
+      "observed_command": raw_cmd,
+      "ok": true
+    });
+    let safe_ap2 = sanitize_raw_approval_value(&raw_ap2, 0);
+    assert!(safe_ap2.get("X-Api-Key").is_none());
+    assert!(safe_ap2.get("user_jwt").is_none());
+    assert_eq!(safe_ap2["ok"], true);
+    assert!(!safe_ap2["observed_command"].as_str().unwrap().contains("SESS123"));
+
+    // Scoped baseline_seq history recovery must NOT steal replies after a subsequent user message.
+    let hist_two_turns = serde_json::json!({
+      "chat_events": [
+        { "seq": 1, "event": "message.user", "payload": { "node_id": "n1", "content": "q1" } },
+        { "seq": 2, "event": "message.assistant", "payload": { "message_id": "a1", "status": "completed", "display_text": "ans1" } },
+        { "seq": 3, "event": "message.user", "payload": { "node_id": "n2", "content": "q2" } },
+        { "seq": 4, "event": "message.assistant", "payload": { "message_id": "a2", "status": "completed", "display_text": "ans2" } }
+      ]
+    });
+    let scoped = muse_history_entries_after_seq_scoped(&hist_two_turns, 1, "n1");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(extract_muse_reply_text_from_entries(&scoped), "ans1");
+    let scoped_empty = muse_history_entries_after_seq_scoped(&hist_two_turns, 2, "n1");
+    assert!(scoped_empty.is_empty(), "must not cross message.user n2 to steal ans2");
+
+    // Nested fence with info string inside outer fence must NOT prematurely close outer fence.
+    let nested_md = "````markdown\n```python\n![keep](workspace/inner.png)\n```\n````\n![drop](workspace/outer.png)";
+    let stripped_nested = strip_muse_sandbox_markdown_placeholders(nested_md);
+    assert!(stripped_nested.contains("workspace/inner.png"));
+    assert!(!stripped_nested.contains("workspace/outer.png"));
+
+    // 2. ftyp magic brands distinguish HEIC/AVIF/M4A/MOV from MP4.
+    assert_eq!(detect_mime_from_magic(b"\x00\x00\x00\x18ftypheic\x00\x00"), Some("image/heic"));
+    assert_eq!(detect_mime_from_magic(b"\x00\x00\x00\x18ftypavif\x00\x00"), Some("image/avif"));
+    assert_eq!(detect_mime_from_magic(b"\x00\x00\x00\x18ftypM4A \x00\x00"), Some("audio/mp4"));
+    assert_eq!(detect_mime_from_magic(b"\x00\x00\x00\x18ftypqt  \x00\x00"), Some("video/quicktime"));
+    assert_eq!(detect_mime_from_magic(b"\x00\x00\x00\x18ftypisom\x00\x00"), Some("video/mp4"));
+
+    // 3. Fenced code blocks preserve literal sandbox markdown examples; outside code fences still strips.
+    let md = "Real image: ![img](workspace/out.png)\n```markdown\nExample: ![keep](workspace/example.png)\n[image:image/png workspace/keep.png]\n```\nDone.";
+    let stripped = strip_muse_sandbox_markdown_placeholders(md);
+    assert!(!stripped.contains("workspace/out.png"));
+    assert!(stripped.contains("![keep](workspace/example.png)"));
+    assert!(stripped.contains("[image:image/png workspace/keep.png]"));
+
+    // 4. Open-set blocking activity preserves unknown future native modes while allowing idle/responding to settle.
+    assert!(!is_muse_blocking_activity("idle"));
+    assert!(!is_muse_blocking_activity("responding"));
+    assert!(is_muse_blocking_activity("running_tool"));
+    assert!(is_muse_blocking_activity("future_native_canvas_mode"));
+
+    // 5. Workspace/approval 404 errors must NEVER misclassify as session_not_found.
+    assert!(!is_muse_session_not_found_error("远端工作区文件不存在 (workspace_file_not_found, HTTP 404): workspace/a.txt"));
+    assert!(!is_muse_session_not_found_error("GET /fs/raw/workspace/a.txt 返回 HTTP 404"));
+    assert!(!is_muse_session_not_found_error("指定 Muse 审批不存在 (approval_not_found, HTTP 404)"));
+    assert!(is_muse_session_not_found_error("Muse /chat/subscribe 返回 HTTP 404: session not found"));
+
+    // 6. Raw approval & widget passthrough sanitize secret keys while keeping unknown structured fields.
+    let raw_ap = serde_json::json!({
+      "approval_id": "ap-future",
+      "future_capability_scope": "mcp_server_write",
+      "cookie": "hatch_sess=SECRET",
+      "nested": { "auth_token": "SECRET_TOK", "safe_flag": true }
+    });
+    let sanitized = sanitize_raw_approval_value(&raw_ap, 0);
+    assert_eq!(sanitized["future_capability_scope"], "mcp_server_write");
+    assert!(sanitized.get("cookie").is_none());
+    assert!(sanitized["nested"].get("auth_token").is_none());
+    assert_eq!(sanitized["nested"]["safe_flag"], true);
+
+    let mut raw_widgets = Vec::new();
+    collect_muse_raw_widgets_from_value(
+      &serde_json::json!({
+        "event": "delta.presentation",
+        "payload": {
+          "widget_id": "w-1",
+          "kind": "future_interactive_chart",
+          "data": { "series": [1, 2, 3] }
+        }
+      }),
+      &mut raw_widgets,
+    );
+    assert_eq!(raw_widgets.len(), 1);
+    assert_eq!(raw_widgets[0]["kind"], "future_interactive_chart");
+
+    // 7. Sub-action discovery transport error uses 30s backoff instead of 300s clean-miss cooldown.
+    let t0 = Instant::now();
+    assert!(!should_attempt_sub_action_discovery_with_outcome(
+      Some((t0, true)),
+      t0 + Duration::from_secs(10),
+    ));
+    assert!(should_attempt_sub_action_discovery_with_outcome(
+      Some((t0, true)),
+      t0 + Duration::from_secs(31),
+    ));
+    assert!(!should_attempt_sub_action_discovery_with_outcome(
+      Some((t0, false)),
+      t0 + Duration::from_secs(60),
+    ));
+
+    // 8. Upstream v0.10.x 12s idle early-exit clears text-inferred media wait, while explicit expected_media_kind waits.
+    let mut inferred_st = dummy_stream_state("正在生成视频，做好后发给你。", "");
+    inferred_st.last_activity_code = "idle".to_string();
+    inferred_st.last_meaningful_event_at = Instant::now() - Duration::from_secs(13);
+    assert!(!muse_awaiting_expected_media(&inferred_st));
+
+    let mut explicit_st = dummy_stream_state("正在生成视频，做好后发给你。", "");
+    explicit_st.expected_media_kind = Some("video".to_string());
+    explicit_st.last_activity_code = "idle".to_string();
+    explicit_st.last_meaningful_event_at = Instant::now() - Duration::from_secs(13);
+    assert!(muse_awaiting_expected_media(&explicit_st));
   }
 }

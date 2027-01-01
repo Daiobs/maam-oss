@@ -773,6 +773,7 @@ pub fn build_openai_tool_schemas_with_mcp(
   base_schemas: &[Value],
   mcp_schemas: &[Value],
 ) -> Vec<Value> {
+  #[cfg(has_local_extensions)]
   let studio_schemas: Vec<Value> = diehao_studio_tools_to_mcp_list()
     .into_iter()
     .map(|t| {
@@ -786,6 +787,8 @@ pub fn build_openai_tool_schemas_with_mcp(
       })
     })
     .collect();
+  #[cfg(not(has_local_extensions))]
+  let studio_schemas: Vec<Value> = Vec::new();
   let mut combined = Vec::with_capacity(base_schemas.len() + mcp_schemas.len() + studio_schemas.len());
   combined.extend_from_slice(base_schemas);
   combined.extend_from_slice(mcp_schemas);
@@ -1049,7 +1052,16 @@ fn now_epoch_ms() -> u64 {
 
 fn account_capabilities_for_provider(pid: &str) -> Vec<&'static str> {
   match pid {
-    "muse" => vec!["text", "image_gen", "video_gen", "attachment"],
+    "muse" => vec![
+      "text",
+      "image_gen",
+      "video_gen",
+      "attachment",
+      "isolated_session",
+      "workspace_fs",
+      "approval_control",
+      "native_agent",
+    ],
     "hark" => vec!["text", "image_gen", "attachment"],
     "cue" => vec!["text", "attachment"],
     "xiaodou" => vec!["text", "image_gen", "attachment"],
@@ -1083,7 +1095,7 @@ fn sanitize_account_for_mcp(
   provider_name: &str,
   proxy_pool_name: Option<&str>,
 ) -> Value {
-  sanitize_account_for_mcp_with_load(acc, provider_name, proxy_pool_name, 0)
+  sanitize_account_for_mcp_with_load(acc, provider_name, proxy_pool_name, 0, 0)
 }
 
 fn sanitize_account_for_mcp_with_load(
@@ -1091,6 +1103,7 @@ fn sanitize_account_for_mcp_with_load(
   provider_name: &str,
   proxy_pool_name: Option<&str>,
   active_mcp_tasks: u32,
+  waiting_approval_mcp_tasks: u32,
 ) -> Value {
   let pid = acc.provider_id.as_str();
   let auth_state = match acc.auth_state {
@@ -1118,7 +1131,10 @@ fn sanitize_account_for_mcp_with_load(
     "alias": acc.alias,
     "group_name": acc.group_name,
     "auth_state": auth_state,
+    "auth_updated_at_ms": acc.auth_updated_at_ms,
     "credential_updated_at_ms": acc.credential_updated_at_ms,
+    "auth_expires_at_ms": acc.cookie_expires_at_ms,
+    "auth_session_only": acc.cookie_session_only,
     "lightweight_chat": acc.lightweight_chat,
     "quota_summary": quota_summary,
     "quota_percent": acc.quota_percent,
@@ -1130,6 +1146,7 @@ fn sanitize_account_for_mcp_with_load(
     "proxy_failover_active": proxy_failover_active,
     "active_proxy_node_name": active_proxy_node_name,
     "active_mcp_tasks": active_mcp_tasks,
+    "waiting_approval_mcp_tasks": waiting_approval_mcp_tasks,
     "supports_direct_chat": supports_direct_chat_provider(pid),
     "capabilities": account_capabilities_for_provider(pid),
   })
@@ -1163,6 +1180,7 @@ fn list_accounts_for_mcp(
     now_ms,
     exclude_key,
     None,
+    None,
   )
 }
 
@@ -1180,6 +1198,7 @@ fn list_accounts_for_mcp_with_load(
   now_ms: u64,
   exclude_key: Option<&crate::storage::AccountKey>,
   active_mcp_counts: Option<&HashMap<String, u32>>,
+  waiting_approval_counts: Option<&HashMap<String, u32>>,
 ) -> Vec<Value> {
   let pool_name_filter_lower = proxy_pool_name_filter.map(str::to_lowercase);
   let group_name_filter_lower = group_name_filter.map(str::to_lowercase);
@@ -1230,11 +1249,16 @@ fn list_accounts_for_mcp_with_load(
         .and_then(|m| m.get(&a.uuid))
         .copied()
         .unwrap_or(0);
+      let waiting_tasks = waiting_approval_counts
+        .and_then(|m| m.get(&a.uuid))
+        .copied()
+        .unwrap_or(0);
       Some(sanitize_account_for_mcp_with_load(
         a,
         pname,
         pool_name,
         active_tasks,
+        waiting_tasks,
       ))
     })
     .collect()
@@ -1356,6 +1380,13 @@ fn resolve_target_account_with_load<'a>(
   if candidates.is_empty() {
     return Err("未找到符合条件的可用在线账号，请检查账号登录状态或筛选条件".to_string());
   }
+  // Single lock snapshot of active proxy failovers (avoids O(N log N) mutex locks inside sort_by_key).
+  let active_failovers: std::collections::HashSet<(String, String)> =
+    crate::proxy_failover::snapshot_active_failovers()
+      .into_iter()
+      .filter(|rt| rt.failover_active)
+      .map(|rt| (rt.pool_id, rt.account_uuid))
+      .collect();
   candidates.sort_by_key(|a| {
     let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
     let cooled_rank = if a.video_quota_cooldown_until_ms.is_some_and(|u| u > now_ms) {
@@ -1366,8 +1397,7 @@ fn resolve_target_account_with_load<'a>(
     let failover_rank = if a
       .proxy_pool_id
       .as_deref()
-      .and_then(|pid| crate::proxy_failover::get_account_runtime_state(pid, &a.uuid))
-      .is_some_and(|rt| rt.failover_active)
+      .is_some_and(|pid| active_failovers.contains(&(pid.to_string(), a.uuid.clone())))
     {
       1u8
     } else {
@@ -1516,18 +1546,26 @@ fn insert_and_evict_mcp_task_locked(
     crate::storage::MIN_LOCAL_MCP_MAX_TASKS as usize,
     crate::storage::MAX_LOCAL_MCP_MAX_TASKS as usize,
   );
-  guard.insert(rec.task_id.clone(), rec);
+  let new_task_id = rec.task_id.clone();
+  guard.insert(new_task_id.clone(), rec);
   if guard.len() > cap {
     let mut completed: Vec<(String, u64)> = Vec::new();
     let mut inflight: Vec<(String, u64)> = Vec::new();
     for (k, v) in guard.iter() {
+      if k == &new_task_id {
+        continue;
+      }
       let is_protected = v
         .isolated_state
         .as_ref()
         .is_some_and(|st_arc| {
           st_arc
             .try_lock()
-            .map(|st| !st.done || st.status == GroupReplyStatus::WaitingApproval)
+            .map(|st| {
+              !st.done
+                || st.status == GroupReplyStatus::WaitingApproval
+                || st.needs_verify
+            })
             .unwrap_or(true)
         });
       if is_protected {
@@ -1745,7 +1783,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
       let now_ms = now_epoch_ms();
-      let active_counts = headless::count_active_mcp_tasks_by_account(tasks).await;
+      let (active_counts, waiting_counts) = headless::count_mcp_task_load_by_account(tasks).await;
       let mut items = list_accounts_for_mcp_with_load(
         &accounts,
         &providers,
@@ -1759,6 +1797,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         now_ms,
         exclude_key,
         Some(&active_counts),
+        Some(&waiting_counts),
       );
       let include_ext = proxy_pool_id_filter.is_none()
         && proxy_pool_name_filter.is_none()
@@ -1809,12 +1848,16 @@ async fn execute_diehao_mcp_tool_with_exclude(
             "proxy_failover_active": false,
             "active_proxy_node_name": Value::Null,
             "active_mcp_tasks": active_counts.get(&ext.id).copied().unwrap_or(0),
+            "waiting_approval_mcp_tasks": 0,
+            "auth_updated_at_ms": 0,
+            "auth_expires_at_ms": Value::Null,
+            "auth_session_only": false,
             "supports_direct_chat": true,
             "capabilities": vec!["text", "attachment"],
           }));
         }
       }
-      Ok(json!({ "count": items.len(), "accounts": items }))
+      Ok(json!({ "server_time_ms": now_ms, "count": items.len(), "accounts": items }))
     }
     "diehao_ask_account" | "diehao_start_task" => {
       let prompt = args
@@ -1851,6 +1894,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       } else {
         None
       };
+      let mut _auto_select_guard: Option<headless::AutoSelectReservation> = None;
       let (pid, target_uuid, target_alias) = if let Some(acc) = fast_acc {
         let ak = crate::storage::AccountKey {
           provider_id: acc.provider_id.clone(),
@@ -1863,10 +1907,10 @@ async fn execute_diehao_mcp_tool_with_exclude(
       } else {
         let (accounts, _providers, proxy_pools, external_agents) =
           mgr.get_accounts_and_pools_for_mcp().await;
-        let active_counts = if uid_arg.map(str::trim).is_none_or(str::is_empty)
-          && alias_arg.map(str::trim).is_none_or(str::is_empty)
-        {
-          Some(headless::count_active_mcp_tasks_by_account(tasks).await)
+        let is_auto_select = uid_arg.map(str::trim).is_none_or(str::is_empty)
+          && alias_arg.map(str::trim).is_none_or(str::is_empty);
+        let active_counts = if is_auto_select {
+          Some(headless::count_active_mcp_tasks_with_reservations(tasks).await)
         } else {
           None
         };
@@ -1897,6 +1941,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
             if crate::storage::is_local_brain_channel_key(&ak) {
               return Err("不能递归调用内置大脑自身".to_string());
             }
+            if is_auto_select {
+              _auto_select_guard = Some(headless::AutoSelectReservation::acquire(&acc.uuid));
+            }
             (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
           }
         } else {
@@ -1919,6 +1966,9 @@ async fn execute_diehao_mcp_tool_with_exclude(
           };
           if crate::storage::is_local_brain_channel_key(&ak) {
             return Err("不能递归调用内置大脑自身".to_string());
+          }
+          if is_auto_select {
+            _auto_select_guard = Some(headless::AutoSelectReservation::acquire(&acc.uuid));
           }
           (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
         }
@@ -1970,10 +2020,12 @@ async fn execute_diehao_mcp_tool_with_exclude(
           pid,
           target_uuid,
           target_alias,
+          explicit_account,
           session_id_arg,
           request_node_id_arg,
           attachments,
           max_tasks,
+          _auto_select_guard.take(),
         )
         .await;
       }
@@ -2682,6 +2734,7 @@ impl LocalMcpServerRuntime {
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
+                let _ = stream.set_nodelay(true);
                 let app_conn = app.clone();
                 let mgr_conn = Arc::clone(&mgr);
                 let tok = expected_token.clone();
@@ -2720,7 +2773,7 @@ async fn write_http_response(
 ) -> Result<(), std::io::Error> {
   let bytes = body.as_bytes();
   let conn_hdr = if keep_alive {
-    "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=64"
+    "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=512"
   } else {
     "Connection: close"
   };
@@ -2728,8 +2781,11 @@ async fn write_http_response(
     "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{conn_hdr}\r\n\r\n",
     bytes.len()
   );
-  stream.write_all(header.as_bytes()).await?;
-  stream.write_all(bytes).await?;
+  // Single write_all avoids Windows TCP Nagle + Delayed-ACK 40-200ms stalls.
+  let mut buf = Vec::with_capacity(header.len() + bytes.len());
+  buf.extend_from_slice(header.as_bytes());
+  buf.extend_from_slice(bytes);
+  stream.write_all(&buf).await?;
   stream.flush().await
 }
 
@@ -2892,7 +2948,7 @@ async fn handle_local_mcp_http(
   expected_token: &str,
   tasks: LocalMcpTaskMap,
 ) -> Result<(), String> {
-  const MAX_KEEPALIVE_REQUESTS: usize = 64;
+  const MAX_KEEPALIVE_REQUESTS: usize = 512;
   let mut pending = Vec::with_capacity(4096);
   for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
     let idle_timeout = if req_idx == 0 {
@@ -2933,8 +2989,13 @@ async fn handle_local_mcp_http(
       if write_http_response(
         &mut stream,
         "200 OK",
-        &json!({ "ok": true, "server": "diehao-desktop", "protocol": "mcp-jsonrpc-2.0" })
-          .to_string(),
+        &json!({
+          "ok": true,
+          "server": "diehao-desktop",
+          "version": crate::updater::current_fork_version_static(),
+          "protocol": "mcp-jsonrpc-2.0"
+        })
+        .to_string(),
         keep_alive,
       )
       .await
@@ -2975,14 +3036,34 @@ async fn handle_local_mcp_http(
     }
 
     let reply = match method {
-      "initialize" => json!({
+      "initialize" => {
+        let max_tasks = {
+          let locked = mgr.inner.lock().await;
+          crate::storage::normalize_local_mcp_max_tasks(locked.store.settings.local_mcp.max_tasks)
+            as usize
+        };
+        json!({
+          "jsonrpc": "2.0",
+          "id": id,
+          "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {
+              "tools": {},
+              "experimental": {
+                "diehao": headless::build_capabilities_manifest(Some(max_tasks))
+              }
+            },
+            "serverInfo": {
+              "name": "diehao-desktop",
+              "version": crate::updater::current_fork_version_static()
+            }
+          }
+        })
+      }
+      "ping" => json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {
-          "protocolVersion": "2024-11-05",
-          "capabilities": { "tools": {} },
-          "serverInfo": { "name": "diehao-desktop", "version": env!("CARGO_PKG_VERSION") }
-        }
+        "result": {}
       }),
       "tools/list" => {
         let mut all_tools = diehao_tools_to_mcp_list();
@@ -3042,7 +3123,8 @@ async fn handle_local_mcp_http(
                   "id": id,
                   "result": {
                     "content": [{ "type": "text", "text": err }],
-                    "isError": true
+                    "isError": true,
+                    "_meta": { "error_kind": kind }
                   }
                 }),
                 true,
@@ -3207,8 +3289,9 @@ mod tests {
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
     let tools = diehao_tools_to_mcp_list();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 23);
     for expected in [
+      "diehao_get_capabilities",
       "diehao_list_accounts",
       "diehao_list_proxy_pools",
       "diehao_ask_account",
@@ -3219,6 +3302,7 @@ mod tests {
       "diehao_create_session",
       "diehao_list_sessions",
       "diehao_delete_session",
+      "diehao_list_workspace_files",
       "diehao_read_workspace_file",
       "diehao_get_session_turn",
       "diehao_resolve_session_approval",
@@ -3232,6 +3316,16 @@ mod tests {
       "diehao_studio_get_status",
     ] {
       assert!(tools.iter().any(|t| t["name"] == expected), "missing {expected}");
+    }
+    #[cfg(not(has_local_extensions))]
+    {
+      let openai_tools = build_openai_tool_schemas_with_mcp(&[], &[]);
+      assert!(
+        openai_tools.iter().all(|t| !t["function"]["name"]
+          .as_str()
+          .is_some_and(|n| n.starts_with("diehao_studio_"))),
+        "OSS builds must not expose proprietary diehao_studio_* tools in OpenAI schemas"
+      );
     }
     let list_acc_tool = tools
       .iter()
@@ -3308,6 +3402,8 @@ mod tests {
     }
     assert_eq!(clean_unbound["account_uuid"], "u-123");
     assert_eq!(clean_unbound["auth_state"], "logged_in");
+    assert_eq!(clean_unbound["auth_expires_at_ms"], 123456u64);
+    assert_eq!(clean_unbound["auth_session_only"], false);
     assert!(clean_unbound["proxy_pool_id"].is_null());
     assert!(clean_unbound["proxy_pool_name"].is_null());
     assert!(clean_unbound["video_quota_cooldown_until_ms"].is_null());

@@ -605,6 +605,7 @@ fn extract_hark_pending_approval_inner(
               target_host: None,
               observed_command: None,
               connector_slug: None,
+              raw_approval: None,
               summary,
               options,
             });
